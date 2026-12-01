@@ -9,4 +9,4 @@ keywords = ["event-loop", "thread-per-core", "mio", "runtime"]
 categories = ["asynchronous", "network-programming"]
 
 [dependencies]
-mio = { version = "=1.2.5", default-features = false, features = ["os-poll", "net"] }
+mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net"] }

@@ -127,7 +127,9 @@ impl Conn {
 }
 
 // 논블로킹 connect가 끝났는지 본다(mio::net::TcpStream::connect 문서의 4·5단계). 맺어졌으면 true,
-// 아직이면 false다. 리눅스와 맥은 아직 맺어지지 않은 소켓의 상대 주소를 물으면 NotConnected를 준다.
+// 아직이면 false다. 아직 맺어지지 않은 소켓의 상대 주소를 물으면 OS에 따라 NotConnected나
+// EINPROGRESS가 온다. EINPROGRESS에 해당하는 ErrorKind::InProgress는 아직 안정 버전에 없어
+// OS 오류 번호로 견준다.
 fn connected(stream: &TcpStream) -> io::Result<bool> {
     if let Some(e) = stream.take_error()? {
         return Err(e);
@@ -135,6 +137,7 @@ fn connected(stream: &TcpStream) -> io::Result<bool> {
     match stream.peer_addr() {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == ErrorKind::NotConnected => Ok(false),
+        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => Ok(false),
         Err(e) => Err(e),
     }
 }

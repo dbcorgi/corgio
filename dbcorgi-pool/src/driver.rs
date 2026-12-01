@@ -1,9 +1,11 @@
 //! 스레드 하나의 이벤트 루프. 스레드는 자기 Poll 하나를 혼자 쓴다.
 //!
 //! 한 바퀴는 Poll에서 이벤트 묶음을 받고, 그 묶음의 소식을 전하고, 우편함에서 상한까지 꺼내고,
-//! 그때까지 청해진 차례를 한 번씩 돌린다. 차례를 돌리는 동안 새로 청해진 차례는 다음 바퀴로 넘어간다.
-//! 그래서 차례를 거듭 청하는 연결이 있어도, 그 연결이 다시 불리기 전에 Poll을 한 번 더 살펴 다른
-//! 연결의 소식과 차례가 처리된다.
+//! 그때 청해져 있는 차례를 돌린다. 차례를 돌리는 동안 새로 청해진 차례는 다음 바퀴로 넘어간다.
+//! 그래서 청한 차례는 그 스레드의 다른 일이 돌 기회를 가진 뒤에 꼭 한 번 전해진다. 차례들 사이의
+//! 순서는 약속이 아니다.
+//!
+//! 멈춤 표시는 Poll에서 돌아온 직후에만 본다. 한 바퀴를 돌던 스레드는 그 바퀴를 마저 돌고 끝난다.
 
 use crate::handle::{Handle, Mail, Remote};
 use crate::handler::{Context, Handler, Ready};
@@ -69,7 +71,10 @@ impl<M> Driver<M> {
 
     /// 듣기 소켓을 이 스레드의 Poll에 등록한다.
     pub(crate) fn listen(&mut self, mut listener: Listener) -> io::Result<()> {
-        let id = self.sources.insert(Kind::Listener(self.listeners.len()));
+        let id = self
+            .sources
+            .insert(Kind::Listener(self.listeners.len()), listener.raw_fd())
+            .expect("a new listening socket has an fd of its own");
         listener.register(self.poll.registry(), id)?;
         self.listeners.push(listener);
         Ok(())

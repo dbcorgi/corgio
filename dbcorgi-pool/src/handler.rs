@@ -8,6 +8,7 @@ use mio::{Interest, Registry};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, RawFd};
 
 /// 스레드 하나의 일을 맡는 쪽. 스레드마다 값이 하나씩 만들어지고, 모든 메서드는 그 스레드에서만 불린다.
 ///
@@ -30,8 +31,9 @@ use std::net::SocketAddr;
 /// # 차례 예산
 ///
 /// 한 연결이 스레드를 오래 붙들지 않도록, 한 번의 호출에서는 [`Context::turn_budget`] 바이트까지만
-/// 처리하고 [`Context::request_turn`]으로 물러난다. 청한 차례는 같은 스레드의 다른 소식과 차례가 한 번씩
-/// 돈 뒤에 [`turn`](Handler::turn)으로 돌아온다. 예산을 지키는 일은 핸들러의 몫이다.
+/// 처리하고 [`Context::request_turn`]으로 물러난다. 청한 차례는 같은 스레드의 다른 일이 돌 기회를 가진
+/// 뒤에 [`turn`](Handler::turn)으로 꼭 한 번 돌아온다. 차례들 사이의 순서는 약속하지 않는다.
+/// 예산을 지키는 일은 핸들러의 몫이다.
 ///
 /// # 오류와 패닉
 ///
@@ -148,14 +150,25 @@ impl<M> Context<'_, M> {
     ///
     /// 소스는 등록을 풀 때까지 살아 있어야 하고, 이 스레드를 떠나면 안 된다.
     ///
+    /// 런타임은 등록된 소스의 파일 디스크립터를 적어 두고, 번호와 소스가 짝이 맞는지를 그것으로 본다.
+    /// 그래서 소스는 [`AsRawFd`]여야 한다. 등록을 풀지 않고 소스를 닫으면 그 디스크립터가 등록된 채로
+    /// 남아, OS가 같은 디스크립터 번호를 준 다음 소스의 등록이 `AlreadyExists`로 거절된다.
+    ///
     /// # Errors
     ///
-    /// `mio`의 등록이 실패하면 그 오류를 돌려준다. 이때 번호는 만들어지지 않는다.
+    /// 이 소스가 이 스레드에 이미 등록돼 있으면 [`AlreadyExists`](io::ErrorKind::AlreadyExists)를
+    /// 돌려주고 앞의 등록은 건드리지 않는다. `mio`의 등록이 실패하면 그 오류를 돌려준다. 어느 쪽이든
+    /// 번호는 만들어지지 않는다.
     pub fn register<S>(&mut self, source: &mut S, interest: Interest) -> io::Result<Id>
     where
-        S: Source + ?Sized,
+        S: Source + AsRawFd + ?Sized,
     {
-        let id = self.sources.insert(Kind::Source);
+        let Some(id) = self.sources.insert(Kind::Source, source.as_raw_fd()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "source is already registered on this thread",
+            ));
+        };
         if let Err(error) = self.registry.register(source, id.token(), interest) {
             self.sources.remove(id);
             return Err(error);
@@ -168,12 +181,13 @@ impl<M> Context<'_, M> {
     /// # Errors
     ///
     /// `id`가 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)를 돌려주고 소스는 건드리지 않는다.
-    /// `mio`의 재등록이 실패하면 그 오류를 돌려준다.
+    /// `source`가 `id`로 등록한 소스가 아니면 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려주고
+    /// 아무것도 바꾸지 않는다. `mio`의 재등록이 실패하면 그 오류를 돌려준다.
     pub fn reregister<S>(&mut self, id: Id, source: &mut S, interest: Interest) -> io::Result<()>
     where
-        S: Source + ?Sized,
+        S: Source + AsRawFd + ?Sized,
     {
-        self.check(id)?;
+        self.check(id, source.as_raw_fd())?;
         self.registry.reregister(source, id.token(), interest)
     }
 
@@ -183,18 +197,21 @@ impl<M> Context<'_, M> {
     /// # Errors
     ///
     /// `id`가 이미 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)를 돌려주고 소스는 건드리지 않는다.
-    /// `mio`의 등록 해제가 실패하면 그 오류를 돌려준다. 이때도 번호는 죽는다.
+    /// `source`가 `id`로 등록한 소스가 아니면 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려주고
+    /// 아무것도 바꾸지 않는다(번호는 살아 있다). `mio`의 등록 해제가 실패하면 그 오류를 돌려준다.
+    /// 이때는 번호가 죽는다.
     pub fn deregister<S>(&mut self, id: Id, source: &mut S) -> io::Result<()>
     where
-        S: Source + ?Sized,
+        S: Source + AsRawFd + ?Sized,
     {
-        self.check(id)?;
+        self.check(id, source.as_raw_fd())?;
         self.sources.remove(id);
         self.registry.deregister(source)
     }
 
-    /// `id`의 다음 차례를 청한다. 이 스레드가 지금 받아 둔 소식과 먼저 청해진 차례를 모두 처리한 뒤에
-    /// [`Handler::turn`]이 그 번호로 한 번 불린다. 차례가 오기 전에 또 청해도 한 번만 불린다.
+    /// `id`의 다음 차례를 청한다. 이 호출이 돌아간 뒤, 이 스레드의 다른 일이 돌 기회를 가진 다음에
+    /// [`Handler::turn`]이 그 번호로 꼭 한 번 불린다. 차례가 오기 전에 또 청해도 한 번만 불린다.
+    /// 청한 차례들 사이의 순서는 약속하지 않는다.
     ///
     /// 차례 예산을 다 써서 물러날 때 쓴다. 죽은 번호면 아무 일도 하지 않는다.
     pub fn request_turn(&mut self, id: Id) {
@@ -222,15 +239,21 @@ impl<M> Context<'_, M> {
         self.handle
     }
 
-    // 핸들러가 등록한 살아 있는 번호인지 본다.
-    fn check(&self, id: Id) -> io::Result<()> {
-        match self.sources.get(id) {
-            Some(Kind::Source) => Ok(()),
-            _ => Err(io::Error::new(
+    // 핸들러가 등록한 살아 있는 번호이고, 그 번호로 등록한 소스의 fd가 `fd`인지 본다.
+    fn check(&self, id: Id, fd: RawFd) -> io::Result<()> {
+        if self.sources.get(id) != Some(Kind::Source) {
+            return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "source id is not registered",
-            )),
+            ));
         }
+        if self.sources.fd(id) != Some(fd) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "source is not the one registered under this id",
+            ));
+        }
+        Ok(())
     }
 }
 

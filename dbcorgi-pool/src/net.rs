@@ -7,6 +7,7 @@ use mio::net::{TcpListener, TcpStream};
 use mio::{Interest, Registry};
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, RawFd};
 
 // 듣기 소켓이 한 차례에 받는 연결 수의 상한. 연결이 몰려와도 같은 스레드의 다른 일이 굶지 않게 한다.
 const ACCEPT_BATCH: usize = 64;
@@ -38,6 +39,10 @@ impl Listener {
 
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
         self.inner.local_addr()
+    }
+
+    pub(crate) fn raw_fd(&self) -> RawFd {
+        self.inner.as_raw_fd()
     }
 
     pub(crate) fn register(&mut self, registry: &Registry, id: Id) -> io::Result<()> {

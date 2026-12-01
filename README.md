@@ -3,8 +3,10 @@
 코어마다 스레드를 하나씩 두고, 스레드마다 이벤트 루프 하나를 도는 런타임 라이브러리다. dbcorgi Worker(DB 프록시)의 실행 구조로 쓰려고 만든다.
 
 - **입출력**: [mio](https://github.com/tokio-rs/mio) 위에 이벤트 루프를 직접 만든다. 리눅스는 epoll, 맥은 kqueue를 쓴다. 윈도우와 io_uring은 지원하지 않는다.
+- **지원 대상**: 유닉스이면서 포인터가 64비트인 대상만 지원한다. 그 밖의 대상에서는 컴파일되지 않는다.
+- **mio와의 관계**: mio의 타입(`mio::event::Source`, `mio::Interest`, `mio::net::TcpStream`)이 공개 API에 들어 있고, 크레이트가 `dbcorgi_pool::mio`로 다시 내보낸다. 그래서 mio의 주 버전이 바뀌면 이 크레이트에도 호환이 깨지는 변경이다.
 - **상태**: 뼈대 단계(0.1.0, 아직 공개 전)다. 아래 "있는 것"만 있고, 타이머·TLS·스레드 안의 몫 나누기는 아직 없다. 공개 API는 바뀔 수 있다.
-- **설계 문서**: dbcorgi 저장소의 `design/docs/engine-threading.md`
+- **설계 문서**: 이 저장소에는 없다. dbcorgi 저장소(비공개)의 `design/docs/engine-threading.md`에 있다.
 
 ## 모델
 
@@ -45,6 +47,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// 받은 바이트를 세고 버리는 핸들러. 스레드마다 하나씩 만들어진다.
 struct Discard {
@@ -121,7 +124,9 @@ fn main() -> std::io::Result<()> {
     let mut client = std::net::TcpStream::connect(runtime.local_addrs()[0])?;
     client.write_all(b"hello")?;
     drop(client);
+    let deadline = Instant::now() + Duration::from_secs(10);
     while received.load(Relaxed) < 5 {
+        assert!(Instant::now() < deadline, "the server did not read the bytes in time");
         std::thread::yield_now();
     }
 

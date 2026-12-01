@@ -1,5 +1,10 @@
 //! 코어마다 스레드 하나, 스레드마다 이벤트 루프 하나인 런타임. [`mio`] 위에서 돌고, 리눅스는 epoll,
-//! 맥은 kqueue를 쓴다.
+//! 맥은 kqueue를 쓴다. 유닉스이면서 포인터가 64비트인 대상만 지원하고, 그 밖의 대상에서는 컴파일되지
+//! 않는다.
+//!
+//! `mio`의 타입([`mio::event::Source`], [`mio::Interest`], [`mio::net::TcpStream`])은 이 크레이트의
+//! 공개 API에 들어 있다. 그래서 이 크레이트가 쓰는 `mio`의 주 버전이 바뀌면 이 크레이트에도 호환이
+//! 깨지는 변경이다.
 //!
 //! # 모델
 //!
@@ -24,6 +29,7 @@
 //! ```
 //! use dbcorgi_pool::{Builder, Context, Handler, Id, Ready};
 //! use std::sync::mpsc;
+//! use std::time::Duration;
 //!
 //! /// 받은 수를 자기 스레드 번호와 함께 런타임 밖으로 돌려주는 핸들러.
 //! struct Reply(mpsc::Sender<(usize, u32)>);
@@ -44,15 +50,15 @@
 //! let runtime = Builder::new().threads(2).start(move |_cx| Reply(tx.clone()))?;
 //!
 //! runtime.handle().send(1, 7).unwrap();
-//! assert_eq!(rx.recv().unwrap(), (1, 7));
+//! assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), (1, 7));
 //!
 //! runtime.stop();
 //! runtime.join()
 //! # }
 //! ```
 
-#![deny(unsafe_op_in_unsafe_fn)]
-#![warn(missing_docs, clippy::undocumented_unsafe_blocks)]
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
 
 #[cfg(not(unix))]
 compile_error!("dbcorgi-pool supports Unix only (Linux epoll, macOS kqueue)");
@@ -72,7 +78,8 @@ pub use runtime::Runtime;
 pub use sources::Id;
 
 /// 이 크레이트가 쓰는 `mio`. 소스([`mio::event::Source`], [`mio::net::TcpStream`])와
-/// [`mio::Interest`]는 이 버전의 것을 써야 한다.
+/// [`mio::Interest`]는 이 버전의 것을 써야 한다. 이 타입들은 공개 API의 일부라서, `mio`의 주 버전이
+/// 바뀌면 이 크레이트에도 호환이 깨지는 변경이다.
 pub use mio;
 
 // README의 예제를 문서 시험으로 컴파일하고 실행해, 코드와 어긋나지 않게 한다.

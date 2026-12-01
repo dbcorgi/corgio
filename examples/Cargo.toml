@@ -6,6 +6,7 @@ publish = false
 
 [dev-dependencies]
 dbcorgi-pool = { path = "../dbcorgi-pool" }
+libc = "0.2"
 
 [[example]]
 name = "redis_relay"
