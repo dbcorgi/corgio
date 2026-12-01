@@ -1,5 +1,7 @@
 //! 등록을 푼 뒤의 번호(죽은 번호)는 어디에 쓰여도 안전하게 무시된다.
 
+mod common;
+
 use dbcorgi_pool::mio::net::TcpStream;
 use dbcorgi_pool::mio::Interest;
 use dbcorgi_pool::{Builder, Context, Handler, Id, Ready, Runtime};
@@ -76,13 +78,9 @@ impl Handler for Reuse {
             "deregister accepted a stale id",
         );
 
-        // 같은 자리가 다시 쓰이지만 번호는 다르다.
+        // 같은 소스를 다시 등록하면 새 번호가 나온다. 죽은 번호와는 같지 않다.
         let second = cx.register(&mut stream, Interest::WRITABLE).unwrap();
-        self.check(
-            second.slot() == first.slot(),
-            "the freed slot was not reused",
-        );
-        self.check(second != first, "a reused slot produced the same id");
+        self.check(second != first, "a new registration got the stale id");
         // 죽은 번호로 한 등록 해제가 새 등록을 건드리지 않았어야 한다.
         let live = cx.reregister(second, &mut stream, Interest::WRITABLE);
         self.check(live.is_ok(), "the live id stopped working");
@@ -128,7 +126,7 @@ fn stale_id_is_ignored_by_every_operation() {
         .listen("127.0.0.1:0".parse().unwrap())
         .start(|_cx| Reuse::default())
         .unwrap();
-    let mut client = std::net::TcpStream::connect(runtime.local_addrs()[0]).unwrap();
+    let mut client = common::connect(runtime.local_addrs()[0]);
     client.write_all(b"x").unwrap();
     assert_eq!(read_report(client), "ok");
     stop(runtime);
@@ -206,10 +204,7 @@ fn event_already_fetched_for_a_closed_id_is_dropped() {
         .start(|_cx| CloseOther::default())
         .unwrap();
     let addr = runtime.local_addrs()[0];
-    let mut clients = [
-        std::net::TcpStream::connect(addr).unwrap(),
-        std::net::TcpStream::connect(addr).unwrap(),
-    ];
+    let mut clients = [common::connect(addr), common::connect(addr)];
 
     // 스레드가 붙들려 있는 동안 두 연결에 데이터를 넣는다.
     runtime

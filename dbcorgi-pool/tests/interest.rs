@@ -1,5 +1,7 @@
 //! 등록한 소스가 받을 소식의 종류를 바꾼다(reregister). 번호는 그대로이고, 바꾼 종류의 소식만 온다.
 
+mod common;
+
 use dbcorgi_pool::mio::net::TcpStream;
 use dbcorgi_pool::mio::Interest;
 use dbcorgi_pool::{Builder, Context, Handler, Id, Ready};
@@ -80,7 +82,7 @@ fn reregister_switches_between_read_and_write_events() {
         .listen("127.0.0.1:0".parse().unwrap())
         .start(|_cx| Flip::default())
         .unwrap();
-    let mut client = std::net::TcpStream::connect(runtime.local_addrs()[0]).unwrap();
+    let mut client = common::connect(runtime.local_addrs()[0]);
 
     // 두 번 왕복해, 읽기 → 쓰기 → 읽기로 바꾼 뒤에도 소식이 제대로 오는지 본다.
     for _ in 0..2 {

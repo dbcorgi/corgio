@@ -1,5 +1,7 @@
 //! 메시지: 런타임 밖에서 스레드로, 스레드에서 다른 스레드로. 소켓을 실어 넘기는 길도 이것이다.
 
+mod common;
+
 use dbcorgi_pool::mio::net::TcpStream;
 use dbcorgi_pool::mio::Interest;
 use dbcorgi_pool::{Builder, Context, Handler, Id, Ready, SendError};
@@ -148,7 +150,7 @@ fn socket_handed_to_another_thread_keeps_working() {
         .unwrap();
 
     // 첫 연결은 0번 스레드가 맡고, 첫 바이트를 읽은 뒤 1번 스레드로 넘긴다.
-    let mut client = std::net::TcpStream::connect(runtime.local_addrs()[0]).unwrap();
+    let mut client = common::connect(runtime.local_addrs()[0]);
     client.write_all(b"a").unwrap();
     client.write_all(b"b").unwrap();
     let mut reply = [0xff];

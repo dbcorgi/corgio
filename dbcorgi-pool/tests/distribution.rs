@@ -1,5 +1,7 @@
 //! 받은 연결은 받은 순서대로 스레드에 돌아가며 맡겨진다(n번째 연결은 n % 스레드 수번 스레드).
 
+mod common;
+
 use dbcorgi_pool::mio::net::TcpStream;
 use dbcorgi_pool::{Builder, Context, Handler, Id, Ready};
 use std::io::{Read, Write};
@@ -65,7 +67,7 @@ fn connections_are_assigned_round_robin() {
     const CONNECTIONS: usize = 4 * THREADS;
     for n in 0..CONNECTIONS {
         let listener = n % addrs.len();
-        let mut client = std::net::TcpStream::connect(addrs[listener]).unwrap();
+        let mut client = common::connect(addrs[listener]);
         let mut tag = Vec::new();
         client.read_to_end(&mut tag).unwrap();
 
@@ -105,9 +107,7 @@ fn burst_larger_than_one_accept_turn_is_fully_accepted() {
         .send(0, Duration::from_millis(300))
         .unwrap();
     thread::sleep(Duration::from_millis(50));
-    let clients: Vec<_> = (0..CONNECTIONS)
-        .map(|_| std::net::TcpStream::connect(addr).unwrap())
-        .collect();
+    let clients: Vec<_> = (0..CONNECTIONS).map(|_| common::connect(addr)).collect();
 
     // 연결은 맺은 순서대로 대기열에 들어가고 그 순서대로 받아진다.
     for (n, mut client) in clients.into_iter().enumerate() {

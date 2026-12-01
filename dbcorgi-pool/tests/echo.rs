@@ -1,6 +1,8 @@
 //! 받은 바이트를 그대로 돌려보내는 핸들러로 런타임을 끝에서 끝까지 본다: 왕복, 큰 전송(부분 쓰기와
 //! 차례 예산), 한쪽만 닫기.
 
+mod common;
+
 use dbcorgi_pool::mio::net::TcpStream;
 use dbcorgi_pool::mio::Interest;
 use dbcorgi_pool::{Builder, Context, Handler, Id, Ready, Runtime};
@@ -156,9 +158,7 @@ fn payload(len: usize) -> Vec<u8> {
 fn small_messages_round_trip_on_every_thread() {
     let (runtime, addr, _yields) = start(1024);
     // 연결은 스레드에 돌아가며 맡겨지므로 스레드 수의 두 배면 모든 스레드를 두 번씩 거친다.
-    let mut clients: Vec<_> = (0..2 * THREADS)
-        .map(|_| std::net::TcpStream::connect(addr).unwrap())
-        .collect();
+    let mut clients: Vec<_> = (0..2 * THREADS).map(|_| common::connect(addr)).collect();
     for round in 0..3 {
         for (i, client) in clients.iter_mut().enumerate() {
             let message = format!("round {round} client {i}");
@@ -179,7 +179,7 @@ fn multi_megabyte_payload_is_intact_in_both_directions() {
     let (runtime, addr, yields) = start(1024);
     let sent = payload(LEN);
 
-    let mut reader = std::net::TcpStream::connect(addr).unwrap();
+    let mut reader = common::connect(addr);
     let mut writer = reader.try_clone().unwrap();
     let received = thread::scope(|scope| {
         // 쓰는 쪽과 읽는 쪽을 따로 돌려야 양쪽 버퍼가 차서 서로 기다리는 일이 없다. 클라이언트가 읽는
@@ -210,7 +210,7 @@ fn half_closed_client_still_receives_the_rest() {
     let (runtime, addr, _yields) = start(1024);
     let sent = payload(LEN);
 
-    let mut reader = std::net::TcpStream::connect(addr).unwrap();
+    let mut reader = common::connect(addr);
     let mut writer = reader.try_clone().unwrap();
     let received = thread::scope(|scope| {
         scope.spawn(|| {
@@ -237,9 +237,7 @@ fn half_closed_client_still_receives_the_rest() {
 fn events_beyond_the_buffer_capacity_are_not_lost() {
     // 이벤트 버퍼가 하나뿐이면 한 바퀴에 소식 하나만 받는다. 나머지는 다음 바퀴에 받아야 한다.
     let (runtime, addr, _yields) = start(1);
-    let mut clients: Vec<_> = (0..4 * THREADS)
-        .map(|_| std::net::TcpStream::connect(addr).unwrap())
-        .collect();
+    let mut clients: Vec<_> = (0..4 * THREADS).map(|_| common::connect(addr)).collect();
     // 모든 연결에 먼저 써서 소식이 한꺼번에 쌓이게 한 뒤에 답을 읽는다.
     for (i, client) in clients.iter_mut().enumerate() {
         client

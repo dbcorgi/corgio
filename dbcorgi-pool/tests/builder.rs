@@ -121,6 +121,9 @@ fn factory_can_register_sources() {
     client
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    client
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
     client.send_to(b"hello", server).unwrap();
     let mut reply = [0; 64];
     let (len, from) = client.recv_from(&mut reply).unwrap();
