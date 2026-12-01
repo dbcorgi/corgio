@@ -36,3 +36,12 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --workspace --locked
+
+  # 기본이 아닌 암호 공급자(ring)로 TLS 크레이트를 빌드하고 시험한다.
+  test-ring:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test -p dbcorgi-pool-tls --locked --no-default-features --features ring

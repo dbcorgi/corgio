@@ -6,6 +6,7 @@ publish = false
 
 [dev-dependencies]
 dbcorgi-pool = { path = "../dbcorgi-pool" }
+dbcorgi-pool-tls = { path = "../dbcorgi-pool-tls" }
 libc = "0.2"
 
 [[example]]
