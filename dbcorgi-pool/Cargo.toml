@@ -10,3 +10,7 @@ categories = ["asynchronous", "network-programming"]
 
 [dependencies]
 mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net"] }
+
+[dev-dependencies]
+# tests/accept_retry.rs가 파일 디스크립터 한도를 낮추는 데 쓴다.
+libc = "0.2"

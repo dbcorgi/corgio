@@ -14,7 +14,9 @@
 //!   없다. 옮기려면 쓰는 쪽이 메시지에 실어 직접 넘긴다.
 //! - 한 차례의 일에는 상한이 있다. 연결 하나는 한 번에 차례 예산(기본 64 KiB)까지만 처리하고 같은
 //!   스레드의 다른 연결에 차례를 넘긴다.
-//! - 일이 없는 스레드는 Poll에서 잔다. 헛돌지 않고, 주기적으로 깨지도 않는다.
+//! - 타이머는 스레드마다 따로 있고, 건 스레드에서만 울린다([`Context::set_timer`]).
+//! - 일이 없는 스레드는 Poll에서 잔다. 헛돌지 않고, 주기적으로 깨지도 않는다. 걸어 둔 타이머가 있으면
+//!   가장 가까운 기한까지만 잔다.
 //!
 //! # 쓰는 법
 //!
@@ -70,12 +72,14 @@ mod handler;
 mod net;
 mod runtime;
 mod sources;
+mod timers;
 
 pub use builder::Builder;
 pub use handle::{Handle, SendError};
 pub use handler::{Context, Handler, Ready};
 pub use runtime::Runtime;
 pub use sources::Id;
+pub use timers::TimerId;
 
 /// 이 크레이트가 쓰는 `mio`. 소스([`mio::event::Source`], [`mio::net::TcpStream`])와
 /// [`mio::Interest`]는 이 버전의 것을 써야 한다. 이 타입들은 공개 API의 일부라서, `mio`의 주 버전이

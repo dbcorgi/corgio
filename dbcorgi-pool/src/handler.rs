@@ -2,6 +2,7 @@
 
 use crate::handle::Handle;
 use crate::sources::{Id, Kind, Sources};
+use crate::timers::{Owner, TimerId, Timers};
 use mio::event::{Event, Source};
 use mio::net::TcpStream;
 use mio::{Interest, Registry};
@@ -9,6 +10,7 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::os::fd::{AsRawFd, RawFd};
+use std::time::{Duration, Instant};
 
 /// 스레드 하나의 일을 맡는 쪽. 스레드마다 값이 하나씩 만들어지고, 모든 메서드는 그 스레드에서만 불린다.
 ///
@@ -66,11 +68,18 @@ pub trait Handler {
         let _ = (cx, listener, stream, peer);
     }
 
-    /// `listener`번 듣기 소켓에서 연결을 받다가 오류가 났다. 듣기 소켓을 가진 스레드에서 불린다.
-    /// 받은 연결에 `TCP_NODELAY`를 켜지 못해 버린 경우에는 그 연결을 맡은 스레드에서 불린다.
+    /// `listener`번 듣기 소켓에서 연결을 받지 못했다. 두 경우에 불린다.
     ///
-    /// 런타임은 듣기를 그만두지 않는다. 다음 연결 소식이 오면 다시 받는다. 파일 디스크립터가 모자란
-    /// 경우처럼 한동안 이어지는 오류에서는 대기열에 남은 연결이 다음 소식이 올 때까지 기다린다.
+    /// - 듣기 소켓에서 받기가 실패했다. 듣기 소켓을 가진 스레드에서 불린다. 런타임은 듣기를 그만두지
+    ///   않고, 그 듣기 소켓에서 받기를 잠깐(0.5초) 쉬었다가 다시 받는다. 대기열에 남은 연결은 새 연결이
+    ///   더 오지 않아도 그때 받아진다. 파일 디스크립터가 모자란 경우처럼 오류가 이어지는 동안에는 다시
+    ///   받아 볼 때마다, 곧 0.5초에 한 번씩 불린다. 받기에 실패한 그 연결이 어떻게 되는지는 OS에 달렸다.
+    ///   파일 디스크립터가 모자랄 때 리눅스는 연결을 대기열에 그대로 두지만, 맥은 그 연결을 버린다.
+    /// - 받은 연결에 `TCP_NODELAY`를 켜지 못했다. 그 연결을 맡은 스레드에서 불리고, 그 연결만 버려진다.
+    ///   받기를 쉬지는 않는다.
+    ///
+    /// 받으려던 연결 하나에 그치는 받기 오류(받기 전에 상대가 끊은 연결 등)에는 불리지 않는다. 런타임은
+    /// 그 연결을 건너뛰고 쉬지 않고 다음 연결을 받는다.
     ///
     /// 기본 구현은 아무 일도 하지 않는다.
     fn accept_error(
@@ -100,6 +109,20 @@ pub trait Handler {
     /// 기본 구현은 메시지를 버린다.
     fn message(&mut self, cx: &mut Context<'_, Self::Message>, message: Self::Message) {
         let _ = (cx, message);
+    }
+
+    /// [`Context::set_timer`]로 건 타이머가 울렸다. 타이머마다 많아야 한 번 불리고, 기한 전에는 불리지
+    /// 않는다. `data`는 그 타이머를 걸 때 준 값이다.
+    ///
+    /// 불릴 때 `timer`는 이미 죽은 번호다. 다시 울리게 하려면 새로 건다.
+    ///
+    /// 지금 런타임은 이벤트 루프 한 바퀴에서 기한이 된 타이머, 준비 소식, 메시지, 청한 차례의 순서로
+    /// 일한다. 이 순서는 약속이 아니다. 약속하는 것은 기한이 된 타이머가 다른 일에 밀려 굶지 않는다는
+    /// 것뿐이다.
+    ///
+    /// 기본 구현은 아무 일도 하지 않는다.
+    fn timer(&mut self, cx: &mut Context<'_, Self::Message>, timer: TimerId, data: usize) {
+        let _ = (cx, timer, data);
     }
 }
 
@@ -135,10 +158,11 @@ impl Ready {
     }
 }
 
-/// 핸들러 호출마다 빌려주는 그 스레드의 창구: 소스 등록, 차례 청하기, 스레드 정보, 메시지 손잡이.
+/// 핸들러 호출마다 빌려주는 그 스레드의 창구: 소스 등록, 차례 청하기, 타이머, 스레드 정보, 메시지 손잡이.
 pub struct Context<'a, M> {
     pub(crate) registry: &'a Registry,
     pub(crate) sources: &'a mut Sources,
+    pub(crate) timers: &'a mut Timers,
     pub(crate) handle: &'a Handle<M>,
     pub(crate) thread: usize,
     pub(crate) turn_budget: usize,
@@ -218,6 +242,58 @@ impl<M> Context<'_, M> {
         self.sources.request_turn(id);
     }
 
+    /// `deadline`에 한 번 울릴 타이머를 이 스레드에 건다. 울리면 [`Handler::timer`]가 돌려받은 번호와
+    /// `data`로 불린다. 타이머는 건 스레드에서만 울리고, 다른 스레드의 타이머를 만지는 길은 없다.
+    ///
+    /// `data`는 런타임이 뜻을 모르고 그대로 돌려주는 값이다(`mio`의 `Token`과 같은 구실이다). 타이머가
+    /// 무엇의 것인지(연결 표의 자리 번호 등)를 실어 두면, 핸들러가 번호에서 상태를 찾는 표를 따로 둘
+    /// 필요가 없다. 옮겨도([`reset_timer`](Context::reset_timer)) 값은 그대로다.
+    ///
+    /// # 보장
+    ///
+    /// - 많아야 한 번 울린다. 울리거나 취소되면 번호는 죽는다.
+    /// - 기한 전에는 울리지 않는다. 얼마나 늦게 울리는지는 약속하지 않는다. 다만 스레드는 이벤트 루프를
+    ///   한 바퀴 돌 때마다 기한이 된 타이머를 살피므로, 소식이나 청한 차례로 바쁜 스레드에서도 타이머가
+    ///   굶지 않는다. 늦어지는 폭은 그 스레드가 한 바퀴에 하는 일만큼이다.
+    /// - [`cancel_timer`](Context::cancel_timer)가 `true`를 돌려준 타이머는 울리지 않는다.
+    /// - 핸들러의 어느 메서드 안에서 걸거나 옮겨도 지켜진다. [`Handler::timer`] 안에서도 그렇다. 이미
+    ///   지난 기한으로 건 타이머는 스레드의 다른 일이 돌 기회를 가진 뒤에 울린다.
+    /// - 같은 바퀴에 기한이 된 타이머들은 기한이 이른 것부터 울린다. 기한이 같은 타이머 사이의 순서는
+    ///   약속하지 않는다.
+    ///
+    /// 타이머가 걸려 있지 않은 스레드는 일이 없으면 기한 없이 잔다. 걸려 있으면 가장 가까운 기한까지만
+    /// 자고, 주기적으로 깨지는 않는다.
+    pub fn set_timer(&mut self, deadline: Instant, data: usize) -> TimerId {
+        self.timers.set(Some(deadline), Owner::Handler(data))
+    }
+
+    /// 지금부터 `delay` 뒤에 울릴 타이머를 건다. 그 밖에는 [`set_timer`](Context::set_timer)와 같다.
+    ///
+    /// 지금 시각에 `delay`를 더한 값이 [`Instant`]로 나타낼 수 없을 만큼 크면(`Duration::MAX` 등)
+    /// 패닉하지 않고, 울리지 않는 타이머를 건다. 번호는 살아 있어서 취소할 수 있고,
+    /// [`reset_timer`](Context::reset_timer)로 기한을 주면 그때부터 여느 타이머와 같다.
+    pub fn set_timer_after(&mut self, delay: Duration, data: usize) -> TimerId {
+        let deadline = Instant::now().checked_add(delay);
+        self.timers.set(deadline, Owner::Handler(data))
+    }
+
+    /// 타이머를 취소한다. 아직 울리지 않았으면 `true`를 돌려주고, 그 타이머는 울리지 않는다.
+    /// 이미 울렸거나 취소된 번호면 아무 일도 하지 않고 `false`를 돌려준다.
+    pub fn cancel_timer(&mut self, timer: TimerId) -> bool {
+        self.owns(timer) && self.timers.cancel(timer)
+    }
+
+    /// 아직 울리지 않은 타이머의 기한을 `deadline`으로 옮긴다. 앞으로도 뒤로도 옮길 수 있고 번호는
+    /// 그대로다. 걸 때 준 `data`도 그대로다. 옮겼으면 `true`를 돌려준다. 이미 울렸거나 취소된 번호면
+    /// 아무 일도 하지 않고 `false`를 돌려준다.
+    ///
+    /// 새 타이머를 걸고 옛것을 취소하는 것보다 싸다. 다만 유휴 제한 시간처럼 일이 있을 때마다 기한을
+    /// 미뤄야 한다면, 그때마다 옮기지 말고 마지막 활동 시각만 적어 두었다가 타이머가 울릴 때 남은 시간으로
+    /// 다시 거는 편이 더 싸다.
+    pub fn reset_timer(&mut self, timer: TimerId, deadline: Instant) -> bool {
+        self.owns(timer) && self.timers.reset(timer, deadline)
+    }
+
     /// 이 스레드의 번호. 0부터 [`threads`](Context::threads) - 1까지다.
     pub fn thread(&self) -> usize {
         self.thread
@@ -254,6 +330,11 @@ impl<M> Context<'_, M> {
             ));
         }
         Ok(())
+    }
+
+    // 핸들러가 건, 아직 울리지 않은 타이머인지 본다. 런타임이 안에서 쓰는 타이머는 핸들러가 만지지 못한다.
+    fn owns(&mut self, timer: TimerId) -> bool {
+        matches!(self.timers.owner(timer), Some(Owner::Handler(_)))
     }
 }
 

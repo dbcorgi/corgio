@@ -2,22 +2,30 @@
 //! 양쪽으로 옮긴다. `dbcorgi-pool`의 공개 API만으로 만들었다.
 //!
 //! ```sh
-//! redis_relay -pair LISTEN=TARGET [-pair ...] -threads N [-stats]
+//! redis_relay -pair LISTEN=TARGET [-pair ...] -threads N [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats]
 //! ```
 //!
 //! 연결 하나는 소켓 둘(클라이언트 쪽, 대상 쪽)과 방향 둘로 이뤄진다. `s`쪽 방향은 `socks[s]`에서 읽어
 //! `socks[1 - s]`에 쓴다. 두 소켓은 읽기와 쓰기 소식을 처음부터 함께 받도록 한 번만 등록한다. 소식은
 //! 상태가 바뀔 때만 오므로(에지 트리거) 쓸 것이 없을 때 쓰기 소식이 거듭 오지는 않고, 그래서 등록을
 //! 바꾸는 시스템 콜 없이 쓰기가 막힌 방향이 다시 풀리는 때를 안다.
+//!
+//! 연결마다 타이머를 하나만 쓴다. 대상과 맺어질 때까지는 연결 제한 시간(`-connect-timeout-ms`, 기본
+//! 5000)이고, 맺어진 뒤에는 유휴 제한 시간(`-idle-timeout-s`, 기본 0 = 끔)이다. 타이머에는 연결 표의
+//! 열쇠를 실어 두어, 울렸을 때 어느 연결의 것인지 바로 안다.
+//!
+//! 유휴 제한 시간은 바이트를 옮길 때마다 타이머를 건드리지 않는다. 어느 방향으로든 읽거나 쓴 바이트가
+//! 있으면 마지막 활동 시각만 적어 둔다. 타이머가 울렸을 때 그 시각에서 제한 시간이 아직 지나지 않았으면
+//! 남은 만큼 다시 걸고, 지났으면 닫는다. 그래서 전달하는 명령마다 드는 타이머 연산은 없다.
 
 use dbcorgi_pool::mio::net::TcpStream;
 use dbcorgi_pool::mio::Interest;
-use dbcorgi_pool::{Builder, Context, Handler, Id, Ready};
+use dbcorgi_pool::{Builder, Context, Handler, Id, Ready, TimerId};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // 방향마다 하나인 버퍼의 크기. 라이브러리의 기본 차례 예산과 같다.
 const BUF: usize = 64 * 1024;
@@ -93,6 +101,12 @@ struct Conn {
     target: SocketAddr,
     // 대상과 연결이 맺어졌는지. 맺어지기 전에는 어느 방향도 돌리지 않는다.
     connected: bool,
+    // 지금 도는 핸들러 호출에서 어느 방향으로든 바이트를 읽거나 썼는지. 호출이 끝날 때 보고 내린다.
+    moved: bool,
+    // 마지막으로 바이트가 오간 시각. 유휴 제한 시간은 여기서부터 잰다.
+    last_activity: Instant,
+    // 이 연결의 타이머. 맺어질 때까지는 연결 제한 시간이고, 그 뒤에는 유휴 제한 시간이다.
+    timer: Option<TimerId>,
 }
 
 impl Conn {
@@ -102,7 +116,11 @@ impl Conn {
         let (src, dst) = (&self.socks[s], &self.socks[1 - s]);
         let pipe = &mut self.pipes[s];
         loop {
-            if !pipe.flush(dst)? {
+            // 쓴 바이트가 있으면 그것도 활동이다. 읽지는 못하고 밀린 것만 내보내는 차례도 있다.
+            let unsent = pipe.end - pipe.start;
+            let flushed = pipe.flush(dst)?;
+            self.moved |= pipe.end - pipe.start < unsent;
+            if !flushed {
                 return Ok(Turn::Wait);
             }
             if budget == 0 {
@@ -116,6 +134,7 @@ impl Conn {
                 }
                 Ok(n) => {
                     budget -= n;
+                    self.moved = true;
                     counters.forwards.fetch_add(1, Relaxed);
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Turn::Wait),
@@ -152,6 +171,10 @@ struct Relay {
     conns: Vec<Option<Conn>>,
     // 소켓 번호의 자리로 찾는 (연결 열쇠, 쪽).
     routes: Vec<(usize, usize)>,
+    // 대상과 맺어지기를 기다리는 시간의 상한.
+    connect_timeout: Duration,
+    // 어느 방향으로도 바이트가 오가지 않으면 연결을 닫기까지의 시간. 없으면 닫지 않는다.
+    idle_timeout: Option<Duration>,
 }
 
 // v[at]에 값을 둔다. 모자라면 늘린다.
@@ -193,6 +216,10 @@ impl Relay {
             done: [false; 2],
             target,
             connected: false,
+            moved: false,
+            last_activity: Instant::now(),
+            // 맺어질 때까지는 연결 제한 시간으로 쓴다. 타이머에는 이 연결의 열쇠를 싣는다.
+            timer: Some(cx.set_timer_after(self.connect_timeout, key)),
         };
         put(&mut self.conns, key, Some(conn));
         self.counters[cx.thread()].conns.fetch_add(1, Relaxed);
@@ -221,6 +248,17 @@ impl Relay {
         }
     }
 
+    // 핸들러 호출 하나가 끝날 때 부른다. 그 호출에서 어느 방향으로든 바이트가 오갔으면 마지막 활동
+    // 시각을 적는다. 시각은 호출마다 많아야 한 번 재고, 타이머는 건드리지 않는다.
+    fn touch(&mut self, key: usize) {
+        let Some(conn) = self.conns[key].as_mut() else {
+            return;
+        };
+        if std::mem::take(&mut conn.moved) && self.idle_timeout.is_some() {
+            conn.last_activity = Instant::now();
+        }
+    }
+
     // 두 소켓의 등록을 풀고 연결을 버린다. 소켓은 버려지면서 닫힌다.
     fn close(&mut self, cx: &mut Context<'_, ()>, key: usize) {
         let Some(mut conn) = self.conns[key].take() else {
@@ -228,6 +266,9 @@ impl Relay {
         };
         for (id, sock) in conn.ids.into_iter().zip(&mut conn.socks) {
             let _ = cx.deregister(id, sock);
+        }
+        if let Some(timer) = conn.timer {
+            cx.cancel_timer(timer);
         }
         self.counters[cx.thread()].conns.fetch_sub(1, Relaxed);
     }
@@ -272,10 +313,24 @@ impl Handler for Relay {
                     return self.close(cx, key);
                 }
             }
+            // 연결 제한 시간은 끝났다. 유휴 제한 시간을 쓰면 같은 타이머를 그 기한으로 옮겨 쓰고,
+            // 쓰지 않으면 취소한다. 타이머를 옮기는 것은 연결마다 이때 한 번뿐이다.
+            if let Some(timer) = conn.timer {
+                match self.idle_timeout {
+                    Some(idle) => {
+                        conn.last_activity = Instant::now();
+                        cx.reset_timer(timer, conn.last_activity + idle);
+                    }
+                    None => {
+                        cx.cancel_timer(timer);
+                        conn.timer = None;
+                    }
+                }
+            }
             // 기다리는 동안 온 소식은 흘려보냈으므로 두 방향을 모두 한 번씩 돌린다.
             self.pump(cx, key, CLIENT);
             self.pump(cx, key, BACKEND);
-            return;
+            return self.touch(key);
         }
         if ready.is_readable() {
             self.pump(cx, key, sock);
@@ -283,12 +338,46 @@ impl Handler for Relay {
         if ready.is_writable() {
             self.pump(cx, key, 1 - sock);
         }
+        self.touch(key);
     }
 
     // 차례 예산을 다 써서 물러났던 방향의 다음 차례.
     fn turn(&mut self, cx: &mut Context<'_, ()>, id: Id) {
         let (key, s) = self.routes[id.slot()];
         self.pump(cx, key, s);
+        self.touch(key);
+    }
+
+    // 연결의 타이머가 울렸다. `key`는 타이머를 걸 때 실은 연결 열쇠다.
+    fn timer(&mut self, cx: &mut Context<'_, ()>, timer: TimerId, key: usize) {
+        // 그 열쇠의 연결이 이 타이머를 건 연결인지 번호로 확인한다. 연결이 닫히고 그 자리를 다른 연결이
+        // 쓰고 있다면 번호가 다르다.
+        let Some(conn) = self.conns.get_mut(key).and_then(Option::as_mut) else {
+            return;
+        };
+        if conn.timer != Some(timer) {
+            return;
+        }
+        // 울린 타이머의 번호는 이미 죽었다.
+        conn.timer = None;
+        if !conn.connected {
+            // 연결 제한 시간이 다 됐다.
+            eprintln!(
+                "connect {}: timed out after {:?}",
+                conn.target, self.connect_timeout
+            );
+            return self.close(cx, key);
+        }
+        // 유휴 제한 시간. 타이머를 건 뒤에 바이트가 오갔으면 마지막 활동에서 다시 잰 기한으로 새로 걸고,
+        // 아니면 닫는다.
+        if let Some(idle) = self.idle_timeout {
+            let deadline = conn.last_activity + idle;
+            if deadline > Instant::now() {
+                conn.timer = Some(cx.set_timer(deadline, key));
+                return;
+            }
+        }
+        self.close(cx, key);
     }
 }
 
@@ -314,17 +403,30 @@ struct Args {
     // (듣는 주소, 대상 주소)
     pairs: Vec<(String, String)>,
     threads: usize,
+    connect_timeout: Duration,
+    idle_timeout: Option<Duration>,
     stats: bool,
 }
 
 fn usage() -> ! {
-    eprintln!("usage: redis_relay -pair LISTEN=TARGET [-pair ...] -threads N [-stats]");
+    eprintln!(
+        "usage: redis_relay -pair LISTEN=TARGET [-pair ...] -threads N \
+         [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats]"
+    );
     std::process::exit(2)
 }
 
 fn parse() -> Args {
+    // 정수 값을 하나 읽는다.
+    fn number(value: Option<String>) -> u64 {
+        value
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_else(|| usage())
+    }
     let mut pairs = Vec::new();
     let mut threads = None;
+    let mut connect_timeout_ms = 5000;
+    let mut idle_timeout_s = 0;
     let mut stats = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -336,14 +438,19 @@ fn parse() -> Args {
                 _ => usage(),
             },
             "-threads" => threads = args.next().and_then(|s| s.parse().ok()).filter(|&n| n >= 1),
+            "-connect-timeout-ms" => connect_timeout_ms = number(args.next()),
+            "-idle-timeout-s" => idle_timeout_s = number(args.next()),
             "-stats" => stats = true,
             _ => usage(),
         }
     }
     match threads {
-        Some(threads) if !pairs.is_empty() => Args {
+        Some(threads) if !pairs.is_empty() && connect_timeout_ms >= 1 => Args {
             pairs,
             threads,
+            connect_timeout: Duration::from_millis(connect_timeout_ms),
+            // 0이면 유휴 제한 시간을 쓰지 않는다.
+            idle_timeout: (idle_timeout_s > 0).then(|| Duration::from_secs(idle_timeout_s)),
             stats,
         },
         _ => usage(),
@@ -370,17 +477,20 @@ fn main() -> io::Result<()> {
 
     let runtime = {
         let (targets, counters) = (Arc::clone(&targets), Arc::clone(&counters));
+        let (connect_timeout, idle_timeout) = (args.connect_timeout, args.idle_timeout);
         builder.start(move |_cx| Relay {
             targets: Arc::clone(&targets),
             counters: Arc::clone(&counters),
             conns: Vec::new(),
             routes: Vec::new(),
+            connect_timeout,
+            idle_timeout,
         })?
     };
     for (addr, target) in runtime.local_addrs().iter().zip(targets.iter()) {
         eprintln!(
-            "redis_relay threads={} listen={addr} target={target}",
-            args.threads
+            "redis_relay threads={} listen={addr} target={target} connect_timeout={:?} idle_timeout={:?}",
+            args.threads, args.connect_timeout, args.idle_timeout
         );
     }
     if args.stats {
