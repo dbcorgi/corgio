@@ -1,0 +1,174 @@
+//! 스레드 밖에서 스레드로 들어가는 길: 스레드마다 하나인 우편함과 깨우개, 그리고 멈춤 표시.
+
+use mio::net::TcpStream;
+use mio::Waker;
+use std::error::Error;
+use std::fmt;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::Arc;
+
+/// 우편함에 들어가는 것.
+pub(crate) enum Mail<M> {
+    /// 듣기 소켓을 가진 스레드가 받아서 이 스레드에 맡긴 연결. 아직 어느 Poll에도 등록된 적이 없다.
+    Accepted {
+        listener: usize,
+        stream: TcpStream,
+        peer: SocketAddr,
+    },
+    /// [`Handle::send`]로 보낸 메시지.
+    Message(M),
+}
+
+/// 스레드 하나의 우편함에 넣는 쪽 끝과, 그 스레드의 Poll을 깨우는 깨우개.
+pub(crate) struct Remote<M> {
+    pub(crate) sender: Sender<Mail<M>>,
+    pub(crate) waker: Waker,
+}
+
+struct Shared<M> {
+    remotes: Box<[Remote<M>]>,
+    stopped: AtomicBool,
+    // 런타임이 받은 연결의 순번.
+    accepted: AtomicUsize,
+}
+
+/// 런타임의 스레드에 메시지를 보내고 런타임을 멈추는 손잡이.
+///
+/// 복제할 수 있고 어느 스레드로든 옮길 수 있다. 런타임 밖의 스레드에서도 쓸 수 있다.
+/// [`Runtime::handle`](crate::Runtime::handle)이나 [`Context::handle`](crate::Context::handle)에서 얻는다.
+pub struct Handle<M> {
+    shared: Arc<Shared<M>>,
+}
+
+impl<M> Handle<M> {
+    pub(crate) fn new(remotes: Vec<Remote<M>>) -> Handle<M> {
+        Handle {
+            shared: Arc::new(Shared {
+                remotes: remotes.into_boxed_slice(),
+                stopped: AtomicBool::new(false),
+                accepted: AtomicUsize::new(0),
+            }),
+        }
+    }
+
+    /// 런타임의 스레드 수.
+    pub fn threads(&self) -> usize {
+        self.shared.remotes.len()
+    }
+
+    /// `thread`번 스레드에 메시지를 보낸다. 그 스레드의 [`Handler::message`](crate::Handler::message)가
+    /// 메시지마다 꼭 한 번 불린다. 같은 보낸 쪽에서 같은 스레드로 간 메시지는 보낸 순서대로 도착한다.
+    ///
+    /// 기다리지 않는다. 우편함에는 상한이 없으므로, 받는 스레드가 처리하는 것보다 빨리 보내면 쌓인다.
+    ///
+    /// # Errors
+    ///
+    /// 그 스레드가 이미 끝났으면(런타임이 멈췄으면) 메시지를 [`SendError`]에 담아 돌려준다.
+    ///
+    /// # Panics
+    ///
+    /// `thread`가 [`threads`](Handle::threads) 이상이면 패닉한다. 스레드를 깨우지 못했을 때도 패닉한다
+    /// (깨우개의 파일 디스크립터가 망가진 경우뿐이다).
+    pub fn send(&self, thread: usize, message: M) -> Result<(), SendError<M>> {
+        // 돌아오는 우편은 방금 넣으려던 그 메시지다.
+        if let Err(Mail::Message(message)) = self.post(thread, Mail::Message(message)) {
+            return Err(SendError(message));
+        }
+        Ok(())
+    }
+
+    /// 모든 스레드에 멈추라고 알린다. 여러 번 불러도 된다.
+    ///
+    /// 각 스레드는 하던 핸들러 호출을 마치고 루프를 끝낸다. 아직 처리하지 않은 이벤트·차례·메시지는
+    /// 버려지고, 스레드가 끝나면서 그 스레드의 핸들러가 버려진다. 끝나기를 기다리려면
+    /// [`Runtime::join`](crate::Runtime::join)을 쓴다.
+    ///
+    /// # Panics
+    ///
+    /// 스레드를 깨우지 못하면 패닉한다(깨우개의 파일 디스크립터가 망가진 경우뿐이다).
+    pub fn stop(&self) {
+        if !self.shared.stopped.swap(true, Ordering::Release) {
+            for thread in 0..self.threads() {
+                self.wake(thread);
+            }
+        }
+    }
+
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.shared.stopped.load(Ordering::Acquire)
+    }
+
+    /// 우편을 넣고 그 스레드를 깨운다. 그 스레드가 이미 끝났으면 우편을 돌려준다.
+    pub(crate) fn post(&self, thread: usize, mail: Mail<M>) -> Result<(), Mail<M>> {
+        self.shared.remotes[thread]
+            .sender
+            .send(mail)
+            .map_err(|error| error.0)?;
+        self.wake(thread);
+        Ok(())
+    }
+
+    /// 런타임이 받은 연결의 순번을 하나 뽑는다. 0부터 시작한다.
+    pub(crate) fn next_accepted(&self) -> usize {
+        self.shared.accepted.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn wake(&self, thread: usize) {
+        // 깨우개는 eventfd에 쓰거나 kqueue 사용자 이벤트를 켜는 일이라, 실패는 fd가 망가졌다는 뜻이다.
+        // 넘어가면 그 스레드가 영영 깨지 않을 수 있으므로 여기서 드러낸다.
+        self.shared.remotes[thread]
+            .waker
+            .wake()
+            .expect("failed to wake an event-loop thread");
+    }
+}
+
+impl<M> Clone for Handle<M> {
+    fn clone(&self) -> Handle<M> {
+        Handle {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+}
+
+impl<M> fmt::Debug for Handle<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Handle")
+            .field("threads", &self.threads())
+            .field("stopped", &self.is_stopped())
+            .finish()
+    }
+}
+
+/// [`Handle::send`]가 실패했을 때 돌려주는 오류. 받는 스레드가 이미 끝났다는 뜻이고,
+/// 보내지 못한 메시지를 담고 있다.
+pub struct SendError<M>(pub M);
+
+impl<M> fmt::Debug for SendError<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SendError").finish_non_exhaustive()
+    }
+}
+
+impl<M> fmt::Display for SendError<M> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("sending to an event-loop thread that has stopped")
+    }
+}
+
+impl<M> Error for SendError<M> {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+
+    // 소켓을 실은 메시지를 보내는 손잡이를 스레드 사이에 옮기고 함께 쓸 수 있어야 한다.
+    #[test]
+    fn handle_is_send_and_sync() {
+        assert_send_sync::<Handle<std::net::TcpStream>>();
+    }
+}

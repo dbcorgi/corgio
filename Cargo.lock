@@ -3,6 +3,13 @@
 version = 4
 
 [[package]]
+name = "dbcorgi-pool"
+version = "0.1.0"
+dependencies = [
+ "mio",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -17,13 +24,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys",
-]
-
-[[package]]
-name = "ownpool"
-version = "0.1.0"
-dependencies = [
- "mio",
 ]
 
 [[package]]
