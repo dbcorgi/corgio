@@ -10,6 +10,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dbcorgi-pool-examples"
+version = "0.0.0"
+dependencies = [
+ "dbcorgi-pool",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
