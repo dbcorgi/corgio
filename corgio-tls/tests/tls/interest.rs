@@ -53,13 +53,14 @@ fn handshake_answer_that_does_not_fit_the_socket_needs_writable() {
 
 // 한가한 연결의 핸들러는 거듭 불리지 않는다. Windows에서는 소켓의 읽기가 `WouldBlock`으로 끝날 때마다
 // 등록된 방향이 모두 다시 켜져서, 읽기와 쓰기 이벤트를 함께 등록해 둔 소켓에는 쓰기 이벤트가 또 온다. 그
-// 이벤트에 스트림을 또 읽으면 `WouldBlock`이 또 이벤트를 부르고, 스레드가 헛돈다. `WouldBlock`을 돌려준
-// 호출을 그 방향의 이벤트가 올 때까지 다시 부르지 않는 핸들러(`TlsStream`의 6번 규칙)는 헛돌지 않는다.
+// 이벤트에 소켓을 또 읽으면 `WouldBlock`이 또 이벤트를 부르고, 스레드가 헛돈다. 이 테스트의 핸들러는
+// 막힌 방향을 따로 적어 두지 않고 이벤트마다 `ready`를 부른 뒤 `flush`와 `read`를 모두 부른다. 막힌
+// 읽기는 스트림이 소켓을 건드리지 않으므로(`TlsStream`의 0번과 6번) 헛돌지 않아야 한다.
 #[test]
 fn idle_connection_does_not_wake_the_thread() {
     // 연결을 한가한 채로 두는 시간과, 그동안 받아도 되는 준비 이벤트의 수. 이유 없는 이벤트 한두 번은 약속에
     // 어긋나지 않는다. 헛도는 핸들러는 이 시간에 수천 번 불린다.
-    const IDLE: Duration = Duration::from_millis(300);
+    const IDLE: Duration = Duration::from_millis(500);
     const IDLE_EVENTS: usize = 4;
     let pki = Pki::new(0);
     let versions = common::versions()[0];

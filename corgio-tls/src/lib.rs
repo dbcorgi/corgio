@@ -9,13 +9,14 @@
 //!
 //! 핸들러가 지킬 것은 [`TlsStream`]에 적혀 있다. 줄이면 이렇다.
 //!
+//! - 이벤트를 받으면 먼저 [`TlsStream::ready`]에 그 이벤트를 준다.
 //! - 만든 뒤 바로, 그리고 기다리던 이벤트가 올 때마다 [`TlsStream::handshake`]를 불러 `true`가 될 때까지
 //!   핸드셰이크를 끝낸다. 제한 시간은 핸들러가 타이머로 건다.
 //! - `true`가 되면 그 자리에서 읽기와 쓰기를 한 번씩 해 본다.
 //! - 읽기 이벤트에는 `WouldBlock`까지 읽거나 차례를 요청한다(소켓과 같은 규칙이다).
 //! - 쓰기 이벤트에는 [`flush`](std::io::Write::flush)를 부른다.
-//! - `WouldBlock`을 돌려준 호출은 그 방향의 이벤트가 올 때까지 다시 부르지 않는다. Windows에서는 이것을
-//!   어기면 스레드가 헛돈다.
+//! - `WouldBlock`을 돌려준 방향은 스트림이 기억하고, 그 방향의 이벤트가 오기 전에는 소켓을 건드리지
+//!   않는다. 그래서 이벤트가 무엇이든 `read`와 `flush`를 불러도 Windows에서 헛돌지 않는다.
 //! - 보내기를 끝낼 때는 [`TlsStream::close_write`]를 부른다.
 //!
 //! 아래는 TLS로 받은 바이트를 세고 버리는 서버다. 인증서를 읽어 [`rustls::ServerConfig`]를 만드는 일은
@@ -36,10 +37,6 @@
 //!     tls: TlsStream,
 //!     established: bool,
 //!     received: usize,
-//!     // 소켓의 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 쪽은 내려 두고, 그 방향의 이벤트가 오면
-//!     // 올린다.
-//!     readable: bool,
-//!     writable: bool,
 //! }
 //!
 //! // 한 차례가 어떻게 끝났는지.
@@ -57,26 +54,15 @@
 //!     fn flush(&mut self) -> io::Result<()> {
 //!         match self.tls.flush() {
 //!             // 아직 다 받지 않는다. 다음 쓰기 이벤트를 기다린다.
-//!             Err(e) if e.kind() == ErrorKind::WouldBlock => self.writable = false,
-//!             result => result?,
+//!             Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(()),
+//!             result => result,
 //!         }
-//!         Ok(())
 //!     }
 //!
 //!     fn pump(&mut self, mut budget: usize) -> io::Result<Turn> {
 //!         if !self.established {
-//!             // 답을 소켓이 받지 않았으면 쓰기 이벤트가, 아니면 읽기 이벤트가 와야 핸드셰이크가 나아간다.
-//!             // 기다리던 이벤트가 오기 전에는 다시 부르지 않는다.
-//!             let waits_for_write = self.tls.interest().is_writable();
-//!             if (waits_for_write && !self.writable) || (!waits_for_write && !self.readable) {
-//!                 return Ok(Turn::Wait);
-//!             }
+//!             // 막힌 방향의 이벤트가 오기 전에는 스트림이 소켓을 건드리지 않고 `false`를 돌려준다.
 //!             if !self.tls.handshake()? {
-//!                 if self.tls.interest().is_writable() {
-//!                     self.writable = false;
-//!                 } else {
-//!                     self.readable = false;
-//!                 }
 //!                 return Ok(Turn::Wait);
 //!             }
 //!             // 돌아가지 않고 아래에서 바로 읽어 본다. 핸드셰이크와 함께 온 평문에는 이벤트가 다시
@@ -87,10 +73,6 @@
 //!         loop {
 //!             if budget == 0 {
 //!                 return Ok(Turn::Yield);
-//!             }
-//!             // 읽을 것이 없었다면 읽기 이벤트가 오기 전에는 다시 읽지 않는다.
-//!             if !self.readable {
-//!                 return Ok(Turn::Wait);
 //!             }
 //!             let max = budget.min(buf.len());
 //!             match self.tls.read(&mut buf[..max]) {
@@ -108,10 +90,8 @@
 //!                     self.received += n;
 //!                     budget -= n;
 //!                 }
-//!                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
-//!                     self.readable = false;
-//!                     return Ok(Turn::Wait);
-//!                 }
+//!                 // 읽을 것이 없다. 다음 읽기 이벤트까지 스트림이 소켓을 다시 읽지 않는다.
+//!                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Turn::Wait),
 //!                 Err(e) => return Err(e),
 //!             }
 //!         }
@@ -163,9 +143,6 @@
 //!                 tls,
 //!                 established: false,
 //!                 received: 0,
-//!                 // 아직 막힌 적이 없다.
-//!                 readable: true,
-//!                 writable: true,
 //!             };
 //!             self.conns.insert(id, conn);
 //!             // 이벤트를 기다리지 않고 핸드셰이크를 한 번 해 본다.
@@ -176,10 +153,9 @@
 //!     // 이 예제는 그룹을 만들지 않으므로 같은 번호의 차례와 이벤트가 붙어 오지 않는다. 그룹을 만든
 //!     // 스레드에서는 붙어 올 수 있고, 그때 예산을 두 번 쓰지 않는 법은 `Handler::ready`에 적혀 있다.
 //!     fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, ready: Ready) {
-//!         // 이벤트가 알려 준 방향은 다시 해 볼 만하다.
+//!         // 무엇보다 먼저 이벤트를 스트림에 알린다. 이벤트가 알려 준 방향의 막힘이 풀린다.
 //!         if let Some(conn) = self.conns.get_mut(&id) {
-//!             conn.readable |= ready.is_readable();
-//!             conn.writable |= ready.is_writable();
+//!             conn.tls.ready(ready);
 //!         }
 //!         // 쓰기 이벤트에는 flush부터 한다.
 //!         self.pump(cx, id, ready.is_writable());

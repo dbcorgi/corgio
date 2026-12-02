@@ -374,6 +374,7 @@ impl Shared {
         // 패닉은 어느 정책에서든 여기서 잡는다. 그 태스크를 표에서 빼고 future를 버린 뒤에, 정책에
         // 따라 `JoinHandle`에 알리거나 런타임을 멈춘다(`retire`).
         let polled = panic::catch_unwind(AssertUnwindSafe(|| task.future.as_mut().poll(&mut cx)));
+        budget::clear();
         match polled {
             Ok(Poll::Pending) => {
                 let mut tasks = self.tasks.borrow_mut();
@@ -551,8 +552,7 @@ impl Shared {
             Op::Turn(group) => cx.request_turn(self.live(group).1),
             Op::Register(io, group) => {
                 let both = Interest::READABLE | Interest::WRITABLE;
-                let registered =
-                    cx.register_in(self.live(group).0, &mut *io.socket().borrow_mut(), both);
+                let registered = cx.register_in(self.live(group).0, &mut *io.socket(), both);
                 match registered {
                     Ok(id) => {
                         io.registered(id);
@@ -566,17 +566,17 @@ impl Shared {
                     self.place(id, Source::Vacant);
                     // 등록이 해제되지 않았어도 할 수 있는 일이 없다. 소켓은 곧 닫히고, 닫히면 OS가
                     // Poll에서 뺀다.
-                    let _ = cx.deregister(id, &mut *io.socket().borrow_mut());
+                    let _ = cx.deregister(id, &mut *io.socket());
                 }
             }
             Op::Rearm(io) => {
                 if let Some(id) = io.id() {
                     let both = Interest::READABLE | Interest::WRITABLE;
-                    let rearmed = cx.reregister(id, &mut *io.socket().borrow_mut(), both);
+                    let rearmed = cx.reregister(id, &mut *io.socket(), both);
                     if let Err(error) = rearmed {
                         // 이벤트를 더 받을 수 없는 소켓이다. 등록을 해제하고, 기다리는 쪽에 오류로 알린다.
                         self.place(id, Source::Vacant);
-                        let _ = cx.deregister(id, &mut *io.socket().borrow_mut());
+                        let _ = cx.deregister(id, &mut *io.socket());
                         io.failed(error);
                     }
                 }

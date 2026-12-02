@@ -7,24 +7,35 @@
 //! 차례를 넘긴다. tokio의 협조 예산(연산 128번)과 같은 구실이고, 단위만 바이트다.
 //!
 //! 값은 스레드마다 하나다. 태스크는 한 스레드에서 한 번에 하나만 돌기 때문이다.
+//!
+//! 태스크를 poll하는 동안이 아니면 예산은 없다(한도가 없다). 그래서 런타임의 태스크 밖에서 poll되는
+//! future(예: 다른 실행기에서 기다리는 채널의 `recv`)는 차례를 넘기려다 영영 기다리지 않는다.
 
 use std::cell::Cell;
 
 thread_local! {
-    static BUDGET: Cell<usize> = const { Cell::new(0) };
+    // 지금 poll하는 태스크에 남은 예산. 태스크를 poll하는 동안이 아니면 `None`이다.
+    static BUDGET: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
-/// 다음 태스크가 쓸 예산을 채운다.
+/// 다음 태스크가 쓸 예산을 채운다. 실행기가 태스크를 poll하기 직전에 부른다.
 pub(crate) fn refill(bytes: usize) {
-    BUDGET.set(bytes);
+    BUDGET.set(Some(bytes));
 }
 
-/// 지금 도는 태스크에 남은 예산.
+/// 태스크의 poll이 끝났다. 이 뒤로는 한도가 없다.
+pub(crate) fn clear() {
+    BUDGET.set(None);
+}
+
+/// 지금 도는 태스크에 남은 예산. 태스크를 poll하는 동안이 아니면 `usize::MAX`다.
 pub(crate) fn remaining() -> usize {
-    BUDGET.get()
+    BUDGET.get().unwrap_or(usize::MAX)
 }
 
 /// 옮긴 바이트만큼 예산을 깎는다.
 pub(crate) fn charge(bytes: usize) {
-    BUDGET.set(BUDGET.get().saturating_sub(bytes));
+    if let Some(left) = BUDGET.get() {
+        BUDGET.set(Some(left.saturating_sub(bytes)));
+    }
 }

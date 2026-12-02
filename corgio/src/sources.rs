@@ -75,6 +75,14 @@ pub struct Ready {
 }
 
 impl Ready {
+    /// 읽기와 쓰기 표시를 정해 이벤트를 만든다.
+    ///
+    /// 핸들러나 `corgio-tls`를 런타임 없이 테스트할 때 이벤트를 흉내 내는 데 쓴다. 런타임은 실제
+    /// 이벤트로만 만든다.
+    pub fn new(readable: bool, writable: bool) -> Ready {
+        Ready { readable, writable }
+    }
+
     pub(crate) fn from_event(event: &Event) -> Ready {
         let failed = event.is_error();
         Ready {

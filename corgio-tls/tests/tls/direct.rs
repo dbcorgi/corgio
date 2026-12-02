@@ -1,9 +1,10 @@
 //! 런타임 없이 스트림을 직접 부르는 테스트. 소켓의 상태(상대가 읽지 않는다, 이쪽의 보내기가 닫혔다)를
-//! 테스트가 정해 놓고, 스트림이 그때 돌려주는 값을 하나씩 본다. 준비 이벤트를 기다리는 대신 `WouldBlock`이
-//! 아닌 값이 나올 때까지 잠깐씩 쉬며 다시 부른다.
+//! 테스트가 정해 놓고, 스트림이 그때 돌려주는 값을 하나씩 본다. 준비 이벤트를 기다리는 대신 읽기와 쓰기
+//! 이벤트를 흉내 내어 `ready`에 주고, `WouldBlock`이 아닌 값이 나올 때까지 잠깐씩 쉬며 다시 부른다.
 
 use crate::common::{self, BlockingClient, Pki, Versions, NAME, SOCKET_BUFFER, TIMEOUT};
 use corgio::mio::net::TcpStream;
+use corgio::Ready;
 use corgio_tls::rustls::{ClientConnection, ServerConfig, StreamOwned};
 use corgio_tls::TlsStream;
 use socket2::SockRef;
@@ -25,11 +26,16 @@ fn sockets() -> (TcpStream, std::net::TcpStream) {
     (TcpStream::from_std(accepted), peer)
 }
 
-// `WouldBlock`이 아닌 값이 나올 때까지 다시 부른다. 제한 시간을 넘기면 패닉한다.
-fn retry<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+// `WouldBlock`이 아닌 값이 나올 때까지 다시 부른다. 부르기 전마다 읽기와 쓰기 이벤트가 왔다고 알려
+// 막힌 방향을 푼다. 제한 시간을 넘기면 패닉한다.
+fn retry<T>(
+    stream: &mut TlsStream,
+    mut call: impl FnMut(&mut TlsStream) -> io::Result<T>,
+) -> io::Result<T> {
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        match call() {
+        stream.ready(Ready::new(true, true));
+        match call(stream) {
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 assert!(
                     Instant::now() < deadline,
@@ -44,7 +50,7 @@ fn retry<T>(mut call: impl FnMut() -> io::Result<T>) -> io::Result<T> {
 
 // 핸드셰이크가 끝날 때까지 다시 부른다.
 fn handshake(stream: &mut TlsStream) -> io::Result<()> {
-    retry(|| match stream.handshake()? {
+    retry(stream, |stream| match stream.handshake()? {
         true => Ok(()),
         false => Err(ErrorKind::WouldBlock.into()),
     })
@@ -103,9 +109,12 @@ fn write_side_error_does_not_hide_what_was_read() {
 
         // 읽는 호출은 세션에 남은 암호문을 내보내려다 같은 오류를 만나지만, 읽은 것을 내준다.
         let mut buf = [0; 64];
-        let n = retry(|| stream.read(&mut buf)).unwrap();
+        let n = retry(&mut stream, |stream| stream.read(&mut buf)).unwrap();
         assert_eq!(&buf[..n], b"last words");
-        assert_eq!(retry(|| stream.read(&mut buf)).unwrap(), 0);
+        assert_eq!(
+            retry(&mut stream, |stream| stream.read(&mut buf)).unwrap(),
+            0
+        );
         // 쓰기 쪽 오류는 쓰는 호출이 알린다.
         assert_eq!(stream.flush().unwrap_err().kind(), ErrorKind::BrokenPipe);
     }
@@ -168,7 +177,7 @@ fn close_write_that_would_block_sends_fin_once_flushed() {
                 client.read_to_end(&mut received).map(|_| received)
             });
             // 쓰기 이벤트 대신 다시 부른다. Ok(())면 FIN까지 나갔다.
-            retry(|| stream.flush()).unwrap();
+            retry(&mut stream, |stream| stream.flush()).unwrap();
             reader.join().unwrap().unwrap()
         });
         assert!(

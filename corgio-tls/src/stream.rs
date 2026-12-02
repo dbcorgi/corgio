@@ -3,6 +3,7 @@
 use crate::error::StartError;
 use corgio::mio::net::TcpStream;
 use corgio::mio::Interest;
+use corgio::Ready;
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, Connection, ServerConfig, ServerConnection};
 use std::io::{self, ErrorKind, Read, Write};
@@ -26,11 +27,20 @@ enum Sending {
 /// 논블로킹 소켓 위의 TLS 스트림. 서버 쪽([`server`](TlsStream::server))과 클라이언트 쪽
 /// ([`client`](TlsStream::client))이 같은 타입이다.
 ///
+/// **이벤트를 받을 때마다 [`ready`](TlsStream::ready)를 불러야 한다.** 스트림은 소켓이
+/// [`WouldBlock`](ErrorKind::WouldBlock)을 돌려준 방향을 막힌 것으로 적고, 그 방향의 이벤트를 `ready`로
+/// 받기 전에는 다시 해 보지 않는다. 그래서 `ready`를 부르지 않으면 첫 `WouldBlock` 뒤로 연결이 멈춘다
+/// (아래 "핸들러가 지킬 것"의 0번).
+///
 /// 소켓은 스트림이 갖는다. 런타임에 등록하고 해제하는 일은 핸들러가 [`socket_mut`](TlsStream::socket_mut)으로
 /// 한다. 스트림은 런타임을 모르고, 핸들러가 부를 때만 소켓을 읽고 쓴다. 모든 호출은 막히지 않는다.
 ///
 /// # 핸들러가 지킬 것
 ///
+/// 0. **이벤트를 받으면 `read`나 `flush`보다 먼저 [`ready`](TlsStream::ready)에 그 이벤트를 준다.**
+///    스트림은 소켓의 읽기나 쓰기가 [`WouldBlock`](ErrorKind::WouldBlock)을 돌려준 방향을 기억하고, 그
+///    방향의 이벤트를 `ready`로 받기 전에는 그 방향으로 소켓을 건드리지 않는다(6번). 그래서 `ready`를
+///    부르지 않으면 막힌 방향이 영영 풀리지 않아 연결이 멈춘다.
 /// 1. **핸드셰이크를 먼저 끝낸다.** 만든 뒤에 이벤트를 기다리지 말고 [`handshake`](TlsStream::handshake)를
 ///    한 번 부르고, `false`면 기다리던 이벤트(6번)가 올 때마다 다시 부른다. `true`가 되기 전의
 ///    [`read`](Read::read), [`write`](Write::write), [`close_write`](TlsStream::close_write)는
@@ -49,25 +59,24 @@ enum Sending {
 ///    `flush`를 한다.
 /// 5. **받을 이벤트**는 읽기와 쓰기를 처음부터 함께 등록해 두거나, [`interest`](TlsStream::interest)가
 ///    알려 주는 대로 바꾼다.
-/// 6. **[`WouldBlock`](ErrorKind::WouldBlock)을 돌려준 호출은 그 방향의 이벤트가 올 때까지 다시 부르지
-///    않는다.**
-///    - `read`가 `WouldBlock`을 돌려줬으면 소켓에 읽을 것이 없는 것이다. 읽기 이벤트가 올 때까지 `read`를
-///      다시 부르지 않는다.
-///    - `write`가 `WouldBlock`을 돌려줬으면 소켓이 암호문을 받지 않는 것이다. 쓰기 이벤트가 올 때까지
-///      `write`를 다시 부르지 않는다. 다만 그사이 [`interest`](TlsStream::interest)에서 쓰기가 빠졌다면
-///      읽는 호출이 남은 암호문을 다 내보낸 것이니 다시 불러도 된다. `interest`를 따라 등록을 바꾸는
-///      핸들러는 그때 다시 불러야 한다. 쓰기 이벤트를 더는 받지 않기 때문이다. `write`가 `Ok`를 돌려주는
-///      동안에는 암호문이 세션에 남아 있어도 계속 써도 된다. 스트림이 버퍼 한도까지 받아 둔다.
-///    - `flush`는 쓰기 이벤트가 왔을 때 부른다(4번). 다른 때에 혹시나 하고 부르지 않는다.
-///      `close_write`가 `WouldBlock`을 돌려줬을 때 남은 일도 그 `flush`가 한다.
+/// 6. **[`WouldBlock`](ErrorKind::WouldBlock)을 돌려준 호출은 그 방향의 이벤트를 기다린다.** 그 전에
+///    다시 불러도 소켓을 건드리지 않고 같은 값을 돌려주므로 해가 없다. 그래서 이벤트가 무엇이든
+///    `ready`를 부른 뒤 `read`와 `flush`를 모두 부르는 단순한 핸들러도 헛돌지 않는다.
+///    - `read`가 `WouldBlock`을 돌려줬으면 소켓에 읽을 것이 없는 것이다. 읽기 이벤트를 기다린다. 그
+///      전의 `read`는 세션에 남은 평문만 돌려주고, 없으면 소켓을 읽지 않고 `WouldBlock`을 돌려준다.
+///    - `write`, `flush`, `close_write`가 `WouldBlock`을 돌려줬으면 소켓이 암호문을 받지 않는 것이다.
+///      쓰기 이벤트를 기다린다. 그 전의 쓰는 호출은 암호문을 세션에 둔 채 소켓에 쓰지 않는다. `write`는
+///      버퍼 한도까지는 평문을 받아 `Ok`를 돌려준다. `close_write`가 `WouldBlock`을 돌려줬을 때 남은
+///      일은 쓰기 이벤트에 부르는 `flush`가 한다(4번).
 ///    - `handshake`가 `false`를 돌려줬으면 [`interest`](TlsStream::interest)가 알려 준다. 쓰기가 들어
 ///      있으면 답을 소켓이 받지 않은 것이니 쓰기 이벤트를, 아니면 읽을 것이 없는 것이니 읽기 이벤트를
 ///      기다렸다가 다시 부른다.
 ///
-///    Linux와 macOS에서는 이것을 어겨도 헛된 시스템 콜 하나로 끝나지만, Windows에서는 그 헛된 호출이
-///    이벤트를 다시 부르고 그 이벤트에 또 헛되이 부르는 일이 되풀이되어 스레드가 헛돈다
-///    ([`Handler::ready`](corgio::Handler::ready)의 "막힌 쪽은 다시 해 보지 않는다"). 크레이트 문서의
-///    예제가 이 규칙대로 쓴 핸들러다.
+///    스트림이 막힌 방향을 기억하는 까닭은 Windows다. Windows에서는 소켓의 어느 연산이든
+///    `WouldBlock`을 돌려주면 `mio`가 등록된 방향을 모두 다시 켜고, 다시 켠 방향이 준비돼 있으면
+///    이벤트가 또 온다([`Handler::ready`](corgio::Handler::ready)의 "막힌 쪽은 다시 해 보지 않는다").
+///    그 이벤트에 막힌 방향을 다시 해 보면 같은 일이 끝없이 되풀이되어 스레드가 헛돈다. Linux와
+///    macOS에서는 막힌 방향의 헛된 시스템 콜 하나가 줄어들 뿐이다.
 ///
 /// `read`, `write`, `flush`, `handshake`, `close_write`는 [`Interrupted`](ErrorKind::Interrupted)를
 /// 돌려주지 않는다. 소켓이 그 오류를 내면 안에서 다시 해 본다.
@@ -113,6 +122,9 @@ pub struct TlsStream {
     // 세션이 복호화해 들고 있는 평문 바이트 수.
     plaintext: usize,
     sending: Sending,
+    // 소켓의 읽기, 쓰기가 `WouldBlock`을 돌려준 뒤 그 방향의 준비 이벤트를 아직 받지 못했다.
+    blocked_read: bool,
+    blocked_write: bool,
 }
 
 impl TlsStream {
@@ -189,6 +201,8 @@ impl TlsStream {
             session,
             plaintext: 0,
             sending: Sending::Open,
+            blocked_read: false,
+            blocked_write: false,
         };
         // 세션은 한 번에 조금씩만 받으므로 다 들어갈 때까지 넣고 처리한다. 빈 조각을 넣으면 세션이
         // 그것을 TCP의 끝으로 여기므로, 남은 것이 있을 때만 넣는다.
@@ -285,17 +299,32 @@ impl TlsStream {
         self.flush()
     }
 
+    /// 이 소켓에 온 준비 이벤트를 알린다. 이벤트가 알려 준 방향의 막힘을 푼다: 읽기 이벤트면 다음
+    /// `read`와 `handshake`가 소켓을 다시 읽고, 쓰기 이벤트면 다음 쓰는 호출이 소켓에 다시 쓴다.
+    ///
+    /// 이벤트를 받을 때마다 `read`나 `flush`보다 먼저 부른다([`TlsStream`]의 0번). 소켓을 건드리지
+    /// 않는다.
+    pub fn ready(&mut self, ready: Ready) {
+        if ready.is_readable() {
+            self.blocked_read = false;
+        }
+        if ready.is_writable() {
+            self.blocked_write = false;
+        }
+    }
+
     /// 이 소켓이 지금 받아야 할 이벤트. 언제나 읽기가 들어 있고, 세션에 소켓으로 나가지 못한 암호문이
     /// 남아 있으면 쓰기가 더해진다.
     ///
     /// 읽기와 쓰기 이벤트를 처음부터 함께 등록해 두는 핸들러는 이 값에 맞춰 등록을 바꿀 필요가 없다.
     /// Linux와 macOS에서는 이벤트가 상태가 바뀔 때만 오므로 쓸 것이 없을 때 쓰기 이벤트가 거듭 오지 않는다.
     /// Windows에서는 소켓의 읽기가 `WouldBlock`으로 끝날 때마다 쓰기 이벤트가 한 번 더 올 수 있는데,
-    /// `WouldBlock`을 돌려준 호출을 다시 부르지 않는 핸들러([`TlsStream`]의 6번)에게는 그 이벤트에 할 일이
-    /// 없다. 읽기만 등록해 두는 핸들러는 스트림의 메서드를 부른 뒤마다 이 값을 보고, 등록해 둔 것과 다르면
-    /// [`Context::reregister`](corgio::Context::reregister)로 바꾼다. 쓰기가 들어 있는 동안에는
-    /// 쓰기 이벤트가 와야 나아가는 일이 있다: 핸드셰이크의 답을 못 보냈거나, `write`가 `WouldBlock`을
-    /// 돌려줬거나, `write`나 `close_write`가 받은 것이 소켓에 다 나가지 못했다.
+    /// 그 이벤트에 `ready`를 부르고 `read`와 `flush`를 불러도 막힌 읽기는 소켓을 건드리지 않으므로
+    /// ([`TlsStream`]의 6번) 이벤트가 되풀이되지 않는다. 소켓의 어느 방향이 막혔는지는 이 값이 아니라
+    /// 스트림이 기억한다. 읽기만 등록해 두는 핸들러는 스트림의 메서드를 부른 뒤마다 이 값을 보고,
+    /// 등록해 둔 것과 다르면 [`Context::reregister`](corgio::Context::reregister)로 바꾼다. 쓰기가
+    /// 들어 있는 동안에는 쓰기 이벤트가 와야 나아가는 일이 있다: 핸드셰이크의 답을 못 보냈거나,
+    /// `write`가 `WouldBlock`을 돌려줬거나, `write`나 `close_write`가 받은 것이 소켓에 다 나가지 못했다.
     pub fn interest(&self) -> Interest {
         if self.session.wants_write() {
             Interest::READABLE | Interest::WRITABLE
@@ -394,9 +423,17 @@ impl TlsStream {
     // 소켓에서 암호문을 한 번 읽어 세션에 넣고 처리한다. 읽은 바이트 수를 돌려준다. 0이면 상대가 TCP를
     // 닫았다. 세션에 보낼 암호문이 있으면(처리하다가 만든 답, 앞서 못 보낸 것) 내보내 본다.
     fn pull(&mut self) -> io::Result<usize> {
+        // 읽기가 막힌 뒤 읽기 이벤트가 아직 오지 않았다. 소켓을 건드리지 않는다.
+        if self.blocked_read {
+            return Err(ErrorKind::WouldBlock.into());
+        }
         let read = loop {
             match self.session.read_tls(&mut self.socket) {
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    self.blocked_read = true;
+                    return Err(e);
+                }
                 result => break result?,
             }
         };
@@ -504,10 +541,18 @@ impl Write for TlsStream {
     /// 쓰기 이벤트가 오면 다시 부른다. 핸드셰이크 중에도 부를 수 있다.
     fn flush(&mut self) -> io::Result<()> {
         while self.session.wants_write() {
+            // 쓰기가 막힌 뒤 쓰기 이벤트가 아직 오지 않았다. 암호문을 세션에 둔 채 소켓을 건드리지 않는다.
+            if self.blocked_write {
+                return Err(ErrorKind::WouldBlock.into());
+            }
             match self.session.write_tls(&mut self.socket) {
                 Ok(0) => return Err(ErrorKind::WriteZero.into()),
                 Ok(_) => {}
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    self.blocked_write = true;
+                    return Err(e);
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -530,6 +575,10 @@ mod tests {
     use rustls::pki_types::PrivateKeyDer;
     use rustls::RootCertStore;
     use std::net::TcpListener;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
 
     // 한쪽 세션이 보낼 것을 모두 다른 쪽 세션에 넣고 처리한다.
     fn transfer(from: &mut Connection, to: &mut Connection) {
@@ -544,12 +593,8 @@ mod tests {
         }
     }
 
-    // 세션은 상대의 close_notify를 받은 뒤로는 바이트를 받지 않는다. 그런 세션에 prefix를 넣으면 한
-    // 바이트도 줄지 않는데, 그때 받아 줄 때까지 돌지 않고 오류와 함께 소켓을 돌려주는지 본다. 소켓에서
-    // 읽은 바이트만으로는 세션이 이 상태에 이르지 못하므로(핸드셰이크는 이쪽의 답이 나가야 끝난다),
-    // 세션을 메모리에서 그 상태로 만들어 넣는다.
-    #[test]
-    fn prefix_after_close_notify_is_an_error_not_a_loop() {
+    // 핸드셰이크를 메모리에서 끝낸 서버 쪽과 클라이언트 쪽 세션.
+    fn established_sessions() -> (Connection, Connection) {
         let name = "localhost".to_string();
         let certified = rcgen::generate_simple_self_signed(vec![name.clone()]).unwrap();
         let certificate = certified.cert.der().clone();
@@ -570,6 +615,137 @@ mod tests {
             transfer(&mut client, &mut server);
             transfer(&mut server, &mut client);
         }
+        (server, client)
+    }
+
+    // 맺어진 소켓 한 쌍: 스트림에 줄 논블로킹 소켓과 논블로킹 상대 소켓.
+    fn sockets() -> (TcpStream, std::net::TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (peer, _) = listener.accept().unwrap();
+        local.set_nonblocking(true).unwrap();
+        peer.set_nonblocking(true).unwrap();
+        (TcpStream::from_std(local), peer)
+    }
+
+    // 상대 소켓에서 읽을 수 있는 것을 다 읽는다. 새 바이트가 `quiet` 동안 오지 않으면 멈추고, 읽은 바이트
+    // 수를 돌려준다.
+    fn drain(peer: &mut std::net::TcpStream, quiet: Duration) -> usize {
+        let mut buf = vec![0; 64 * 1024];
+        let mut total = 0;
+        let mut last = Instant::now();
+        while last.elapsed() < quiet {
+            match peer.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    last = Instant::now();
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(1))
+                }
+                Err(e) => panic!("peer read: {e}"),
+            }
+        }
+        total
+    }
+
+    // 읽기가 `WouldBlock`을 받은 뒤에는 소켓에 바이트가 와도, 읽기 이벤트를 `ready`로 받기 전에는 소켓을
+    // 읽지 않는다. 쓰기 이벤트로는 풀리지 않는다.
+    #[test]
+    fn blocked_read_is_not_retried_until_a_read_event() {
+        let (mut server, client) = established_sessions();
+        let (socket, mut peer) = sockets();
+        let mut stream = TlsStream::start(socket, client, &[]).unwrap();
+        let mut buf = [0; 64];
+        assert_eq!(
+            stream.read(&mut buf).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+
+        server.writer().write_all(b"hello").unwrap();
+        while server.wants_write() {
+            server.write_tls(&mut peer).unwrap();
+        }
+        // 바이트가 이쪽 소켓에 닿을 때까지 기다린다. peek은 바이트를 소켓에 남겨 둔다.
+        let deadline = Instant::now() + TIMEOUT;
+        while !matches!(stream.socket().peek(&mut buf), Ok(n) if n > 0) {
+            assert!(Instant::now() < deadline, "the record never arrived");
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(
+            stream.read(&mut buf).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        stream.ready(Ready::new(false, true));
+        assert_eq!(
+            stream.read(&mut buf).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        // 스트림은 소켓을 읽지 않았다. 바이트가 그대로 있다.
+        assert!(matches!(stream.socket().peek(&mut buf), Ok(n) if n > 0));
+
+        stream.ready(Ready::new(true, false));
+        let n = stream.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello");
+    }
+
+    // 쓰기가 `WouldBlock`을 받은 뒤에는 소켓에 자리가 나도, 쓰기 이벤트를 `ready`로 받기 전에는 소켓에
+    // 쓰지 않는다. 암호문은 세션에 남아 있다가 쓰기 이벤트 뒤의 `flush`로 나간다.
+    #[test]
+    fn blocked_write_is_not_retried_until_a_write_event() {
+        const QUIET: Duration = Duration::from_millis(100);
+        let (_server, client) = established_sessions();
+        let (socket, mut peer) = sockets();
+        let mut stream = TlsStream::start(socket, client, &[]).unwrap();
+        let chunk = [7; 16 * 1024];
+        let mut taken = 0;
+        loop {
+            match stream.write(&chunk) {
+                Ok(n) => taken += n,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("write: {e}"),
+            }
+            assert!(taken < 1024 * 1024 * 1024, "the socket never refused");
+        }
+        assert!(stream.interest().is_writable());
+
+        // 상대가 다 읽어 이쪽 소켓에 자리가 난다. 세션에는 암호문이 남아 있다.
+        assert!(drain(&mut peer, QUIET) > 0);
+        assert_eq!(stream.flush().unwrap_err().kind(), ErrorKind::WouldBlock);
+        stream.ready(Ready::new(true, false));
+        assert_eq!(stream.flush().unwrap_err().kind(), ErrorKind::WouldBlock);
+        // 스트림은 소켓에 쓰지 않았다.
+        assert_eq!(drain(&mut peer, QUIET), 0);
+        assert!(stream.interest().is_writable());
+
+        stream.ready(Ready::new(false, true));
+        let deadline = Instant::now() + TIMEOUT;
+        let mut sent = 0;
+        loop {
+            match stream.flush() {
+                Ok(()) => break,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    sent += drain(&mut peer, Duration::from_millis(10));
+                    stream.ready(Ready::new(false, true));
+                }
+                Err(e) => panic!("flush: {e}"),
+            }
+            assert!(Instant::now() < deadline, "the session never emptied");
+        }
+        sent += drain(&mut peer, QUIET);
+        assert!(sent > 0);
+        assert!(!stream.interest().is_writable());
+    }
+
+    // 세션은 상대의 close_notify를 받은 뒤로는 바이트를 받지 않는다. 그런 세션에 prefix를 넣으면 한
+    // 바이트도 줄지 않는데, 그때 받아 줄 때까지 돌지 않고 오류와 함께 소켓을 돌려주는지 본다. 소켓에서
+    // 읽은 바이트만으로는 세션이 이 상태에 이르지 못하므로(핸드셰이크는 이쪽의 답이 나가야 끝난다),
+    // 세션을 메모리에서 그 상태로 만들어 넣는다.
+    #[test]
+    fn prefix_after_close_notify_is_an_error_not_a_loop() {
+        let (mut server, mut client) = established_sessions();
         client.send_close_notify();
         transfer(&mut client, &mut server);
 

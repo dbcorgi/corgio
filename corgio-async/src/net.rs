@@ -15,7 +15,7 @@ use crate::executor::{self, Op};
 use crate::task::park;
 use corgio::mio;
 use corgio::{Id, Ready};
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, Ref, RefCell, RefMut};
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::poll_fn;
@@ -62,9 +62,42 @@ impl Direction {
     }
 }
 
+/// 소켓을 쥔 것: 소켓 그대로이거나, 소켓을 품은 TLS 스트림(`tls` 모듈).
+pub(crate) enum Transport {
+    Tcp(mio::net::TcpStream),
+    #[cfg(any(feature = "tls", feature = "tls-ring"))]
+    Tls(Box<corgio_tls::TlsStream>),
+    /// 소켓을 TLS 스트림으로 옮기는 동안 잠깐 비어 있다. 옮기는 함수(`Io::start_tls`) 밖에서는 보이지
+    /// 않는다.
+    #[cfg(any(feature = "tls", feature = "tls-ring"))]
+    Moving,
+}
+
+impl Transport {
+    fn socket(&self) -> &mio::net::TcpStream {
+        match self {
+            Transport::Tcp(socket) => socket,
+            #[cfg(any(feature = "tls", feature = "tls-ring"))]
+            Transport::Tls(tls) => tls.socket(),
+            #[cfg(any(feature = "tls", feature = "tls-ring"))]
+            Transport::Moving => unreachable!("the socket is only absent inside Io::start_tls"),
+        }
+    }
+
+    fn socket_mut(&mut self) -> &mut mio::net::TcpStream {
+        match self {
+            Transport::Tcp(socket) => socket,
+            #[cfg(any(feature = "tls", feature = "tls-ring"))]
+            Transport::Tls(tls) => tls.socket_mut(),
+            #[cfg(any(feature = "tls", feature = "tls-ring"))]
+            Transport::Moving => unreachable!("the socket is only absent inside Io::start_tls"),
+        }
+    }
+}
+
 /// [`TcpStream`]과 실행기가 함께 쓰는 소켓 하나의 상태.
 pub(crate) struct Io {
-    socket: RefCell<mio::net::TcpStream>,
+    socket: RefCell<Transport>,
     registration: Cell<Registration>,
     // 등록(또는 다시 등록)에 실패한 이유. 기다리는 쪽마다 같은 오류를 받도록 나눠 쓴다.
     failure: OnceCell<Arc<io::Error>>,
@@ -74,8 +107,13 @@ pub(crate) struct Io {
 
 impl Io {
     /// 실행기가 등록하거나 등록을 해제할 때 쓰는 소켓.
-    pub(crate) fn socket(&self) -> &RefCell<mio::net::TcpStream> {
-        &self.socket
+    pub(crate) fn socket(&self) -> RefMut<'_, mio::net::TcpStream> {
+        RefMut::map(self.socket.borrow_mut(), Transport::socket_mut)
+    }
+
+    // 읽고 쓰는 데 쓰는 소켓.
+    fn tcp(&self) -> Ref<'_, mio::net::TcpStream> {
+        Ref::map(self.socket.borrow(), Transport::socket)
     }
 
     /// 실행기가 소켓을 등록했다.
@@ -113,6 +151,17 @@ impl Io {
 
     /// 준비 이벤트가 왔다. 이벤트가 알려 준 방향만 켜고, 그 방향을 기다리던 태스크만 깨운다.
     pub(crate) fn ready(&self, ready: Ready) {
+        #[cfg(any(feature = "tls", feature = "tls-ring"))]
+        if let Transport::Tls(tls) = &mut *self.socket.borrow_mut() {
+            // TLS 스트림에 알려 막힌 방향을 푼다(`corgio_tls::TlsStream`의 0번 규칙). 쓰기 이벤트에는
+            // 세션에 남은 암호문을 여기서 내보낸다(4번 규칙). 읽는 태스크가 만든 답(경보)은
+            // 쓰는 태스크가 없어도 이렇게 나가므로, 읽는 태스크는 쓰기 방향을 기다리지 않는다. 내보내다
+            // 난 오류는 소켓에 남아 다음에 쓰는 호출이 알린다.
+            tls.ready(ready);
+            if ready.is_writable() {
+                let _ = tls.flush();
+            }
+        }
         if ready.is_readable() {
             self.read.wake();
         }
@@ -124,17 +173,31 @@ impl Io {
     // `direction`이 준비될 때까지 기다리게 한다: waker를 맡기고, 아직 등록하지 않은 소켓이면 등록을
     // 요청한다. 같은 방향을 기다리던 다른 태스크가 있었으면 그 waker는 버려진다.
     fn wait(self: &Rc<Self>, cx: &mut Context<'_>, direction: &Direction) -> io::Result<()> {
-        match self.registration.get() {
-            Registration::Idle => {
-                self.registration.set(Registration::Requested);
-                let shared = executor::current();
-                shared.defer(Op::Register(Rc::clone(self), shared.current_group()));
-            }
-            Registration::Failed => return Err(self.failure()),
-            Registration::Requested | Registration::Done(_) => {}
+        if let Registration::Failed = self.registration.get() {
+            return Err(self.failure());
         }
+        self.request_registration();
         park(&direction.waiter, cx.waker());
         Ok(())
+    }
+
+    // 아직 등록을 요청하지 않은 소켓이면 지금 도는 태스크의 그룹에 등록하도록 요청한다. 요청했거나,
+    // 등록됐거나, 등록에 실패한 소켓에는 아무 일도 하지 않는다.
+    fn request_registration(self: &Rc<Self>) {
+        if let Registration::Idle = self.registration.get() {
+            self.registration.set(Registration::Requested);
+            let shared = executor::current();
+            shared.defer(Op::Register(Rc::clone(self), shared.current_group()));
+        }
+    }
+
+    /// 등록을 요청했거나 등록을 마쳤다.
+    #[cfg(all(test, any(feature = "tls", feature = "tls-ring")))]
+    pub(crate) fn registration_requested(&self) -> bool {
+        matches!(
+            self.registration.get(),
+            Registration::Requested | Registration::Done(_)
+        )
     }
 
     // 쓰기 이벤트를 다시 기다리게 한다: 쓰기 표시를 내리고, 실행기에 이 소켓을 다시 등록하게 한다.
@@ -187,7 +250,7 @@ impl Io {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            let result = op(&self.socket.borrow(), len.min(budget));
+            let result = op(&self.tcp(), len.min(budget));
             match result {
                 Ok(n) => {
                     // 0바이트로 끝난 연산(상대가 보내기를 끝낸 뒤의 읽기, 빈 버퍼)도 하나로 센다.
@@ -199,6 +262,71 @@ impl Io {
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(error) => return Poll::Ready(Err(error)),
             }
+        }
+    }
+}
+
+/// TLS 층(`tls` 모듈)이 기다리는, 소켓의 한 방향.
+#[cfg(any(feature = "tls", feature = "tls-ring"))]
+#[derive(Clone, Copy)]
+pub(crate) enum Side {
+    Read,
+    Write,
+}
+
+#[cfg(any(feature = "tls", feature = "tls-ring"))]
+impl Io {
+    /// 소켓을 TLS 스트림으로 옮긴다. `start`가 실패하면 소켓을 되돌려 두고 그 오류를 돌려준다. 소켓의
+    /// 등록은 그대로 쓴다.
+    ///
+    /// 옮긴 소켓은 아직 등록하지 않았으면 등록을 요청한다. TLS 스트림은 태스크가 기다리지 않아도 쓰기
+    /// 이벤트에 세션에 남은 암호문을 내보내야 하므로(`Io::ready`), 핸드셰이크가 한 번도 기다리지 않고
+    /// 끝나더라도 이벤트를 받고 있어야 한다. 등록에 실패하면 다음에 기다리는 연산이 그 오류를 받는다.
+    pub(crate) fn start_tls(
+        self: &Rc<Self>,
+        start: impl FnOnce(mio::net::TcpStream) -> Result<corgio_tls::TlsStream, corgio_tls::StartError>,
+    ) -> io::Result<()> {
+        let mut transport = self.socket.borrow_mut();
+        let Transport::Tcp(socket) = std::mem::replace(&mut *transport, Transport::Moving) else {
+            unreachable!("only a plain TcpStream starts TLS");
+        };
+        match start(socket) {
+            Ok(tls) => {
+                *transport = Transport::Tls(Box::new(tls));
+                drop(transport);
+                self.request_registration();
+                Ok(())
+            }
+            Err(error) => {
+                let (error, socket) = error.into_parts();
+                *transport = Transport::Tcp(socket);
+                Err(error)
+            }
+        }
+    }
+
+    /// TLS 스트림을 빌려 `f`를 부른다.
+    pub(crate) fn with_tls<R>(&self, f: impl FnOnce(&mut corgio_tls::TlsStream) -> R) -> R {
+        match &mut *self.socket.borrow_mut() {
+            Transport::Tls(tls) => f(tls),
+            _ => unreachable!("the socket has not started TLS"),
+        }
+    }
+
+    /// `side`의 준비 이벤트를 기다리게 한다: 깨우개를 맡기고, 아직 등록하지 않은 소켓이면 등록을
+    /// 요청한다. `Pending`이거나, 등록에 실패했으면 그 오류다.
+    pub(crate) fn poll_wait<T>(
+        self: &Rc<Self>,
+        cx: &mut Context<'_>,
+        side: Side,
+    ) -> Poll<io::Result<T>> {
+        let direction = match side {
+            Side::Read => &self.read,
+            Side::Write => &self.write,
+        };
+        match self.wait(cx, direction) {
+            Ok(()) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
         }
     }
 }
@@ -246,7 +374,7 @@ impl TcpStream {
     fn new(socket: mio::net::TcpStream, ready: bool) -> TcpStream {
         TcpStream {
             io: Rc::new(Io {
-                socket: RefCell::new(socket),
+                socket: RefCell::new(Transport::Tcp(socket)),
                 registration: Cell::new(Registration::Idle),
                 failure: OnceCell::new(),
                 read: Direction::new(ready),
@@ -279,7 +407,7 @@ impl TcpStream {
             // 이유 없이 온 이벤트면 상대 주소가 아직 없으므로, 쓰기 이벤트를 다시 받게 해 두고 한 번
             // 더 기다린다.
             let connected = {
-                let socket = io.socket.borrow();
+                let socket = io.tcp();
                 match socket.take_error()? {
                     Some(error) => Err(error),
                     None => socket.peer_addr(),
@@ -292,7 +420,7 @@ impl TcpStream {
             }
         }
         // 수락한 연결과 같게 맞춘다. 맺어진 뒤에 켠다.
-        io.socket.borrow().set_nodelay(true)?;
+        io.tcp().set_nodelay(true)?;
         // 맺어진 뒤의 읽기는 수락한 연결과 마찬가지로 우선 해 본다.
         io.read.ready.set(true);
         Ok(stream)
@@ -344,12 +472,18 @@ impl TcpStream {
     /// 연결의 읽는 쪽, 쓰는 쪽, 또는 양쪽을 닫는다. 쓰는 쪽만 닫으면([`Shutdown::Write`]) 상대는
     /// 그때까지 보낸 것을 다 받은 뒤에 끝(0바이트)을 보고, 이쪽은 계속 읽을 수 있다.
     pub fn shutdown(&self, how: Shutdown) -> io::Result<()> {
-        self.io.socket.borrow().shutdown(how)
+        self.io.tcp().shutdown(how)
     }
 
     /// 상대의 주소.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        self.io.socket.borrow().peer_addr()
+        self.io.tcp().peer_addr()
+    }
+
+    /// 실행기와 함께 쓰는 소켓의 상태. TLS 층이 같은 등록 위에서 스트림을 돌리는 데 쓴다.
+    #[cfg(any(feature = "tls", feature = "tls-ring"))]
+    pub(crate) fn io(&self) -> &Rc<Io> {
+        &self.io
     }
 }
 
@@ -385,7 +519,7 @@ impl TcpStream {
 impl fmt::Debug for TcpStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TcpStream")
-            .field("socket", &*self.io.socket.borrow())
+            .field("socket", &*self.io.tcp())
             .finish_non_exhaustive()
     }
 }

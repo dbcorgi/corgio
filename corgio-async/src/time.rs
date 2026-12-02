@@ -1,4 +1,4 @@
-//! 시간: [`sleep`], [`sleep_until`], [`timeout`].
+//! 시간: [`sleep`], [`sleep_until`], [`timeout`], [`interval`].
 //!
 //! 타이머는 `corgio`의 스레드별 타이머([`corgio::Context::set_timer`])에 건다. 그래서 건 스레드에서만
 //! 울리고, 기한 전에는 울리지 않으며, 일이 없는 스레드는 가장 가까운 기한까지 잔다.
@@ -10,10 +10,10 @@ use corgio::TimerId;
 use std::cell::Cell;
 use std::error::Error;
 use std::fmt;
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
+use std::task::{ready, Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 /// [`Sleep`] 하나와 실행기가 함께 쓰는 타이머의 상태.
@@ -127,6 +127,113 @@ pub fn sleep_until(deadline: Instant) -> Sleep {
     Sleep {
         deadline: Some(deadline),
         timer: None,
+    }
+}
+
+/// 일정한 주기로 울리는 타이머. [`interval`]로 만들고 [`tick`](Interval::tick)으로 기다린다.
+///
+/// 첫 기한은 만든 때이고, 그 뒤의 기한은 주기만큼씩 늘어난다. 기한에 늦게 기다리면(태스크가 다른 일을
+/// 하느라 늦었으면) 지난 기한 하나에 바로 울리고, 그사이 놓친 기한들은 건너뛴다: 다음 기한은 방금 울린
+/// 기한에 주기의 정수 배를 더한 시각 가운데 지금보다 뒤인 가장 이른 것이다. 그래서 늦어진 만큼 몰아서
+/// 울리지 않고, 기한은 처음 기한에서 주기의 정수 배 자리를 지킨다.
+///
+/// 늦은 `tick`(첫 `tick`이 아니고, 기다리기 시작할 때 기한이 이미 지났다)은 끝나기 전에 같은 스레드의
+/// 다른 태스크에 차례를 한 번 넘긴다. 그래서 한 번 도는 데 주기보다 오래 걸리는 루프도 스레드를
+/// 독차지하지 않는다.
+///
+/// ```
+/// use corgio::Builder;
+/// use corgio_async::interval;
+/// use std::time::Duration;
+///
+/// # fn main() -> std::io::Result<()> {
+/// let (done, finished) = std::sync::mpsc::channel();
+/// let runtime = corgio_async::start(Builder::new().threads(1), move |_thread| {
+///     let done = done.clone();
+///     async move {
+///         let mut ticks = interval(Duration::from_millis(10));
+///         let first = ticks.tick().await;
+///         let second = ticks.tick().await;
+///         // 기한은 처음 기한에서 주기의 정수 배 자리에 있다. 늦었다면 놓친 기한을 건너뛴다.
+///         assert!(second > first);
+///         assert_eq!((second - first).as_nanos() % Duration::from_millis(10).as_nanos(), 0);
+///         done.send(()).unwrap();
+///     }
+/// })?;
+/// finished.recv().unwrap();
+/// runtime.stop();
+/// runtime.join()
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct Interval {
+    period: Duration,
+    // 다음 기한. 나타낼 수 없을 만큼 멀어지면 `None`이고, 더 울리지 않는다.
+    next: Option<Instant>,
+    // 첫 `tick`이 끝났다.
+    ticked: bool,
+}
+
+impl Interval {
+    /// 다음 기한이 되면 그 기한을 낸다. 첫 `tick`은 바로 끝난다.
+    ///
+    /// 낸 값은 울린 시각이 아니라 기한이다. 기한 전에는 끝나지 않고, 얼마나 늦게 끝나는지는
+    /// [`sleep`]과 같이 약속하지 않는다.
+    ///
+    /// 취소에 안전하다. 끝나기 전에 버려진 future는 기한을 넘기지 않으므로, 다음 `tick`이 같은 기한을
+    /// 기다린다.
+    pub fn tick(&mut self) -> impl Future<Output = Instant> + '_ {
+        let mut sleep = Sleep {
+            deadline: self.next,
+            timer: None,
+        };
+        let mut first_poll = true;
+        poll_fn(move |cx| {
+            if first_poll {
+                first_poll = false;
+                // 늦은 tick은 다른 태스크에 차례를 한 번 넘긴다. 기한은 아직 넘기지 않으므로 이 사이에
+                // 버려져도 다음 `tick`이 같은 기한을 낸다.
+                let late = self.ticked && self.next.is_some_and(|next| next <= Instant::now());
+                if late {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+            }
+            ready!(Pin::new(&mut sleep).poll(cx));
+            // 끝났다면 기한이 있었다.
+            let fired = self.next.expect("a finished sleep has a deadline");
+            self.next = next_deadline(fired, self.period, Instant::now());
+            self.ticked = true;
+            Poll::Ready(fired)
+        })
+    }
+
+    /// 주기.
+    pub fn period(&self) -> Duration {
+        self.period
+    }
+}
+
+// `fired`에 `period`의 정수 배를 더한 시각 가운데 `now`보다 뒤인 가장 이른 것. 나타낼 수 없으면 `None`.
+fn next_deadline(fired: Instant, period: Duration, now: Instant) -> Option<Instant> {
+    let late = now.saturating_duration_since(fired).as_nanos();
+    let periods = late / period.as_nanos() + 1;
+    let ahead = u64::try_from(periods * period.as_nanos()).ok()?;
+    fired.checked_add(Duration::from_nanos(ahead))
+}
+
+/// `period`마다 울리는 [`Interval`]을 만든다. 첫 기한은 지금이라 첫 [`tick`](Interval::tick)은 바로
+/// 끝난다. 놓친 기한을 어떻게 다루는지는 [`Interval`]에 적혀 있다.
+///
+/// # Panics
+///
+/// `period`가 0이면 패닉한다.
+pub fn interval(period: Duration) -> Interval {
+    assert!(!period.is_zero(), "the interval period must not be zero");
+    Interval {
+        period,
+        next: Some(Instant::now()),
+        ticked: false,
     }
 }
 

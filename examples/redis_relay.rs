@@ -110,6 +110,14 @@ impl Sock {
         }
     }
 
+    // 이 소켓에 온 준비 이벤트를 TLS 스트림에 알린다(`TlsStream`의 0번 규칙). 스트림은 이벤트가 알려 준
+    // 방향의 막힘을 푼다. 평문 소켓은 막힌 방향을 핸들러의 표시(`readable`, `writable`)로만 다룬다.
+    fn ready(&mut self, ready: Ready) {
+        if let Sock::Tls(tls) = self {
+            tls.ready(ready);
+        }
+    }
+
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self {
             Sock::Plain(stream) => stream.read(buf),
@@ -623,6 +631,7 @@ impl Relay {
             return;
         };
         // 이벤트가 알려 준 방향은 다시 해 볼 만하다.
+        conn.socks[sock].ready(ready);
         conn.readable[sock] |= ready.is_readable();
         conn.writable[sock] |= ready.is_writable();
         if !conn.established {

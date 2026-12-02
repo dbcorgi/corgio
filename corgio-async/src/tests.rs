@@ -253,3 +253,119 @@ fn registration_failure_reaches_the_waiters_with_the_original_error() {
         }
     });
 }
+
+/// TLS 층의 안쪽을 보는 테스트.
+#[cfg(any(feature = "tls", feature = "tls-ring"))]
+mod tls {
+    use super::{connect, serve};
+    use crate::executor::{POLLS, READY_CALLS};
+    use crate::tls::rustls::pki_types::pem::PemObject;
+    use crate::tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+    use crate::tls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+    use crate::tls::TlsStream;
+    use crate::{accept, sleep, spawn, TcpStream};
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // `tests/certs`의 자체 서명 인증서로 만든 서버 설정과, 그 인증서를 믿는 클라이언트 설정.
+    fn configs() -> (Arc<ServerConfig>, Arc<ClientConfig>) {
+        let pem = include_bytes!("../tests/certs/localhost.pem");
+        let certificate = CertificateDer::from_pem_slice(pem).unwrap();
+        let key = include_bytes!("../tests/certs/localhost.key");
+        let key = PrivateKeyDer::from_pem_slice(key).unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(certificate.clone()).unwrap();
+        let server = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)
+            .unwrap();
+        let client = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        (Arc::new(server), Arc::new(client))
+    }
+
+    // TLS로 넘어간 소켓은 한 번도 기다리지 않았어도 등록을 요청해 둔다. 그래야 핸드셰이크가 기다리지
+    // 않고 끝난 스트림도 쓰기 이벤트를 받아 세션에 남은 암호문을 내보낸다.
+    #[test]
+    fn starting_tls_requests_registration() {
+        let (server, client) = configs();
+        serve(move |addr| {
+            let (server, client) = (Arc::clone(&server), Arc::clone(&client));
+            async move {
+                let _plain = connect(addr);
+                let (stream, _peer) = accept(0).await.unwrap();
+                let io = Rc::clone(stream.io());
+                assert!(!io.registration_requested());
+                io.start_tls(|socket| corgio_tls::TlsStream::server(socket, server.clone(), &[]))
+                    .unwrap();
+                assert!(io.registration_requested());
+
+                // 서버와 클라이언트가 돌려준 스트림도 등록을 요청해 두었다.
+                let accepted = spawn(async move {
+                    let (stream, _peer) = accept(0).await.unwrap();
+                    let tls = TlsStream::server(stream, server, &[]).await.unwrap();
+                    assert!(tls.io().registration_requested());
+                });
+                let stream = TcpStream::connect(addr).await.unwrap();
+                let name = ServerName::try_from("localhost").unwrap();
+                let tls = TlsStream::client(stream, client, name, &[]).await.unwrap();
+                assert!(tls.io().registration_requested());
+                accepted.await.unwrap();
+            }
+        });
+    }
+
+    // 한가한 TLS 연결은 스레드를 깨우지 않는다(`idle_connection_does_not_wake_the_thread`와 같은 꼴).
+    // 서버와 클라이언트가 모두 이 스레드에 있으므로 소켓이 둘이고, 상한도 그만큼 잡는다.
+    #[test]
+    fn idle_tls_connection_does_not_wake_the_thread() {
+        const IDLE: Duration = Duration::from_millis(500);
+        const IDLE_EVENTS: usize = 8;
+        const IDLE_POLLS: usize = 8 + 1;
+        let (server, client) = configs();
+        let (events, polls) = serve(move |addr| {
+            let (server, client) = (Arc::clone(&server), Arc::clone(&client));
+            async move {
+                spawn(async move {
+                    let (stream, _peer) = accept(0).await.unwrap();
+                    let tls = TlsStream::server(stream, server, &[]).await.unwrap();
+                    let mut buf = [0; 64];
+                    loop {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => tls.write_all(&buf[..n]).await.unwrap(),
+                        }
+                    }
+                });
+                let stream = TcpStream::connect(addr).await.unwrap();
+                let name = ServerName::try_from("localhost").unwrap();
+                let tls = TlsStream::client(stream, client, name, &[]).await.unwrap();
+                let exchange = |message: &'static [u8; 4]| {
+                    let tls = &tls;
+                    async move {
+                        tls.write_all(message).await.unwrap();
+                        let mut reply = [0; 4];
+                        let mut filled = 0;
+                        while filled < 4 {
+                            filled += tls.read(&mut reply[filled..]).await.unwrap();
+                        }
+                        assert_eq!(&reply, message);
+                    }
+                };
+                exchange(b"ping").await;
+                // 왕복에 딸린 이벤트가 다 전해질 시간을 준다.
+                sleep(Duration::from_millis(100)).await;
+                let before = (READY_CALLS.get(), POLLS.get());
+                sleep(IDLE).await;
+                let idle = (READY_CALLS.get() - before.0, POLLS.get() - before.1);
+                // 그 뒤에도 이벤트가 제대로 온다.
+                exchange(b"pong").await;
+                idle
+            }
+        });
+        assert!(events <= IDLE_EVENTS, "{events} events while idle");
+        assert!(polls <= IDLE_POLLS, "{polls} polls while idle");
+    }
+}

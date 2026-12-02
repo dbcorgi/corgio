@@ -53,7 +53,9 @@ pub struct Client {
     runtime: Running<Dial>,
     /// 차례 예산을 다 써서 물러난 횟수.
     pub yields: Arc<AtomicUsize>,
-    /// `write`가 `WouldBlock`을 돌려준 횟수.
+    /// 쓰는 호출(`write`, `flush`, `close_write`)이 `WouldBlock`을 돌려준 횟수. 소켓이 암호문을 받지
+    /// 않은 것이 이 셋 가운데 어느 호출에서 드러날지는 스트림이 세션에 쌓아 둔 양과 이벤트의 때에
+    /// 달렸으므로 모두 센다.
     pub blocked_writes: Arc<AtomicUsize>,
 }
 
@@ -145,10 +147,13 @@ struct Conn {
 impl Conn {
     // 쓰기 이벤트가 왔다. 세션에 남은 암호문을 내보낸다. 소켓이 아직 다 받지 않으면 다음 쓰기 이벤트를 기다린다.
     // 맺어지기 전의 소켓에는 쓰지 않는다. 그때의 쓰기 이벤트는 맺어졌다는 뜻이고 내보낼 것도 아직 없다.
-    fn flush(&mut self) -> io::Result<()> {
+    fn flush(&mut self, blocked_writes: &AtomicUsize) -> io::Result<()> {
         if self.connected {
             match self.tls.flush() {
-                Err(e) if e.kind() == ErrorKind::WouldBlock => self.writable = false,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    blocked_writes.fetch_add(1, Relaxed);
+                    self.writable = false;
+                }
                 result => result?,
             }
         }
@@ -213,7 +218,10 @@ impl Conn {
             // 다 보냈다. 보내기를 끝낸다. 암호문이 남았으면 쓰기 이벤트에 부르는 flush가 마저 내보낸다.
             match self.tls.close_write() {
                 Ok(()) => {}
-                Err(e) if e.kind() == ErrorKind::WouldBlock => self.writable = false,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    blocked_writes.fetch_add(1, Relaxed);
+                    self.writable = false;
+                }
                 Err(e) => return Err(e),
             }
         }
@@ -257,7 +265,7 @@ impl Dialer {
         };
         let handshaking = conn.negotiated.is_none();
         let flushed = match flush {
-            true => conn.flush(),
+            true => conn.flush(&self.blocked_writes),
             false => Ok(()),
         };
         let turn = flushed.and_then(|()| conn.pump(cx.turn_budget(), &self.blocked_writes));
@@ -325,6 +333,7 @@ impl Handler for Dialer {
 
     fn ready(&mut self, cx: &mut Context<'_, Dial>, id: Id, ready: Ready) {
         if let Some(conn) = self.conns.get_mut(&id.slot()) {
+            conn.tls.ready(ready);
             conn.readable |= ready.is_readable();
             conn.writable |= ready.is_writable();
         }

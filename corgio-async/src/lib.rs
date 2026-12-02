@@ -14,7 +14,17 @@
 //! - 태스크를 그룹([`Group`])에 넣으면 스레드의 시간이 그룹의 몫에 비례해 나뉜다.
 //! - 일이 없는 스레드는 잔다.
 //!
-//! 이 크레이트는 `corgio`에만 기대고, `unsafe` 코드가 없다.
+//! 이 크레이트는 `corgio`에만 기대고(`tls` 기능을 켜면 `corgio-tls`에도 기댄다), `unsafe` 코드가 없다.
+//!
+//! # 기능
+//!
+//! - `tls`(기본으로 꺼져 있음): [`TcpStream`] 위의 TLS 연결인 `tls::TlsStream`을 더한다. 암호화
+//!   백엔드는 aws-lc-rs다(`corgio-tls`의 기본 백엔드).
+//! - `tls-ring`(기본으로 꺼져 있음): `tls`와 같되 암호화 백엔드가 ring이다.
+//!
+//! 둘 다 `corgio-tls`의 TLS 1.2와 로그 기능을 함께 켠다. 둘을 함께 켜면 프로세스의 기본 백엔드가 정해지지
+//! 않아, 프로그램이 `rustls::crypto::CryptoProvider::install_default`로 정해 두지 않으면
+//! `ServerConfig::builder()`와 `ClientConfig::builder()`가 패닉한다.
 //!
 //! # 쓰는 법
 //!
@@ -83,7 +93,7 @@
 //!
 //! # 아직 없는 것
 //!
-//! 채널, 되풀이 타이머, TLS, 다른 생태계의 I/O 트레이트(`futures-io`, tokio) 구현은 아직 없다.
+//! 다른 생태계의 I/O 트레이트(`futures-io`, tokio) 구현은 아직 없다.
 //! 다른 태스크에 차례를 넘기기만 하는 함수(`yield_now`)와 그룹을 없애거나 몫을 바꾸는 함수도 없다.
 
 #![forbid(unsafe_code)]
@@ -94,16 +104,19 @@ mod executor;
 mod group;
 mod net;
 mod slab;
+pub mod sync;
 mod task;
 #[cfg(test)]
 mod tests;
 mod time;
+#[cfg(any(feature = "tls", feature = "tls-ring"))]
+pub mod tls;
 
 pub use executor::Wakeup;
 pub use group::{create_group, Group};
 pub use net::{accept, TcpStream};
 pub use task::{spawn, spawn_in, JoinError, JoinHandle};
-pub use time::{sleep, sleep_until, timeout, Elapsed, Sleep, Timeout};
+pub use time::{interval, sleep, sleep_until, timeout, Elapsed, Interval, Sleep, Timeout};
 
 use corgio::{Builder, Runtime};
 use executor::Executor;

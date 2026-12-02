@@ -30,6 +30,11 @@ fn multi_megabyte_payload_is_intact_in_both_directions() {
             Some(versions[0].version)
         );
         assert!(server.stats.yields.load(Relaxed) > 0);
+        // Linux와 macOS에서는 줄인 보내는 버퍼(4 KiB)가 4 MiB를 한 번에 받지 못하므로 소켓이 암호문을
+        // 받지 않는 때가 생긴다. 그 뒤 쓰기 이벤트가 오기 전에 불린 쓰는 호출(`write`가 세션을 다 채웠을
+        // 때, `flush`, `close_write`)은 소켓을 건드리지 않고 `WouldBlock`을 돌려준다. 그 가운데 어느
+        // 호출이 먼저 불릴지는 이벤트의 때에 달렸으므로 셈은 셋을 모두 센다.
+        //
         // 쓰기가 막혔는지는 Windows에서 보지 않는다. 이 테스트는 소켓의 보내는 버퍼를 줄여 쓰기가 막히게
         // 하는데, Windows의 논블로킹 쓰기는 줄인 버퍼보다 훨씬 많이 받아 준다(읽지 않는 상대에게도 버퍼의
         // 열 배를 한 번에 받는다). 그래서 서로 쉬지 않고 읽는 두 런타임 사이에서는 쓰기가 한 번도 막히지

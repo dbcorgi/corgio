@@ -29,6 +29,9 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # corgio-async의 tls 기능은 기본으로 꺼져 있다. --all-features는 corgio-tls의 두 암호화 백엔드를 함께
+      # 켜므로 쓰지 않는다.
+      - run: cargo clippy -p corgio-async --all-targets --features tls --locked -- -D warnings
 
   test:
     strategy:
@@ -41,6 +44,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo test -p corgio-async --features tls --locked --no-fail-fast
 
   # 기본이 아닌 암호화 백엔드(ring)로 TLS 크레이트를 빌드하고 테스트한다.
   test-ring:
@@ -54,3 +58,4 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test -p corgio-tls --locked --no-default-features --features ring
+      - run: cargo test -p corgio-async --locked --features tls-ring

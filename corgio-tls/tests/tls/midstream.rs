@@ -175,7 +175,10 @@ impl Handler for Starter {
         self.conns.insert(id, Conn::Plain { stream, line });
     }
 
-    fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, _ready: Ready) {
+    fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, ready: Ready) {
+        if let Some(Conn::Tls { tls, .. }) = self.conns.get_mut(&id) {
+            tls.ready(ready);
+        }
         self.pump(cx, id);
     }
 }

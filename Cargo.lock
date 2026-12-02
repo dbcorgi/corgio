@@ -121,6 +121,7 @@ name = "corgio-async"
 version = "0.1.0"
 dependencies = [
  "corgio",
+ "corgio-tls",
 ]
 
 [[package]]

@@ -56,7 +56,9 @@ pub struct Stats {
     pub yields: AtomicUsize,
     /// 그 가운데, 물러날 때 세션에 복호화된 평문이 남아 있던 횟수.
     pub buffered_yields: AtomicUsize,
-    /// `write`가 `WouldBlock`을 돌려준 횟수.
+    /// 쓰는 호출(`write`, `flush`, `close_write`)이 `WouldBlock`을 돌려준 횟수. 이 핸들러는 이벤트마다
+    /// `flush`부터 하므로, 소켓이 암호문을 받지 않은 것은 `write`보다 `flush`에서 먼저 드러나는 일이
+    /// 잦다. 그래서 모두 센다.
     pub blocked_writes: AtomicUsize,
     /// 핸드셰이크가 끝난 그 호출에서 이미 평문이 세션에 들어 있던 횟수.
     pub early_plaintext: AtomicUsize,
@@ -160,43 +162,26 @@ struct Conn {
     end: usize,
     // 상대가 보내기를 끝냈다.
     eof: bool,
-    // 소켓의 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 쪽은 내려 두고, 그 방향의 이벤트가 오면
-    // 올린다(`TlsStream`의 6번 규칙).
-    readable: bool,
-    writable: bool,
 }
 
+// 이 핸들러는 막힌 방향을 따로 적어 두지 않는다. 이벤트마다 `TlsStream::ready`를 부른 뒤 무엇이든 해
+// 보고, 막힌 방향은 스트림이 소켓을 건드리지 않고 `WouldBlock`을 돌려준다(`TlsStream`의 0번과 6번).
 impl Conn {
-    // 쓰기 이벤트가 왔다. 세션에 남은 암호문을 내보낸다. 소켓이 아직 다 받지 않으면 다음 쓰기 이벤트를 기다린다.
-    fn flush(&mut self) -> io::Result<()> {
+    // 세션에 남은 암호문을 내보낸다. 소켓이 아직 다 받지 않으면 다음 쓰기 이벤트를 기다린다.
+    fn flush(&mut self, stats: &Stats) -> io::Result<()> {
         match self.tls.flush() {
-            Err(e) if e.kind() == ErrorKind::WouldBlock => self.writable = false,
-            result => result?,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                stats.blocked_writes.fetch_add(1, Relaxed);
+                Ok(())
+            }
+            result => result,
         }
-        Ok(())
-    }
-
-    // 쓰기가 막혀 있는가: 스트림이 `WouldBlock`을 돌려준 뒤로 쓰기 이벤트가 오지 않았고, 소켓이 받지 않은
-    // 암호문이 세션에 그대로 있다. 그사이 읽는 호출이 암호문을 다 내보냈다면 막혀 있지 않다. 그때는
-    // `interest`에서 쓰기가 빠지므로, `interest`를 따라 등록을 바꾸는 핸들러에게는 쓰기 이벤트가 오지 않는다.
-    fn blocked(&self) -> bool {
-        !self.writable && self.tls.interest().is_writable()
     }
 
     fn pump(&mut self, mut budget: usize, stats: &Stats) -> io::Result<Turn> {
         if self.negotiated.is_none() {
-            // 보낼 것을 소켓이 받지 않았으면 쓰기 이벤트가, 아니면 읽기 이벤트가 와야 핸드셰이크가 나아간다.
-            let waits_for_write = self.tls.interest().is_writable();
-            if (waits_for_write && !self.writable) || (!waits_for_write && !self.readable) {
-                return Ok(Turn::Wait);
-            }
+            // 답을 소켓이 받지 않았거나, 상대의 다음 메시지가 아직 오지 않았다.
             if !self.tls.handshake()? {
-                // 답을 소켓이 받지 않았거나, 상대의 다음 메시지가 아직 오지 않았다.
-                if self.tls.interest().is_writable() {
-                    self.writable = false;
-                } else {
-                    self.readable = false;
-                }
                 return Ok(Turn::Wait);
             }
             let Connection::Server(session) = self.tls.connection() else {
@@ -213,16 +198,11 @@ impl Conn {
             // 돌아가지 않고 바로 읽어 본다. 핸드셰이크와 함께 온 평문에는 이벤트가 다시 오지 않는다.
         }
         loop {
-            // 돌려보낼 것이나 끝낼 것이 남았는데 쓰기가 막혀 있으면, 쓰기 이벤트를 기다린다.
-            if self.blocked() && (self.start < self.end || self.eof) {
-                return Ok(Turn::Wait);
-            }
             while self.start < self.end {
                 match self.tls.write(&self.buf[self.start..self.end]) {
                     Ok(n) => self.start += n,
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
                         stats.blocked_writes.fetch_add(1, Relaxed);
-                        self.writable = false;
                         return Ok(Turn::Wait);
                     }
                     Err(e) => return Err(e),
@@ -233,7 +213,7 @@ impl Conn {
                 return match self.tls.close_write() {
                     Ok(()) => Ok(Turn::Done),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        self.writable = false;
+                        stats.blocked_writes.fetch_add(1, Relaxed);
                         Ok(Turn::Wait)
                     }
                     Err(e) => Err(e),
@@ -241,9 +221,6 @@ impl Conn {
             }
             if budget == 0 {
                 return Ok(Turn::Yield);
-            }
-            if !self.readable {
-                return Ok(Turn::Wait);
             }
             let max = budget.min(self.buf.len());
             match self.tls.read(&mut self.buf[..max]) {
@@ -253,7 +230,6 @@ impl Conn {
                     budget -= n;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                    self.readable = false;
                     return Ok(Turn::Wait);
                 }
                 Err(e) => return Err(e),
@@ -271,14 +247,14 @@ struct Echo {
 }
 
 impl Echo {
-    // `flush`면 일하기 전에 세션에 남은 암호문을 내보낸다(쓰기 이벤트의 몫).
+    // `flush`면 일하기 전에 세션에 남은 암호문을 내보낸다.
     fn pump(&mut self, cx: &mut Context<'_, ()>, id: Id, flush: bool) {
         let Some(conn) = self.conns.get_mut(&id.slot()) else {
             return;
         };
         let handshaking = conn.negotiated.is_none();
         let flushed = match flush {
-            true => conn.flush(),
+            true => conn.flush(&self.stats),
             false => Ok(()),
         };
         let turn = flushed.and_then(|()| conn.pump(cx.turn_budget(), &self.stats));
@@ -375,21 +351,19 @@ impl Handler for Echo {
             start: 0,
             end: 0,
             eof: false,
-            readable: true,
-            writable: true,
         };
         self.conns.insert(id.slot(), conn);
         // 이벤트를 기다리지 않고 핸드셰이크를 한 번 해 본다.
         self.pump(cx, id, false);
     }
 
+    // 이벤트가 무엇이든 `flush`와 `read`를 해 본다. 막힌 방향은 스트림이 소켓을 건드리지 않는다.
     fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, ready: Ready) {
         self.stats.events.fetch_add(1, Relaxed);
         if let Some(conn) = self.conns.get_mut(&id.slot()) {
-            conn.readable |= ready.is_readable();
-            conn.writable |= ready.is_writable();
+            conn.tls.ready(ready);
         }
-        self.pump(cx, id, ready.is_writable());
+        self.pump(cx, id, true);
     }
 
     fn turn(&mut self, cx: &mut Context<'_, ()>, id: Id) {

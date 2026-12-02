@@ -10,3 +10,13 @@ categories = ["asynchronous", "network-programming"]
 
 [dependencies]
 corgio = { path = "../corgio", version = "0.1.0" }
+corgio-tls = { path = "../corgio-tls", version = "0.1.0", optional = true, default-features = false }
+
+[features]
+# corgio_async::tls: TcpStream 위의 TLS 연결. 둘 가운데 하나만 켠다. 암호화 백엔드만 다르고, 둘 다
+# corgio-tls의 기본 기능(TLS 1.2, 로그)을 함께 켠다.
+tls = ["dep:corgio-tls", "corgio-tls/aws-lc-rs", "corgio-tls/tls12", "corgio-tls/logging"]
+tls-ring = ["dep:corgio-tls", "corgio-tls/ring", "corgio-tls/tls12", "corgio-tls/logging"]
+
+[package.metadata.docs.rs]
+features = ["tls"]
