@@ -219,6 +219,7 @@ pub struct Context<'a, M> {
     pub(crate) timers: &'a mut Timers,
     pub(crate) handle: &'a Handle<M>,
     pub(crate) thread: usize,
+    pub(crate) cpu: Option<usize>,
     pub(crate) turn_budget: usize,
 }
 
@@ -473,6 +474,12 @@ impl<M> Context<'_, M> {
         self.handle.threads()
     }
 
+    /// 이 스레드가 고정된 CPU. 고정하지 않았거나 고정에 실패했으면 `None`이다. 핸들러를 만드는 함수가
+    /// 불릴 때 이미 고정돼 있다. CPU 번호를 매기는 법은 [`Placement`](crate::Placement)에 적혀 있다.
+    pub fn cpu(&self) -> Option<usize> {
+        self.cpu
+    }
+
     /// 한 번의 호출에서 한 연결이 처리할 바이트 수의 상한. [`Builder::turn_budget`](crate::Builder::turn_budget)으로
     /// 정한 값이다.
     pub fn turn_budget(&self) -> usize {
@@ -512,6 +519,7 @@ impl<M> fmt::Debug for Context<'_, M> {
         f.debug_struct("Context")
             .field("thread", &self.thread)
             .field("threads", &self.threads())
+            .field("cpu", &self.cpu)
             .field("turn_budget", &self.turn_budget)
             .finish_non_exhaustive()
     }

@@ -9,6 +9,29 @@ use std::thread;
 const DEFAULT_EVENT_CAPACITY: usize = 1024;
 const DEFAULT_TURN_BUDGET: usize = 64 * 1024;
 
+/// 스레드를 CPU에 어떻게 놓을지. [`Builder::placement`]로 정한다.
+///
+/// CPU 번호는 OS의 논리 CPU 번호다.
+///
+/// - 리눅스: 커널이 매긴 논리 CPU 번호(`taskset`, `/proc/cpuinfo`의 `processor`와 같다).
+/// - 윈도우: 프로세서 그룹을 그룹 순서대로 이어 붙여 센 번호. 그룹 `g`의 `k`번 프로세서는 `g`보다 앞선
+///   그룹들의 활성 프로세서 수를 더한 값에 `k`를 더한 번호다.
+/// - 그 밖의 OS(맥 포함)는 고정을 지원하지 않는다.
+///
+/// 고정에 실패한 스레드는 고정되지 않은 채로 돈다. 런타임은 그래도 시작되고, 시작할 때 실패한 스레드와
+/// 까닭을 표준 오류에 한 줄로 찍는다. 어느 스레드가 고정됐는지는 [`Runtime::cpus`]와 [`Context::cpu`]로
+/// 안다.
+#[non_exhaustive]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Placement {
+    /// 고정하지 않는다. 운영체제가 스레드를 놓는다. 기본값.
+    #[default]
+    Unpinned,
+    /// i번 스레드를 `cpus[i]`번 CPU에 고정한다. 스레드는 핸들러를 만드는 함수를 부르기 전에 고정되므로,
+    /// 핸들러가 처음 쓰는 메모리는 고정된 CPU에서 처음 닿는다.
+    Cpus(Vec<usize>),
+}
+
 /// 런타임의 설정을 모아 [`start`](Builder::start)로 런타임을 띄운다.
 #[derive(Clone, Debug)]
 pub struct Builder {
@@ -16,21 +39,24 @@ pub struct Builder {
     event_capacity: usize,
     turn_budget: usize,
     listen: Vec<SocketAddr>,
+    placement: Placement,
 }
 
 impl Builder {
     /// 기본 설정: 스레드 수는 [`std::thread::available_parallelism`], 이벤트 버퍼는 1024개,
-    /// 차례 예산은 64 KiB, 듣기 소켓은 없음.
+    /// 차례 예산은 64 KiB, 듣기 소켓은 없음, CPU에 고정하지 않음.
     pub fn new() -> Builder {
         Builder {
             threads: None,
             event_capacity: DEFAULT_EVENT_CAPACITY,
             turn_budget: DEFAULT_TURN_BUDGET,
             listen: Vec::new(),
+            placement: Placement::Unpinned,
         }
     }
 
-    /// 스레드 수. 스레드는 시작할 때 모두 만들어지고, 도는 동안 늘거나 줄지 않는다.
+    /// 스레드 수. 스레드는 시작할 때 모두 만들어지고, 도는 동안 늘거나 줄지 않는다. 부르지 않았고
+    /// [`Placement::Cpus`]를 정했으면 그 목록의 길이가 스레드 수다.
     pub fn threads(mut self, threads: usize) -> Builder {
         self.threads = Some(threads);
         self
@@ -58,15 +84,26 @@ impl Builder {
         self
     }
 
+    /// 스레드를 CPU에 어떻게 놓을지. 기본값은 [`Placement::Unpinned`]다.
+    pub fn placement(mut self, placement: Placement) -> Builder {
+        self.placement = placement;
+        self
+    }
+
     /// 스레드를 띄워 런타임을 시작한다.
     ///
     /// `factory`는 스레드마다 그 스레드에서 한 번씩 불려 그 스레드의 핸들러를 만든다. 그래서 핸들러는
     /// `Send`가 아니어도 된다. `factory`가 받는 [`Context`]로 스레드 번호를 알 수 있고, 처음부터 필요한
     /// 소스를 등록할 수도 있다. 이 함수는 `factory`가 다 불리기를 기다리지 않고 돌아온다.
     ///
+    /// [`Placement::Cpus`]를 정했으면 모든 스레드가 고정을 마치기(또는 실패하기)를 기다린 뒤에 돌아오고,
+    /// 고정하지 못한 스레드가 있으면 표준 오류에 한 줄을 찍는다.
+    ///
     /// # Errors
     ///
     /// 스레드 수·이벤트 버퍼·차례 예산이 0이면 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려준다.
+    /// [`Placement::Cpus`]의 목록이 비었거나, 같은 CPU가 두 번 들었거나, 길이가 [`threads`](Builder::threads)로
+    /// 정한 스레드 수와 다를 때도 그렇다. 고정에 실패한 것은 오류가 아니다.
     /// 스레드 수를 알아내지 못했거나, Poll을 만들지 못했거나, 주소에 묶지 못했거나, 스레드를 띄우지
     /// 못했으면 그 오류를 돌려준다. 오류를 돌려줄 때 남아 있는 스레드는 없다.
     pub fn start<H, F>(self, factory: F) -> io::Result<Runtime<H::Message>>
@@ -74,10 +111,18 @@ impl Builder {
         H: Handler + 'static,
         F: Fn(&mut Context<'_, H::Message>) -> H + Send + Sync + 'static,
     {
-        let threads = match self.threads {
-            Some(threads) => threads,
-            None => thread::available_parallelism()?.get(),
+        let cpus = match self.placement {
+            Placement::Unpinned => None,
+            Placement::Cpus(cpus) => Some(cpus),
         };
+        let threads = match (self.threads, &cpus) {
+            (Some(threads), _) => threads,
+            (None, Some(cpus)) => cpus.len(),
+            (None, None) => thread::available_parallelism()?.get(),
+        };
+        if let Some(cpus) = &cpus {
+            check_cpus(cpus, threads)?;
+        }
         for (name, value) in [
             ("threads", threads),
             ("event_capacity", self.event_capacity),
@@ -95,9 +140,30 @@ impl Builder {
             event_capacity: self.event_capacity,
             turn_budget: self.turn_budget,
             listen: self.listen,
+            cpus,
         };
         Runtime::start(config, factory)
     }
+}
+
+// Placement::Cpus의 목록이 스레드 수와 맞고, 비지 않았고, 겹치는 CPU가 없는지 본다.
+fn check_cpus(cpus: &[usize], threads: usize) -> io::Result<()> {
+    let invalid = |message: String| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
+    if cpus.is_empty() {
+        return invalid("placement lists no cpus".to_string());
+    }
+    if cpus.len() != threads {
+        return invalid(format!(
+            "placement lists {} cpus for {threads} threads",
+            cpus.len()
+        ));
+    }
+    let mut sorted = cpus.to_vec();
+    sorted.sort_unstable();
+    if let Some(pair) = sorted.windows(2).find(|pair| pair[0] == pair[1]) {
+        return invalid(format!("placement lists cpu {} twice", pair[0]));
+    }
+    Ok(())
 }
 
 impl Default for Builder {

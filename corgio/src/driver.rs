@@ -130,8 +130,8 @@ impl<M> Driver<M> {
     }
 
     /// 이 스레드의 핸들러를 만들고, 런타임이 멈출 때까지 루프를 돈다. 돌아갈 때 핸들러가 먼저 버려지고
-    /// 그 뒤에 Poll이 닫힌다.
-    pub(crate) fn run<H, F>(self, factory: F) -> io::Result<()>
+    /// 그 뒤에 Poll이 닫힌다. `cpu`는 이 스레드가 고정된 CPU다.
+    pub(crate) fn run<H, F>(self, cpu: Option<usize>, factory: F) -> io::Result<()>
     where
         H: Handler<Message = M>,
         F: FnOnce(&mut Context<'_, M>) -> H,
@@ -154,6 +154,7 @@ impl<M> Driver<M> {
             timers: &mut timers,
             handle: &handle,
             thread,
+            cpu,
             turn_budget,
         });
         // 우편함에 아직 꺼내지 않은 우편이 있을 수 있는가.
@@ -173,6 +174,7 @@ impl<M> Driver<M> {
                 timers: &mut timers,
                 handle: &handle,
                 thread,
+                cpu,
                 turn_budget,
             };
 

@@ -1,5 +1,6 @@
 //! 스레드를 띄우고, 멈추고, 끝나기를 기다린다.
 
+use crate::affinity;
 use crate::driver::{self, Driver};
 use crate::handle::Handle;
 use crate::handler::{Context, Handler};
@@ -8,15 +9,18 @@ use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::panic;
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 
-/// 런타임을 띄우는 데 쓰는, 검사를 마친 설정. 값은 모두 1 이상이다.
+/// 런타임을 띄우는 데 쓰는, 검사를 마친 설정. 값은 모두 1 이상이고, `cpus`가 있으면 길이가 `threads`이고
+/// 겹치는 CPU가 없다.
 pub(crate) struct Config {
     pub(crate) threads: usize,
     pub(crate) event_capacity: usize,
     pub(crate) turn_budget: usize,
     pub(crate) listen: Vec<SocketAddr>,
+    // 스레드마다 고정할 CPU. 고정하지 않으면 None.
+    pub(crate) cpus: Option<Vec<usize>>,
 }
 
 /// 돌고 있는 런타임. [`Builder::start`](crate::Builder::start)가 만든다.
@@ -27,6 +31,7 @@ pub struct Runtime<M> {
     handle: Handle<M>,
     threads: Vec<JoinHandle<io::Result<()>>>,
     local_addrs: Vec<SocketAddr>,
+    cpus: Vec<Option<usize>>,
 }
 
 // 스레드가 어떻게 끝나든(멈춤, Poll 오류, 핸들러 패닉) 런타임 전체를 멈춘다. 한 스레드만 죽고 나머지가
@@ -76,25 +81,77 @@ impl<M: Send + 'static> Runtime<M> {
         }
 
         let factory = Arc::new(factory);
+        // CPU에 고정할 때만 스레드마다 (스레드 번호, CPU, 고정 결과)를 알려 오는 길을 만든다.
+        let reports = config.cpus.as_ref().map(|_| mpsc::channel());
         // 여기서부터 실패하면 runtime이 버려지면서 이미 띄운 스레드를 멈추고 기다린다.
         let mut runtime = Runtime {
             handle,
             threads: Vec::with_capacity(config.threads),
             local_addrs,
+            cpus: vec![None; config.threads],
         };
         for (thread, driver) in drivers.into_iter().enumerate() {
             let factory = Arc::clone(&factory);
             let stop = StopOnExit(runtime.handle.clone());
+            let pin = config
+                .cpus
+                .as_ref()
+                .zip(reports.as_ref())
+                .map(|(cpus, (report, _))| (cpus[thread], report.clone()));
             let spawned = thread::Builder::new()
                 .name(format!("corgio-{thread}"))
                 .spawn(move || {
                     let _stop = stop;
-                    driver.run(|cx| factory(cx))
+                    // 핸들러를 만들기 전에 고정해, 핸들러가 쓰는 메모리가 고정된 CPU에서 처음 닿게 한다.
+                    let cpu = pin.and_then(|(cpu, report)| {
+                        let result = affinity::pin_current_thread(cpu);
+                        let pinned = result.is_ok();
+                        // 받는 쪽은 start가 돌아올 때까지 살아 있고, 그 전에 실패하면 결과가 필요 없다.
+                        let _ = report.send((thread, cpu, result));
+                        pinned.then_some(cpu)
+                    });
+                    driver.run(cpu, |cx| factory(cx))
                 })?;
             runtime.threads.push(spawned);
         }
+        if let Some((report, results)) = reports {
+            // 스레드들이 보낸 뒤 각자의 보내는 쪽을 버리므로, 여기 것까지 버리면 모두 받은 뒤에 끝난다.
+            drop(report);
+            let mut failures = Vec::new();
+            for (thread, cpu, result) in results {
+                match result {
+                    Ok(()) => runtime.cpus[thread] = Some(cpu),
+                    Err(error) => failures.push((thread, cpu, error)),
+                }
+            }
+            report_failures(failures, config.threads);
+        }
         Ok(runtime)
     }
+}
+
+// 고정하지 못한 스레드가 있으면 표준 오류에 한 줄로 알린다.
+fn report_failures(mut failures: Vec<(usize, usize, io::Error)>, threads: usize) {
+    if failures.is_empty() {
+        return;
+    }
+    if failures
+        .iter()
+        .all(|(_, _, error)| error.kind() == io::ErrorKind::Unsupported)
+    {
+        eprintln!("corgio: threads are not pinned: CPU pinning is not supported on this OS");
+        return;
+    }
+    failures.sort_unstable_by_key(|(thread, _, _)| *thread);
+    let details: Vec<String> = failures
+        .iter()
+        .map(|(thread, cpu, error)| format!("thread {thread} -> cpu {cpu} ({error})"))
+        .collect();
+    eprintln!(
+        "corgio: {} of {threads} threads are not pinned: {}",
+        failures.len(),
+        details.join(", ")
+    );
 }
 
 impl<M> Runtime<M> {
@@ -107,6 +164,12 @@ impl<M> Runtime<M> {
     /// 포트 0으로 묶었을 때 OS가 고른 포트를 여기서 안다.
     pub fn local_addrs(&self) -> &[SocketAddr] {
         &self.local_addrs
+    }
+
+    /// 스레드마다 고정된 CPU. 스레드 번호 순서다. 고정하지 않았거나 고정에 실패한 스레드는 `None`이다.
+    /// CPU 번호를 매기는 법은 [`Placement`](crate::Placement)에 적혀 있다.
+    pub fn cpus(&self) -> &[Option<usize>] {
+        &self.cpus
     }
 
     /// 모든 스레드에 멈추라고 알린다. [`Handle::stop`]과 같다. 끝나기를 기다리려면 이어서
@@ -157,6 +220,7 @@ impl<M> fmt::Debug for Runtime<M> {
         f.debug_struct("Runtime")
             .field("handle", &self.handle)
             .field("local_addrs", &self.local_addrs)
+            .field("cpus", &self.cpus)
             .finish_non_exhaustive()
     }
 }
