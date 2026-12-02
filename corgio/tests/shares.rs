@@ -16,7 +16,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -122,7 +122,15 @@ struct Fixture {
     fired: mpsc::Receiver<Instant>,
     // 열어 둔 클라이언트 연결. 테스트가 끝날 때까지 닫지 않는다.
     clients: Vec<std::net::TcpStream>,
+    // 이 파일의 런타임을 하나씩만 돌게 하는 잠금. 필드는 적힌 순서대로 버려지므로, 런타임이 먼저
+    // 버려진 뒤에 풀린다.
+    _serial: MutexGuard<'static, ()>,
 }
+
+// 이 파일의 테스트는 저마다 CPU를 다 쓰는 스레드를 띄우고 시간을 잰다. 한꺼번에 돌면 CPU가 모자라
+// OS가 스레드를 오래 내려놓는다. 그 시간은 그때 돌던 일의 그룹에 매겨져서 몫의 비율이 흔들린다.
+// Windows 서버판은 한 번 내려놓으면 오래 기다리므로 특히 그렇다. 그래서 하나씩 돌린다.
+static SERIAL: Mutex<()> = Mutex::new(());
 
 // 스레드 하나, 리슨 소켓 둘로 런타임을 띄운다. `shares`가 있으면 리슨 소켓마다 그 몫으로 그룹을 만들고,
 // 없으면 그룹을 만들지 않아 모든 연결이 기본 그룹에 든다. 호출 하나가 붙드는 시간은 어느 연결이나 같다.
@@ -132,6 +140,10 @@ fn start(shares: Option<[u32; 2]>, work: Duration) -> Fixture {
 
 // `start`와 같되, 호출 하나가 붙드는 시간을 리슨 소켓마다 따로 준다.
 fn start_with(shares: Option<[u32; 2]>, work: [Duration; 2]) -> Fixture {
+    // 앞선 테스트가 잠금을 쥔 채 실패해도 뒤의 테스트는 그대로 돈다.
+    let serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let calls = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
     let accepted = Arc::new(AtomicUsize::new(0));
     let (fired, fires) = mpsc::channel();
@@ -160,6 +172,7 @@ fn start_with(shares: Option<[u32; 2]>, work: [Duration; 2]) -> Fixture {
         accepted,
         fired: fires,
         clients: Vec::new(),
+        _serial: serial,
     }
 }
 
