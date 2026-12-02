@@ -1,7 +1,7 @@
 //! 타이머: 기한 전에는 울리지 않고, 많아야 한 번 울리고, 취소하면 울리지 않고, 옮기면 새 기한에 울린다.
 //!
 //! 일이 없는 스레드가 타이머 때문에 헛돌거나 주기적으로 깨지 않는다는 것은 루프가 깬 횟수를 세어야 볼
-//! 수 있어서, 라이브러리 안의 단위 시험(`driver::tests`)이 본다.
+//! 수 있어서, 라이브러리 안의 단위 테스트(`driver::tests`)가 본다.
 
 use corgio::mio::net::UdpSocket;
 use corgio::mio::Interest;
@@ -11,25 +11,25 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-// 기다림의 제한 시간. 넘기면 시험이 멈춰 서지 않고 실패한다.
+// 기다림의 제한 시간. 넘기면 테스트가 멈춰 서지 않고 실패한다.
 const TIMEOUT: Duration = Duration::from_secs(10);
 // 타이머가 기한보다 늦어도 되는 폭. 느린 CI를 감안해 넉넉히 잡는다.
 const LATE: Duration = Duration::from_secs(2);
 
-// 스레드에서 돌릴 일. 시험이 메시지로 보낸다.
+// 스레드에서 돌릴 일. 테스트가 메시지로 보낸다.
 struct Job(Box<Work>);
 
 type Work = dyn FnOnce(&mut Probe, &mut Context<'_, Job>) + Send;
 type TimerHook = Box<dyn FnMut(&mut Context<'_, Job>, TimerId)>;
 type TurnHook = Box<dyn FnMut(&mut Context<'_, Job>, Id)>;
 
-// 울린 타이머를 시험에 알리는 핸들러. 타이머가 울릴 때와 차례가 올 때 할 일은 시험이 정한다.
+// 울린 타이머를 테스트에 알리는 핸들러. 타이머가 울릴 때와 차례가 올 때 할 일은 테스트가 정한다.
 struct Probe {
     // 울린 타이머의 번호, 걸 때 준 값, 울린 시각.
     fired: mpsc::Sender<(TimerId, usize, Instant)>,
     on_timer: Option<TimerHook>,
     on_turn: Option<TurnHook>,
-    // 차례를 청할 소스가 필요한 시험이 등록해 두는 소켓.
+    // 차례를 요청할 소스가 필요한 테스트가 등록해 두는 소켓.
     socket: Option<UdpSocket>,
 }
 
@@ -281,7 +281,7 @@ fn thread_saturated_by_requested_turns_still_fires_timers() {
         let mut socket = UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let id = cx.register(&mut socket, Interest::READABLE).unwrap();
         probe.socket = Some(socket);
-        // 차례가 올 때마다 다시 청한다. 이 스레드는 이제 Poll에서 자지 않고 계속 돈다.
+        // 차례가 올 때마다 다시 요청한다. 이 스레드는 이제 Poll에서 자지 않고 계속 돈다.
         // 타이머는 첫 차례 안에서 건다.
         probe.on_turn = Some(Box::new(move |cx, id| {
             if counter.fetch_add(1, Relaxed) == 0 {
@@ -372,7 +372,7 @@ fn timer_carries_its_data_and_keeps_it_when_moved() {
 fn far_future_timer_does_not_break_the_loop() {
     let fixture = start();
     // 10년 뒤의 타이머만 걸려 있으면 스레드는 그 기한까지 자려고 한다. 그만큼 긴 시간은 OS가 받지
-    // 않을 수 있어(맥의 kevent는 EINVAL을 준다) 런타임이 한 번에 기다리는 시간을 자른다.
+    // 않을 수 있어(macOS의 kevent는 EINVAL을 준다) 런타임이 한 번에 기다리는 시간을 자른다.
     let far = fixture.run(|_, cx| {
         let ten_years = Duration::from_secs(10 * 365 * 24 * 3600);
         cx.set_timer(Instant::now() + ten_years, 0)

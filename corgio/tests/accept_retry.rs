@@ -1,19 +1,19 @@
-//! 파일 디스크립터가 모자라 연결을 받지 못한 뒤에는, 새 연결이 더 오지 않아도 런타임이 잠깐 쉬었다가
-//! 스스로 다시 받는다.
+//! 파일 디스크립터가 모자라 연결을 수락하지 못한 뒤에는, 새 연결이 더 오지 않아도 런타임이 잠깐 쉬었다가
+//! 스스로 다시 수락한다.
 //!
-//! 받기에 실패한 그 연결이 어떻게 되는지는 OS마다 다르다. 리눅스는 연결을 대기열에 그대로 두므로
-//! 디스크립터가 생기면 모든 연결이 받아진다. 맥은 연결을 대기열에서 꺼낸 뒤에 디스크립터를 잡고,
+//! 수락에 실패한 그 연결이 어떻게 되는지는 OS마다 다르다. Linux는 연결을 대기열에 그대로 두므로
+//! 디스크립터가 생기면 모든 연결이 수락된다. macOS는 연결을 대기열에서 꺼낸 뒤에 디스크립터를 잡고,
 //! 잡지 못하면 그 연결을 닫는다(xnu `bsd/kern/uipc_syscalls.c`의 accept: "Don't put this back on the
-//! socket like we used to, that just causes the client to spin. Drop the socket."). 그래서 맥에서는
-//! 받기에 실패할 때마다 연결 하나가 끊기고, 대기열에 남아 있던 나머지가 받아진다. 어느 쪽이든 런타임이
-//! 스스로 다시 받지 않으면 남은 연결은 영영 받아지지 않는다.
+//! socket like we used to, that just causes the client to spin. Drop the socket."). 그래서 macOS에서는
+//! 수락에 실패할 때마다 연결 하나가 끊기고, 대기열에 남아 있던 나머지가 수락된다. 어느 쪽이든 런타임이
+//! 스스로 다시 수락하지 않으면 남은 연결은 영영 수락되지 않는다.
 //!
-//! 이 시험은 프로세스의 파일 디스크립터 한도를 낮춘다. 시험 파일마다 프로세스가 따로이므로, 다른 시험에
-//! 번지지 않도록 이 파일에는 시험을 하나만 둔다.
+//! 이 테스트는 프로세스의 파일 디스크립터 한도를 낮춘다. 테스트 파일마다 프로세스가 따로이므로, 다른 테스트에
+//! 번지지 않도록 이 파일에는 테스트를 하나만 둔다.
 
-// 유닉스에서만 한다. 윈도우에는 프로세스가 스스로 낮출 수 있는 소켓 핸들 한도가 없어, 받기가 자원 부족으로
-// 실패하는 상황을 시험에서 만들 수 없다. 쉬었다가 다시 받는 길(재시도 타이머와 차례)은 OS를 가리지 않는
-// 코드라 리눅스와 맥의 이 시험이 보고, 윈도우에서 어느 오류가 쉬는 쪽인지는 `src/net.rs`의 시험이 본다.
+// 유닉스에서만 한다. Windows에는 프로세스가 스스로 낮출 수 있는 소켓 핸들 한도가 없어, 수락이 자원 부족으로
+// 실패하는 상황을 테스트에서 만들 수 없다. 쉬었다가 다시 수락하는 길(재시도 타이머와 차례)은 OS를 가리지 않는
+// 코드라 Linux와 macOS의 이 테스트가 보고, Windows에서 어느 오류가 쉬는 쪽인지는 `src/net.rs`의 테스트가 본다.
 #![cfg(unix)]
 
 mod common;
@@ -28,10 +28,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-// 대기열에 쌓아 둘 연결 수. 맥에서는 받기에 실패할 때마다 하나씩 줄어드므로 넉넉히 둔다.
+// 대기열에 쌓아 둘 연결 수. macOS에서는 수락에 실패할 때마다 하나씩 줄어드므로 넉넉히 둔다.
 const CLIENTS: usize = 16;
 
-// 맡은 연결에 인사를 보내고 닫는 핸들러. 받기 오류는 시험에 알린다.
+// 맡은 연결에 인사를 보내고 닫는 핸들러. 수락 오류는 테스트에 알린다.
 struct Greeter {
     errors: mpsc::Sender<io::Error>,
 }
@@ -75,9 +75,9 @@ fn lower_fd_limit(limit: libc::rlim_t) {
 // 클라이언트가 본 연결의 끝.
 #[derive(Debug, PartialEq)]
 enum Outcome {
-    // 런타임이 받아서 인사를 보냈다.
+    // 런타임이 수락해서 인사를 보냈다.
     Greeted,
-    // 받아지지 못하고 끊겼다(OS가 버렸다).
+    // 수락되지 못하고 끊겼다(OS가 버렸다).
     Dropped,
 }
 
@@ -89,7 +89,7 @@ fn outcome(mut client: std::net::TcpStream) -> Outcome {
         Err(error) if error.kind() == ErrorKind::ConnectionReset && reply.is_empty() => {
             Outcome::Dropped
         }
-        // 제한 시간까지 아무 일도 없었다면 연결이 대기열에 남은 채 받아지지 않은 것이다.
+        // 제한 시간까지 아무 일도 없었다면 연결이 대기열에 남은 채 수락되지 않은 것이다.
         other => panic!("client saw {other:?} after {reply:?}"),
     }
 }
@@ -128,26 +128,26 @@ fn accepting_resumes_after_running_out_of_file_descriptors() {
     drop(spares.pop());
     clients.push(common::connect(addr));
 
-    // 연결은 대기열에 들어갔지만 런타임에는 그것을 받을 디스크립터가 없다.
+    // 연결은 대기열에 들어갔지만 런타임에는 그것을 수락할 디스크립터가 없다.
     let error = error_reports.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(error.raw_os_error(), Some(libc::EMFILE));
 
-    // 런타임은 이제 0.5초 동안 이 듣기 소켓에서 받지 않는다. 그사이에 나머지 연결을 대기열에 쌓는다.
-    // 이 순서를 지켜야 한다. 런타임이 처음 받아 보는 때와 겹치면, 디스크립터 하나를 놓고 클라이언트
-    // 소켓을 만드는 사이에 런타임이 그 디스크립터로 연결을 받아 가 버릴 수 있다.
+    // 런타임은 이제 0.5초 동안 이 리슨 소켓에서 수락하지 않는다. 그사이에 나머지 연결을 대기열에 쌓는다.
+    // 이 순서를 지켜야 한다. 런타임이 처음 수락해 보는 때와 겹치면, 디스크립터 하나를 놓고 클라이언트
+    // 소켓을 만드는 사이에 런타임이 그 디스크립터로 연결을 수락해 버릴 수 있다.
     while let Some(spare) = spares.pop() {
         drop(spare);
         clients.push(common::connect(addr));
     }
 
-    // 모자란 동안에는 0.5초마다 한 번씩만 다시 받아 본다. 새 연결이 오지 않아도 다시 받아 보고,
+    // 모자란 동안에는 0.5초마다 한 번씩만 다시 수락해 본다. 새 연결이 오지 않아도 다시 수락해 보고,
     // 그렇다고 헛돌며 오류를 쏟아 내지는 않는다.
     thread::sleep(Duration::from_millis(1200));
     let retries = error_reports.try_iter().count();
     let at_most = (exhausted_at.elapsed().as_millis() / 500) as usize + 1;
     assert!((1..=at_most).contains(&retries), "{retries} retries");
 
-    // 디스크립터를 돌려준다. 새 연결도, 새 준비 소식도 없다. 런타임이 스스로 대기열의 연결을 받아야 한다.
+    // 디스크립터를 돌려준다. 새 연결도, 새 준비 이벤트도 없다. 런타임이 스스로 대기열의 연결을 수락해야 한다.
     drop(fillers);
     let outcomes: Vec<Outcome> = clients.into_iter().map(outcome).collect();
     let greeted = outcomes.iter().filter(|o| **o == Outcome::Greeted).count();
@@ -155,11 +155,11 @@ fn accepting_resumes_after_running_out_of_file_descriptors() {
     // 디스크립터를 돌려주기 직전에 한 번 더 실패했을 수 있다.
     let failures = 1 + retries + error_reports.try_iter().count();
 
-    // 리눅스는 받기에 실패해도 연결이 대기열에 남으므로 모두 받아진다.
+    // Linux는 수락에 실패해도 연결이 대기열에 남으므로 모두 수락된다.
     #[cfg(target_os = "linux")]
     assert_eq!((greeted, dropped), (CLIENTS, 0), "{failures} failures");
-    // 맥은 받기에 실패할 때마다 OS가 그 연결 하나를 닫는다. 런타임이 잃는 연결은 그것뿐이어야 하고,
-    // 나머지는 모두 받아져야 한다(받아지지도 끊기지도 않은 연결이 있으면 위의 `outcome`이 실패한다).
+    // macOS는 수락에 실패할 때마다 OS가 그 연결 하나를 닫는다. 런타임이 잃는 연결은 그것뿐이어야 하고,
+    // 나머지는 모두 수락돼야 한다(수락되지도 끊기지도 않은 연결이 있으면 위의 `outcome`이 실패한다).
     // 실패마다 꼭 하나가 끊긴다는 것은 OS의 일이라 등식으로 못박지 않는다.
     #[cfg(target_os = "macos")]
     assert!(

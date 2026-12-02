@@ -116,7 +116,7 @@ pub fn outcome(receiver: &mpsc::Receiver<Outcome>) -> Outcome {
 
 // 한 차례가 어떻게 끝났는지.
 enum Turn {
-    // 소켓의 다음 소식을 기다린다.
+    // 소켓의 다음 이벤트를 기다린다.
     Wait,
     // 차례 예산을 다 썼다.
     Yield,
@@ -136,15 +136,15 @@ struct Conn {
     sent: usize,
     received: Vec<u8>,
     reply: mpsc::Sender<Outcome>,
-    // 소켓의 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 쪽은 내려 두고, 그 방향의 소식이 오면
+    // 소켓의 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 쪽은 내려 두고, 그 방향의 이벤트가 오면
     // 올린다(`TlsStream`의 6번 규칙).
     readable: bool,
     writable: bool,
 }
 
 impl Conn {
-    // 쓰기 소식이 왔다. 세션에 남은 암호문을 내보낸다. 소켓이 아직 다 받지 않으면 다음 쓰기 소식을 기다린다.
-    // 맺어지기 전의 소켓에는 쓰지 않는다. 그때의 쓰기 소식은 맺어졌다는 뜻이고 내보낼 것도 아직 없다.
+    // 쓰기 이벤트가 왔다. 세션에 남은 암호문을 내보낸다. 소켓이 아직 다 받지 않으면 다음 쓰기 이벤트를 기다린다.
+    // 맺어지기 전의 소켓에는 쓰지 않는다. 그때의 쓰기 이벤트는 맺어졌다는 뜻이고 내보낼 것도 아직 없다.
     fn flush(&mut self) -> io::Result<()> {
         if self.connected {
             match self.tls.flush() {
@@ -155,7 +155,7 @@ impl Conn {
         Ok(())
     }
 
-    // 쓰기가 막혀 있는가: 스트림이 `WouldBlock`을 돌려준 뒤로 쓰기 소식이 오지 않았고, 소켓이 받지 않은
+    // 쓰기가 막혀 있는가: 스트림이 `WouldBlock`을 돌려준 뒤로 쓰기 이벤트가 오지 않았고, 소켓이 받지 않은
     // 암호문이 세션에 그대로 있다. 그사이 읽는 호출이 암호문을 다 내보냈다면 막혀 있지 않다.
     fn blocked(&self) -> bool {
         !self.writable && self.tls.interest().is_writable()
@@ -164,13 +164,13 @@ impl Conn {
     fn pump(&mut self, mut budget: usize, blocked_writes: &AtomicUsize) -> io::Result<Turn> {
         if self.negotiated.is_none() {
             if !self.connected {
-                // 맺어지기 전의 소켓에는 쓰지 않는다. 맺어졌다는 사실은 쓰기 소식 뒤에 확인된다.
+                // 맺어지기 전의 소켓에는 쓰지 않는다. 맺어졌다는 사실은 쓰기 이벤트 뒤에 확인된다.
                 if !common::connected(self.tls.socket())? {
                     return Ok(Turn::Wait);
                 }
                 self.connected = true;
             }
-            // 보낼 것이 소켓에 막혀 있으면 쓰기 소식이, 아니면 읽기 소식이 와야 핸드셰이크가 나아간다.
+            // 보낼 것이 소켓에 막혀 있으면 쓰기 이벤트가, 아니면 읽기 이벤트가 와야 핸드셰이크가 나아간다.
             let waiting_for_write = self.tls.interest().is_writable();
             if (waiting_for_write && !self.writable) || (!waiting_for_write && !self.readable) {
                 return Ok(Turn::Wait);
@@ -210,7 +210,7 @@ impl Conn {
             }
         }
         if !self.blocked() && self.sent == self.send.len() {
-            // 다 보냈다. 보내기를 끝낸다. 암호문이 남았으면 쓰기 소식에 부르는 flush가 마저 내보낸다.
+            // 다 보냈다. 보내기를 끝낸다. 암호문이 남았으면 쓰기 이벤트에 부르는 flush가 마저 내보낸다.
             match self.tls.close_write() {
                 Ok(()) => {}
                 Err(e) if e.kind() == ErrorKind::WouldBlock => self.writable = false,
@@ -250,7 +250,7 @@ struct Dialer {
 }
 
 impl Dialer {
-    // `flush`면 일하기 전에 세션에 남은 암호문을 내보낸다(쓰기 소식의 몫).
+    // `flush`면 일하기 전에 세션에 남은 암호문을 내보낸다(쓰기 이벤트의 몫).
     fn pump(&mut self, cx: &mut Context<'_, Dial>, id: Id, flush: bool) {
         let Some(conn) = self.conns.get_mut(&id.slot()) else {
             return;
@@ -277,7 +277,7 @@ impl Dialer {
         }
     }
 
-    // 등록을 풀고 연결을 버린 뒤, 결과를 알린다.
+    // 등록을 해제하고 연결을 버린 뒤, 결과를 알린다.
     fn close(&mut self, cx: &mut Context<'_, Dial>, id: Id, end: io::Result<()>) {
         let mut conn = self.conns.remove(&id.slot()).expect("a live connection");
         cx.deregister(id, conn.tls.socket_mut()).unwrap();
@@ -289,7 +289,7 @@ impl Dialer {
             end,
             negotiated: conn.negotiated,
         };
-        // 시험이 먼저 끝나 받는 쪽이 없을 수 있다.
+        // 테스트가 먼저 끝나 받는 쪽이 없을 수 있다.
         let _ = conn.reply.send(outcome);
     }
 }

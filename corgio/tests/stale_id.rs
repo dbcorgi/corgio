@@ -1,4 +1,4 @@
-//! 등록을 푼 뒤의 번호(죽은 번호)는 어디에 쓰여도 안전하게 무시된다.
+//! 등록을 해제한 뒤의 번호(죽은 번호)는 어디에 쓰여도 안전하게 무시된다.
 
 mod common;
 
@@ -14,7 +14,7 @@ use std::time::Duration;
 #[derive(Default)]
 struct Reuse {
     stream: Option<TcpStream>,
-    // 처음 등록한 번호와, 그것을 푼 뒤 같은 소켓을 다시 등록해 얻은 번호.
+    // 처음 등록한 번호와, 그 등록을 해제한 뒤 같은 소켓을 다시 등록해 얻은 번호.
     first: Option<Id>,
     second: Option<Id>,
     // 차례가 돌아온 번호들.
@@ -46,7 +46,7 @@ impl Handler for Reuse {
 
     fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, _ready: Ready) {
         if self.second.is_some() {
-            // 다시 등록한 번호의 쓰기 소식. 답은 차례에서 보낸다.
+            // 다시 등록한 번호의 쓰기 이벤트. 답은 차례에서 보낸다.
             self.check(
                 Some(id) == self.second,
                 "event for an id other than the live one",
@@ -59,7 +59,7 @@ impl Handler for Reuse {
         let mut byte = [0];
         assert_eq!(stream.read(&mut byte).unwrap(), 1);
 
-        // 살아 있을 때 차례를 청해 놓고, 그 차례가 오기 전에 등록을 푼다.
+        // 살아 있을 때 차례를 요청해 놓고, 그 차례가 오기 전에 등록을 해제한다.
         cx.request_turn(first);
         cx.deregister(first, &mut stream).unwrap();
 
@@ -132,13 +132,13 @@ fn stale_id_is_ignored_by_every_operation() {
     stop(runtime);
 }
 
-// 연결 둘을 받아 두고, 한쪽의 소식을 처리하면서 다른 쪽을 닫는 핸들러. 두 소식이 같은 묶음에 들어
-// 있었다면 닫힌 쪽의 소식은 이미 받아 둔 것이지만 핸들러에 오면 안 된다.
+// 연결 둘을 수락해 두고, 한쪽의 이벤트를 처리하면서 다른 쪽을 닫는 핸들러. 두 이벤트가 같은 묶음에 들어
+// 있었다면 닫힌 쪽의 이벤트는 이미 받아 둔 것이지만 핸들러에 오면 안 된다.
 #[derive(Default)]
 struct CloseOther {
     conns: Vec<(Id, TcpStream)>,
     closed: Option<Id>,
-    // 닫은 번호의 소식이 왔는가.
+    // 닫은 번호의 이벤트가 왔는가.
     violated: bool,
 }
 
@@ -156,18 +156,18 @@ impl Handler for CloseOther {
         self.conns.push((id, stream));
     }
 
-    // 스레드를 붙들어 둔다. 그동안 두 연결에 모두 데이터가 와서, 다음 poll이 두 소식을 한 묶음으로 받는다.
+    // 스레드를 붙들어 둔다. 그동안 두 연결에 모두 데이터가 와서, 다음 poll이 두 이벤트를 한 묶음으로 받는다.
     fn message(&mut self, _cx: &mut Context<'_, Duration>, hold: Duration) {
         thread::sleep(hold);
     }
 
     fn ready(&mut self, cx: &mut Context<'_, Duration>, id: Id, _ready: Ready) {
         if self.closed.is_some() {
-            // 살아남은 쪽에 소식이 또 올 수는 있다. 닫은 쪽의 소식이면 문제다.
+            // 살아남은 쪽에 이벤트가 또 올 수는 있다. 닫은 쪽의 이벤트면 문제다.
             self.violated |= Some(id) == self.closed;
             return;
         }
-        // 소식이 먼저 온 쪽이 살아남고, 다른 쪽은 등록을 풀고 닫는다.
+        // 이벤트가 먼저 온 쪽이 살아남고, 다른 쪽은 등록을 해제하고 닫는다.
         let at = self
             .conns
             .iter()
@@ -177,7 +177,7 @@ impl Handler for CloseOther {
         cx.deregister(other, &mut stream).unwrap();
         drop(stream);
         self.closed = Some(other);
-        // 이 묶음의 남은 소식이 지나간 뒤에 답하도록 차례를 청한다.
+        // 이 묶음의 남은 이벤트가 지나간 뒤에 답하도록 차례를 요청한다.
         cx.request_turn(id);
     }
 

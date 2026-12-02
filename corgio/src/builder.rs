@@ -13,13 +13,13 @@ const DEFAULT_TURN_BUDGET: usize = 64 * 1024;
 ///
 /// CPU 번호는 OS의 논리 CPU 번호다.
 ///
-/// - 리눅스: 커널이 매긴 논리 CPU 번호(`taskset`, `/proc/cpuinfo`의 `processor`와 같다).
-/// - 윈도우: 프로세서 그룹을 그룹 순서대로 이어 붙여 센 번호. 그룹 `g`의 `k`번 프로세서는 `g`보다 앞선
+/// - Linux: 커널이 매긴 논리 CPU 번호(`taskset`, `/proc/cpuinfo`의 `processor`와 같다).
+/// - Windows: 프로세서 그룹을 그룹 순서대로 이어 붙여 센 번호. 그룹 `g`의 `k`번 프로세서는 `g`보다 앞선
 ///   그룹들의 활성 프로세서 수를 더한 값에 `k`를 더한 번호다.
-/// - 그 밖의 OS(맥 포함)는 고정을 지원하지 않는다.
+/// - 그 밖의 OS(macOS 포함)는 고정을 지원하지 않는다.
 ///
 /// 고정에 실패한 스레드는 고정되지 않은 채로 돈다. 런타임은 그래도 시작되고, 시작할 때 실패한 스레드와
-/// 까닭을 표준 오류에 한 줄로 찍는다. 어느 스레드가 고정됐는지는 [`Runtime::cpus`]와 [`Context::cpu`]로
+/// 원인을 표준 오류에 한 줄로 찍는다. 어느 스레드가 고정됐는지는 [`Runtime::cpus`]와 [`Context::cpu`]로
 /// 안다.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,7 +44,7 @@ pub struct Builder {
 
 impl Builder {
     /// 기본 설정: 스레드 수는 [`std::thread::available_parallelism`], 이벤트 버퍼는 1024개,
-    /// 차례 예산은 64 KiB, 듣기 소켓은 없음, CPU에 고정하지 않음.
+    /// 차례 예산은 64 KiB, 리슨 소켓은 없음, CPU에 고정하지 않음.
     pub fn new() -> Builder {
         Builder {
             threads: None,
@@ -62,7 +62,7 @@ impl Builder {
         self
     }
 
-    /// 스레드가 Poll에서 한 번에 받는 이벤트 수의 상한. 넘치는 이벤트는 다음 바퀴에 받는다.
+    /// 스레드가 Poll에서 한 번에 받는 이벤트 수의 상한. 넘치는 이벤트는 다음 주기에 받는다.
     pub fn event_capacity(mut self, events: usize) -> Builder {
         self.event_capacity = events;
         self
@@ -75,10 +75,10 @@ impl Builder {
         self
     }
 
-    /// 이 주소에서 TCP 연결을 받는다. 여러 번 부르면 듣기 소켓이 그만큼 생기고, 부른 순서(0부터)가
-    /// [`Handler::accepted`]에 오는 듣기 소켓 번호다.
+    /// 이 주소에서 TCP 연결을 수락한다. 여러 번 부르면 리슨 소켓이 그만큼 생기고, 부른 순서(0부터)가
+    /// [`Handler::accepted`]에 오는 리슨 소켓 번호다.
     ///
-    /// 런타임이 `n`번째(0부터, 듣기 소켓을 통틀어 센다)로 받은 연결은 `n % 스레드 수`번 스레드에 맡겨진다.
+    /// 런타임이 `n`번째(0부터, 리슨 소켓을 통틀어 센다)로 수락한 연결은 `n % 스레드 수`번 스레드에 맡겨진다.
     pub fn listen(mut self, addr: SocketAddr) -> Builder {
         self.listen.push(addr);
         self

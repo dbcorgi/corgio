@@ -50,7 +50,7 @@ impl<M: Send + 'static> Runtime<M> {
         H: Handler<Message = M> + 'static,
         F: Fn(&mut Context<'_, M>) -> H + Send + Sync + 'static,
     {
-        // 실패할 수 있는 준비(Poll, 깨우개, 듣기 소켓)는 스레드를 띄우기 전에 여기서 모두 끝낸다.
+        // 실패할 수 있는 준비(Poll, waker, 리슨 소켓)는 스레드를 띄우기 전에 여기서 모두 끝낸다.
         let mut seats = Vec::with_capacity(config.threads);
         let mut remotes = Vec::with_capacity(config.threads);
         for _ in 0..config.threads {
@@ -160,7 +160,7 @@ impl<M> Runtime<M> {
         &self.handle
     }
 
-    /// 듣기 소켓이 실제로 묶인 주소. [`Builder::listen`](crate::Builder::listen)을 부른 순서대로다.
+    /// 리슨 소켓이 실제로 묶인 주소. [`Builder::listen`](crate::Builder::listen)을 부른 순서대로다.
     /// 포트 0으로 묶었을 때 OS가 고른 포트를 여기서 안다.
     pub fn local_addrs(&self) -> &[SocketAddr] {
         &self.local_addrs

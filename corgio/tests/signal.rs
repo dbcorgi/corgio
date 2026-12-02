@@ -1,11 +1,11 @@
 //! 신호가 스레드의 poll을 거듭 끊어도 타이머는 제때 울린다.
 //!
-//! 이 시험은 프로세스에 신호 처리기를 단다. 시험 파일마다 프로세스가 따로이므로, 다른 시험에 번지지
-//! 않도록 이 파일에는 시험을 하나만 둔다.
+//! 이 테스트는 프로세스에 신호 처리기를 단다. 테스트 파일마다 프로세스가 따로이므로, 다른 테스트에 번지지
+//! 않도록 이 파일에는 테스트를 하나만 둔다.
 
-// 유닉스에서만 한다. 윈도우에는 기다리는 스레드의 시스템 콜을 끊는 신호(EINTR)가 없다. 끊긴 poll을 다루는
-// 코드는 `src/driver.rs`의 시험(`interrupted_poll_ends_the_wait_instead_of_repeating_it`)이 OS를 가리지
-// 않고 보고, 타이머가 제때 울리는지는 `tests/timer.rs`가 윈도우에서도 본다.
+// 유닉스에서만 한다. Windows에는 기다리는 스레드의 시스템 콜을 끊는 신호(EINTR)가 없다. 끊긴 poll을 다루는
+// 코드는 `src/driver.rs`의 테스트(`interrupted_poll_ends_the_wait_instead_of_repeating_it`)가 OS를 가리지
+// 않고 보고, 타이머가 제때 울리는지는 `tests/timer.rs`가 Windows에서도 본다.
 #![cfg(unix)]
 
 use corgio::{Builder, Context, Handler, Id, Ready, TimerId};
@@ -76,7 +76,7 @@ fn timer_fires_on_time_while_signals_keep_interrupting_poll() {
     let fired_at = thread::scope(|scope| {
         scope.spawn(|| {
             while !done.load(Relaxed) && set_at.elapsed() < SIGNAL_FOR {
-                // SAFETY: 이벤트 루프 스레드는 이 시험이 런타임을 멈출 때까지 살아 있고, 멈추는 것은
+                // SAFETY: 이벤트 루프 스레드는 이 테스트가 런타임을 멈출 때까지 살아 있고, 멈추는 것은
                 // 이 스레드가 끝난 뒤다. 그러니 식별자는 살아 있는 스레드의 것이다.
                 let sent = unsafe { libc::pthread_kill(event_loop, libc::SIGUSR1) };
                 assert_eq!(sent, 0);

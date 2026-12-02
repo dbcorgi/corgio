@@ -12,7 +12,7 @@ use std::time::Duration;
 
 const THREADS: usize = 3;
 
-// 받은 메시지를 (자기 스레드 번호, 메시지)로 시험에 알리고, 남은 횟수가 있으면 다음 스레드로 넘기는 핸들러.
+// 받은 메시지를 (자기 스레드 번호, 메시지)로 테스트에 알리고, 남은 횟수가 있으면 다음 스레드로 넘기는 핸들러.
 struct Hop {
     seen: mpsc::Sender<(usize, u32)>,
 }
@@ -115,7 +115,7 @@ impl Handler for Pass {
         if self.fresh.as_ref().is_some_and(|(fresh, _)| *fresh == id) {
             let (_, mut stream) = self.fresh.take().unwrap();
             assert_eq!(stream.read(&mut byte).unwrap(), 1);
-            // 등록을 풀고 표준 라이브러리 소켓으로 바꿔 다음 스레드에 넘긴다.
+            // 등록을 해제하고 표준 라이브러리 소켓으로 바꿔 다음 스레드에 넘긴다.
             cx.deregister(id, &mut stream).unwrap();
             let next = (cx.thread() + 1) % cx.threads();
             cx.handle()
@@ -127,7 +127,7 @@ impl Handler for Pass {
         match stream.read(&mut byte) {
             Ok(1) => assert_eq!(stream.write(&[cx.thread() as u8]).unwrap(), 1),
             Ok(n) => panic!("read {n} bytes"),
-            // 등록할 때 온 소식일 뿐 아직 읽을 것이 없다. 다음 소식을 기다린다.
+            // 등록할 때 온 이벤트일 뿐 아직 읽을 것이 없다. 다음 이벤트를 기다린다.
             Err(e) if e.kind() == ErrorKind::WouldBlock => {}
             Err(e) => panic!("read: {e}"),
         }
@@ -161,7 +161,7 @@ fn socket_handed_to_another_thread_keeps_working() {
     runtime.join().unwrap();
 }
 
-// 받은 수를 시험에 알리는 핸들러. 0을 받으면 먼저 스레드를 잠깐 붙들어 둔다.
+// 받은 수를 테스트에 알리는 핸들러. 0을 받으면 먼저 스레드를 잠깐 붙들어 둔다.
 struct Record {
     seen: mpsc::Sender<u32>,
 }
@@ -187,8 +187,8 @@ fn burst_larger_than_one_inbox_batch_arrives_in_order() {
         .start(move |_cx| Record { seen: seen.clone() })
         .unwrap();
 
-    // 첫 메시지가 스레드를 붙든 동안 나머지가 우편함에 쌓인다. 한 바퀴에 꺼내는 상한(256개)보다
-    // 많으므로 여러 바퀴에 걸쳐 꺼내야 하고, 그래도 빠지거나 겹치거나 순서가 바뀌면 안 된다.
+    // 첫 메시지가 스레드를 붙든 동안 나머지가 메시지 큐에 쌓인다. 한 주기에 꺼내는 상한(256개)보다
+    // 많으므로 여러 주기에 걸쳐 꺼내야 하고, 그래도 빠지거나 겹치거나 순서가 바뀌면 안 된다.
     const MESSAGES: u32 = 1000;
     for number in 0..MESSAGES {
         runtime.handle().send(0, number).unwrap();

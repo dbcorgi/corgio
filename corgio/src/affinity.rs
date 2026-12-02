@@ -1,6 +1,6 @@
 //! 스레드를 CPU 하나에 고정한다.
 //!
-//! CPU 고정은 OS의 시스템 콜(리눅스의 `sched_setaffinity`, 윈도우의 `SetThreadGroupAffinity`)로만 할 수
+//! CPU 고정은 OS의 시스템 콜(Linux의 `sched_setaffinity`, Windows의 `SetThreadGroupAffinity`)로만 할 수
 //! 있고, 표준 라이브러리에도 `mio`에도 그 안전한 감싸개가 없다. 그래서 이 크레이트에서 `unsafe`는 이
 //! 모듈에만 있다. 밖으로는 안전한 함수 [`pin_current_thread`] 하나만 내놓는다.
 

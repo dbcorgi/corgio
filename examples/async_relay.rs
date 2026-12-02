@@ -209,7 +209,7 @@ async fn timed<F: Future>(future: F, nanos: &AtomicU64) -> F::Output {
     .await
 }
 
-// `listener`번 `-pair`의 연결을 받아 연결마다 태스크를 만든다. 이 태스크가 그 `-pair`의 그룹에 있으므로
+// `listener`번 `-pair`의 연결을 수락해 연결마다 태스크를 만든다. 이 태스크가 그 `-pair`의 그룹에 있으므로
 // 만든 태스크도 그 그룹에 든다.
 async fn serve(relay: Rc<Relay>, listener: usize) {
     loop {

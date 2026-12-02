@@ -10,43 +10,43 @@
 
 ### 있는 것
 
-- 지원 대상: 포인터가 64비트인 리눅스(epoll), 맥(kqueue), 윈도우(IOCP. `mio`가 그 위에서 소켓의 준비 소식을 흉내 낸다). OS마다 다른 점은 `corgio` 크레이트 문서의 "플랫폼"에 모았다.
-  - 등록 메서드(`register`, `register_in`, `reregister`, `deregister`)가 소스에 바라는 것이 `AsRawFd`에서 `AsRawSource`로 바뀌었다. `AsRawSource`는 직접 구현하지 않는 트레이트다. 유닉스에서는 `AsRawFd`를, 윈도우에서는 `AsRawSocket`을 구현한 타입이 저절로 갖춘다. 유닉스에서 등록할 수 있는 타입은 전과 같고, 윈도우에서 등록할 수 있는 소스는 소켓뿐이다.
-  - 핸들러의 규칙을 하나 적었다: `WouldBlock`을 받은 방향은 그 방향의 준비 소식이 올 때까지 다시 해 보지 않는다(`Handler::ready`의 "막힌 쪽은 다시 해 보지 않는다"). 리눅스와 맥에서는 어겨도 헛된 시스템 콜 하나로 끝나지만, 윈도우에서는 그 `WouldBlock`이 등록된 방향을 모두 다시 켜서 소식이 또 오고, 스레드가 헛돈다. `corgio-tls`의 규칙(6번)과 문서 예제, `redis_relay` 예제를 이 규칙대로 고쳤다. 리눅스와 맥에서 런타임과 `TlsStream`의 동작은 그대로다.
-  - 윈도우에서 받으려던 연결 하나에 그치는 것으로 보는 받기 오류는 WSAECONNRESET, WSAECONNABORTED, WSAECONNREFUSED다. 그 밖의 오류에는 리눅스, 맥과 똑같이 0.5초 쉬었다가 다시 받는다.
-  - 타이머는 어느 OS에서든 기한 전에는 울리지 않는다. 일이 없는 스레드가 기한에 깨는 것이 윈도우에서는 시스템 타이머의 눈금(보통 15.6밀리초)까지 늦을 수 있다.
-  - `corgio-tls`의 기본 암호 공급자(aws-lc-rs)는 윈도우에서 NASM 없이 빌드된다. C 컴파일러(MSVC)는 필요하다.
-- `Builder`: 스레드 수(기본값은 `std::thread::available_parallelism`), 이벤트 버퍼 크기(기본 1024), 차례 예산(기본 64 KiB), 듣는 주소.
-- CPU 고정: `Builder::placement(Placement::Cpus(목록))`은 i번 스레드를 목록의 i번째 CPU에 고정한다. 기본값 `Placement::Unpinned`는 고정하지 않고 전과 같다. 스레드는 핸들러를 만드는 함수를 부르기 전에 고정된다. 목록이 비었거나, CPU가 겹치거나, `threads`로 정한 스레드 수와 길이가 다르면 `start`가 `InvalidInput`을 돌려주고, `threads`를 정하지 않았으면 목록의 길이가 스레드 수다. 고정에 실패한 스레드는 고정되지 않은 채로 돌고, `start`는 성공하며 표준 오류에 한 줄로 알린다. 어느 스레드가 고정됐는지는 `Runtime::cpus`와 `Context::cpu`로 안다. 리눅스(커널의 논리 CPU 번호)와 윈도우(프로세서 그룹을 이어 붙여 센 번호)에서 되고, 맥에서는 고정하지 않는다. 그래서 `corgio`에 `unsafe` 코드가 처음 들어왔다(OS 호출만, `src/affinity.rs`). 새로 드는 크레이트는 없다(`libc`, `windows-sys`는 mio가 이미 쓴다).
+- 지원 대상: 포인터가 64비트인 Linux(epoll), macOS(kqueue), Windows(IOCP. `mio`가 그 위에서 소켓의 준비 이벤트를 흉내 낸다). OS마다 다른 점은 `corgio` 크레이트 문서의 "플랫폼"에 모았다.
+  - 등록 메서드(`register`, `register_in`, `reregister`, `deregister`)가 소스에 바라는 것이 `AsRawFd`에서 `AsRawSource`로 바뀌었다. `AsRawSource`는 직접 구현하지 않는 트레이트다. 유닉스에서는 `AsRawFd`를, Windows에서는 `AsRawSocket`을 구현한 타입이 저절로 갖춘다. 유닉스에서 등록할 수 있는 타입은 전과 같고, Windows에서 등록할 수 있는 소스는 소켓뿐이다.
+  - 핸들러의 규칙을 하나 적었다: `WouldBlock`을 받은 방향은 그 방향의 준비 이벤트가 올 때까지 다시 해 보지 않는다(`Handler::ready`의 "막힌 쪽은 다시 해 보지 않는다"). Linux와 macOS에서는 어겨도 헛된 시스템 콜 하나로 끝나지만, Windows에서는 그 `WouldBlock`이 등록된 방향을 모두 다시 켜서 이벤트가 또 오고, 스레드가 헛돈다. `corgio-tls`의 규칙(6번)과 문서 예제, `redis_relay` 예제를 이 규칙대로 고쳤다. Linux와 macOS에서 런타임과 `TlsStream`의 동작은 그대로다.
+  - Windows에서 수락하려던 연결 하나에 그치는 것으로 보는 수락 오류는 WSAECONNRESET, WSAECONNABORTED, WSAECONNREFUSED다. 그 밖의 오류에는 Linux, macOS와 똑같이 0.5초 쉬었다가 다시 수락한다.
+  - 타이머는 어느 OS에서든 기한 전에는 울리지 않는다. 일이 없는 스레드가 기한에 깨는 것이 Windows에서는 시스템 타이머의 눈금(보통 15.6밀리초)까지 늦을 수 있다.
+  - `corgio-tls`의 기본 암호화 백엔드(aws-lc-rs)는 Windows에서 NASM 없이 빌드된다. C 컴파일러(MSVC)는 필요하다.
+- `Builder`: 스레드 수(기본값은 `std::thread::available_parallelism`), 이벤트 버퍼 크기(기본 1024), 차례 예산(기본 64 KiB), 리슨 주소.
+- CPU 고정: `Builder::placement(Placement::Cpus(목록))`은 i번 스레드를 목록의 i번째 CPU에 고정한다. 기본값 `Placement::Unpinned`는 고정하지 않고 전과 같다. 스레드는 핸들러를 만드는 함수를 부르기 전에 고정된다. 목록이 비었거나, CPU가 겹치거나, `threads`로 정한 스레드 수와 길이가 다르면 `start`가 `InvalidInput`을 돌려주고, `threads`를 정하지 않았으면 목록의 길이가 스레드 수다. 고정에 실패한 스레드는 고정되지 않은 채로 돌고, `start`는 성공하며 표준 오류에 한 줄로 알린다. 어느 스레드가 고정됐는지는 `Runtime::cpus`와 `Context::cpu`로 안다. Linux(커널의 논리 CPU 번호)와 Windows(프로세서 그룹을 이어 붙여 센 번호)에서 되고, macOS에서는 고정하지 않는다. 그래서 `corgio`에 `unsafe` 코드가 처음 들어왔다(OS 호출만, `src/affinity.rs`). 새로 드는 크레이트는 없다(`libc`, `windows-sys`는 mio가 이미 쓴다).
 - `Runtime`: 스레드 N개를 시작할 때 모두 띄운다. 스레드마다 `mio::Poll` 하나와 이벤트 루프 하나가 있다. `stop`으로 멈추고 `join`으로 끝나기를 기다린다. 값을 버리면 멈추고 기다린다.
-- `Handler`: 스레드마다 하나씩 그 스레드에서 만들어지고 그 스레드에서만 불린다. 맡겨진 연결(`accepted`), 준비 소식(`ready`), 청한 차례(`turn`), 메시지(`message`), 울린 타이머(`timer`), 연결 받기 오류(`accept_error`)를 받는다.
-- `Context`: 소스 등록·관심 변경·등록 해제, 그룹과 몫, 다음 차례 청하기, 타이머, 스레드 번호와 스레드 수, 차례 예산, 메시지 손잡이. 같은 소스를 두 번 등록하거나 번호와 맞지 않는 소스를 주면 오류를 돌려주고 아무것도 바꾸지 않는다.
-- 그룹과 몫: 스레드 안에서 소스를 그룹(`Group`)으로 묶고 그룹마다 몫(1~`MAX_SHARE`, 곧 10000)을 준다. `Context::create_group`으로 만들고, `register_in`으로 소스를 그룹에 등록하고, `set_share`로 몫을 바꾸고, `remove_group`으로 없앤다(등록된 소스가 남아 있으면 `ResourceBusy`). `register`로 등록한 소스와 런타임의 듣기 소켓은 기본 그룹(`Group::default()`, 처음 몫은 `DEFAULT_SHARE` = 100)에 든다.
-  - 그룹을 만든 스레드는 준비 소식과 청한 차례를 그 소스의 그룹에 줄 세우고, 줄에서 꺼내 전한 일(`Handler::ready`나 `Handler::turn`, 둘이 함께 기다렸으면 `turn`에 이은 `ready`)에 걸린 시간을 재서 그룹에 매긴다. 일이 계속 있는 그룹들은 그 시간을 몫에 비례해 나눠 쓰고(어긋나는 폭은 일 하나에 걸린 시간까지), 일이 없는 그룹은 몫을 모아 두지 못하며, 일이 있는 그룹이 하나뿐이면 그 그룹이 다 쓴다. 같은 그룹의 소스들은 줄 선 순서대로 불린다. 듣기 소켓이 연결을 받는 일은 기본 그룹에 매겨지고, 타이머, 메시지, 다른 스레드가 맡긴 연결은 어느 그룹에도 매겨지지 않는다.
-  - 그룹을 만든 스레드는 줄 선 일을 한 번에 0.5밀리초까지만 돌리고 Poll로 돌아가 새 소식을 줄 세우고 타이머, 메시지, 멈춤 표시를 살핀다. 줄 서 있는 동안 같은 소스에 온 준비 소식은 하나로 합쳐져 한 번에 온다. 첫 그룹을 만든 호출이 돌아간 뒤에 도는 일부터 그렇게 한다.
-  - 그룹을 만들지 않은 스레드는 달라지지 않는다. 준비 소식은 받은 자리에서 전해지고, 청한 차례는 한 바퀴에 한 번씩 돌며, 시계는 읽지 않는다.
-  - 두 가지 스레드 모두에서 약속하는 것은 셋이다: 살아 있는 등록에 온 준비 소식은 전해지고(따로, 또는 같은 번호의 나중 소식에 합쳐져) 등록을 푼 번호로는 전해지지 않는다. 청한 차례는 꼭 한 번 전해진다. 타이머, 메시지, 멈춤은 굶지 않는다. 소식이 받은 그 바퀴에 전해지는지, 읽기와 쓰기 소식이 합쳐지는지, 같은 번호의 `turn`과 `ready`가 잇달아 불리는지는 약속이 아니다.
+- `Handler`: 스레드마다 하나씩 그 스레드에서 만들어지고 그 스레드에서만 불린다. 맡겨진 연결(`accepted`), 준비 이벤트(`ready`), 요청된 차례(`turn`), 메시지(`message`), 울린 타이머(`timer`), 연결 수락 오류(`accept_error`)를 받는다.
+- `Context`: 소스 등록·관심 변경·등록 해제, 그룹과 몫, 다음 차례 요청, 타이머, 스레드 번호와 스레드 수, 차례 예산, 메시지 손잡이. 같은 소스를 두 번 등록하거나 번호와 맞지 않는 소스를 주면 오류를 돌려주고 아무것도 바꾸지 않는다.
+- 그룹과 몫: 스레드 안에서 소스를 그룹(`Group`)으로 묶고 그룹마다 몫(1~`MAX_SHARE`, 곧 10000)을 준다. `Context::create_group`으로 만들고, `register_in`으로 소스를 그룹에 등록하고, `set_share`로 몫을 바꾸고, `remove_group`으로 없앤다(등록된 소스가 남아 있으면 `ResourceBusy`). `register`로 등록한 소스와 런타임의 리슨 소켓은 기본 그룹(`Group::default()`, 처음 몫은 `DEFAULT_SHARE` = 100)에 든다.
+  - 그룹을 만든 스레드는 준비 이벤트와 요청된 차례를 그 소스의 그룹 큐에 넣고, 큐에서 꺼내 전한 일(`Handler::ready`나 `Handler::turn`, 둘이 함께 기다렸으면 `turn`에 이은 `ready`)에 걸린 시간을 재서 그룹에 매긴다. 일이 계속 있는 그룹들은 그 시간을 몫에 비례해 나눠 쓰고(어긋나는 폭은 일 하나에 걸린 시간까지), 일이 없는 그룹은 몫을 모아 두지 못하며, 일이 있는 그룹이 하나뿐이면 그 그룹이 다 쓴다. 같은 그룹의 소스들은 큐에 들어간 순서대로 불린다. 리슨 소켓이 연결을 수락하는 일은 기본 그룹에 매겨지고, 타이머, 메시지, 다른 스레드가 맡긴 연결은 어느 그룹에도 매겨지지 않는다.
+  - 그룹을 만든 스레드는 큐에 들어간 일을 한 번에 0.5밀리초까지만 돌리고 Poll로 돌아가 새 이벤트를 큐에 넣고 타이머, 메시지, 멈춤 표시를 살핀다. 큐에 들어 있는 동안 같은 소스에 온 준비 이벤트는 하나로 합쳐져 한 번에 온다. 첫 그룹을 만든 호출이 돌아간 뒤에 도는 일부터 그렇게 한다.
+  - 그룹을 만들지 않은 스레드는 달라지지 않는다. 준비 이벤트는 받은 자리에서 전해지고, 요청된 차례는 한 주기에 한 번씩 돌며, 시계는 읽지 않는다.
+  - 두 가지 스레드 모두에서 약속하는 것은 셋이다: 살아 있는 등록에 온 준비 이벤트는 전해지고(따로, 또는 같은 번호의 나중 이벤트에 합쳐져) 등록을 해제한 번호로는 전해지지 않는다. 요청된 차례는 꼭 한 번 전해진다. 타이머, 메시지, 멈춤은 밀리지 않는다. 이벤트가 받은 그 주기에 전해지는지, 읽기와 쓰기 이벤트가 합쳐지는지, 같은 번호의 `turn`과 `ready`가 잇달아 불리는지는 약속이 아니다.
 - 타이머: 스레드마다 따로 있는, 한 번 울리는 타이머. `Context::set_timer`·`set_timer_after`로 걸고, `cancel_timer`로 취소하고, `reset_timer`로 기한을 옮긴다. 걸 때 준 값(`usize`)이 울릴 때 `Handler::timer`로 그대로 돌아온다. 번호(`TimerId`)는 울리거나 취소되면 다시 맞지 않는다. 기한 전에는 울리지 않고, 신호가 poll을 끊어도 밀리지 않는다. 일이 없는 스레드는 가장 가까운 기한까지만 자되 한 번에 100만 초보다 오래 자지는 않는다.
-- `Id`: 등록 번호. 자리 번호와 세대로 이뤄져 등록을 푼 뒤에는 다시 맞지 않는다.
+- `Id`: 등록 번호. 자리 번호와 세대로 이뤄져 등록을 해제한 뒤에는 다시 맞지 않는다.
 - 소스 없는 자리: `Context::create_token`으로 소스 없이 차례만 받는 번호를 그룹에 만들고 `remove_token`으로 없앤다. `request_turn`으로 요청한 차례가 그 번호의 `Handler::turn`으로 오고, 걸린 시간은 그 그룹의 몫으로 셈한다. OS 자원을 쓰지 않으며, 만들지 않으면 드는 비용이 없다.
 - async 크레이트 `corgio-async`(선택): `corgio` 위에서 async/await로 쓰는 층. 쓰지 않으면 `corgio`는 그대로이고, 이 크레이트가 기대는 것은 `corgio` 하나다. `unsafe` 코드가 없다.
   - `start`·`start_with`가 스레드마다 실행기(`corgio::Handler` 하나)를 두고, 스레드마다 불리는 시작 함수가 돌려준 future를 그 스레드의 첫 태스크로 돌린다.
   - 태스크: `spawn`·`spawn_in`으로 만들고 `JoinHandle`로 결과를 받는다. 태스크는 만든 스레드에서만 돌아 future가 `Send`가 아니어도 된다. 손잡이를 버려도 태스크는 계속 돌고, `abort`로 중단한다. 태스크가 패닉하면 그 태스크만 끝나고 패닉은 손잡이에 `JoinError::Panic`으로 전해진다. `PanicPolicy::Stop`을 주면 태스크의 패닉이 런타임을 멈춘다.
-  - TCP: `accept(listener)`가 그 스레드에 맡겨진 연결을 받고, `TcpStream`이 `connect`·`read`·`write`·`write_all`·`shutdown`·`peer_addr`를 준다. 준비 상태는 방향마다 라이브러리가 갖고, `WouldBlock`을 받은 방향만 기다린다. 한 방향을 기다리는 태스크는 하나다.
+  - TCP: `accept(listener)`가 그 스레드에 맡겨진 연결을 수락하고, `TcpStream`이 `connect`·`read`·`write`·`write_all`·`shutdown`·`peer_addr`를 준다. 준비 상태는 방향마다 라이브러리가 갖고, `WouldBlock`을 받은 방향만 기다린다. 한 방향을 기다리는 태스크는 하나다.
   - 차례 예산: 태스크는 한 번의 poll에서 `Builder::turn_budget`만큼의 바이트(읽은 것과 쓴 것의 합)만 옮기고 다른 태스크에 차례를 넘긴다.
   - 시간: `sleep`·`sleep_until`·`timeout`.
   - 그룹: `create_group`으로 스레드마다 그룹을 만들어 `spawn_in`으로 태스크를 넣으면, 태스크가 도는 시간이 그룹의 몫대로 나뉜다. 그룹을 만든 스레드에서는 한 번의 차례에 태스크를 0.5밀리초까지만 돌린다.
   - 예제 `async_echo`와 `async_relay`(`redis_relay`와 같은 인자를 받는 평문 TCP 프록시).
 - `Handle`: 어느 스레드에서든 런타임의 스레드에 메시지를 보내고 런타임을 멈춘다. 소켓을 다른 스레드로 넘길 때도 이 길을 쓴다.
-- 듣기 소켓: 받은 연결을 받은 순서대로 스레드에 돌아가며 맡긴다(`n % 스레드 수`). 파일 디스크립터 부족처럼 연결 하나에 그치지 않는 오류로 받지 못하면 0.5초 쉬었다가 다시 받는다. 새 연결이 더 오지 않아도 대기열의 연결이 받아진다. 받으려던 연결 하나에 그치는 오류(ECONNABORTED, ECONNRESET, ECONNREFUSED, EPERM, 리눅스가 accept로 돌려주는 그 연결의 네트워크 오류)는 건너뛰고 쉬지 않고 계속 받는다.
-- TLS 크레이트 `dbcorgi-pool-tls`: 핸들러가 가진 논블로킹 소켓 위의 TLS 스트림 `TlsStream`. rustls의 준비 소식 기반 API 위에 얹었고, 런타임 크레이트 `dbcorgi-pool`이 기대는 것은 여전히 mio 하나다.
-  - 서버 쪽(`TlsStream::server`)과 클라이언트 쪽(`TlsStream::client`). 평문으로 시작한 연결을 도중에 TLS로 넘길 때는 이미 읽어 버린 TLS 바이트를 `prefix`로 넘긴다. 만들지 못하면 `StartError`가 까닭과 함께 넘겨받은 소켓을 돌려준다. 0-RTT 데이터를 받게 한 설정(`max_early_data_size`가 0이 아니다)으로는 서버 쪽을 만들지 않는다.
-  - `handshake`로 핸드셰이크를 막히지 않게 진행하고, `std::io::Read`와 `Write`로 평문을 읽고 쓴다. 읽기는 소켓과 같은 규칙(`WouldBlock`까지 읽거나 차례를 청한다)이고, 세션에 평문이 남아 있는데 `WouldBlock`을 돌려주지 않는다. 핸드셰이크가 끝나기 전의 읽기와 쓰기는 `NotConnected` 오류다.
-  - 소켓이 받지 않아 세션에 남은 암호문은 `flush`가 내보내고, 그때 받아야 할 소식은 `interest`가 알려 준다. 남는 양은 `set_buffer_limit`(기본 64 KiB)으로 묶인다.
+- 리슨 소켓: 수락한 연결을 수락한 순서대로 스레드에 돌아가며 맡긴다(`n % 스레드 수`). 파일 디스크립터 부족처럼 연결 하나에 그치지 않는 오류로 수락하지 못하면 0.5초 쉬었다가 다시 수락한다. 새 연결이 더 오지 않아도 대기열의 연결이 수락된다. 수락하려던 연결 하나에 그치는 오류(ECONNABORTED, ECONNRESET, ECONNREFUSED, EPERM, Linux가 accept로 돌려주는 그 연결의 네트워크 오류)는 건너뛰고 쉬지 않고 계속 수락한다.
+- TLS 크레이트 `dbcorgi-pool-tls`: 핸들러가 가진 논블로킹 소켓 위의 TLS 스트림 `TlsStream`. rustls의 준비 이벤트 기반 API 위에 얹었고, 런타임 크레이트 `dbcorgi-pool`이 기대는 것은 여전히 mio 하나다.
+  - 서버 쪽(`TlsStream::server`)과 클라이언트 쪽(`TlsStream::client`). 평문으로 시작한 연결을 도중에 TLS로 넘길 때는 이미 읽어 버린 TLS 바이트를 `prefix`로 넘긴다. 만들지 못하면 `StartError`가 원인과 함께 넘겨받은 소켓을 돌려준다. 0-RTT 데이터를 받게 한 설정(`max_early_data_size`가 0이 아니다)으로는 서버 쪽을 만들지 않는다.
+  - `handshake`로 핸드셰이크를 막히지 않게 진행하고, `std::io::Read`와 `Write`로 평문을 읽고 쓴다. 읽기는 소켓과 같은 규칙(`WouldBlock`까지 읽거나 차례를 요청한다)이고, 세션에 평문이 남아 있는데 `WouldBlock`을 돌려주지 않는다. 핸드셰이크가 끝나기 전의 읽기와 쓰기는 `NotConnected` 오류다.
+  - 소켓이 받지 않아 세션에 남은 암호문은 `flush`가 내보내고, 그때 받아야 할 이벤트는 `interest`가 알려 준다. 남는 양은 `set_buffer_limit`(기본 64 KiB)으로 묶인다.
   - `close_write`는 `close_notify`와 그 앞의 암호문이 다 나간 뒤에 TCP FIN을 보낸다. 상대의 `close_notify`는 `read`의 `Ok(0)`이고, `close_notify` 없는 TCP 닫힘은 `UnexpectedEof` 오류다. `read`는 소켓의 쓰기 쪽 오류를 알리지 않고 읽은 것을 먼저 내준다. 쓰기 쪽 오류는 쓰는 호출이 알린다.
   - 핸드셰이크의 결과는 `connection`이 내주는 rustls 세션에서 읽는다. `into_parts`는 스트림을 소켓과 세션으로 나누고, 읽지 않은 평문과 못 보낸 암호문은 세션에 남는다. `close_write`를 어디까지 했는지는 남지 않는다.
   - 기능: `aws-lc-rs`(기본), `ring`, `tls12`(기본), `logging`(기본). rustls를 `dbcorgi_pool_tls::rustls`로 다시 내보낸다.
-- 예제 `examples/redis_relay.rs`: Redis 바이트 전달 프록시. `-pair LISTEN=TARGET[@SHARE]`마다 스레드별 그룹을 하나씩 두어, 한 스레드가 여러 대상의 연결을 맡아도 스레드의 시간이 대상별 몫(주지 않으면 같은 몫)대로 나뉜다. `-stats`는 `-pair`별로 핸들러가 쓴 시간을 모든 스레드에 걸쳐 더한 값과 그 비율(`handler_ms`, `handler_pct`)도 찍는다. 예제가 직접 잰 값이다. 한 소켓의 차례에 곧바로 이어서 온 준비 소식에서는 바이트를 옮기지 않고 다음 차례로 미뤄, 한 번에 차례 예산의 두 배를 쓰지 않는다. 연결 제한 시간(`-connect-timeout-ms`)과 유휴 제한 시간(`-idle-timeout-s`)이 있다. 유휴 제한 시간은 전달하는 명령마다 타이머를 건드리지 않는다. `-tls-cert`와 `-tls-key`로 클라이언트의 TLS를 받고, `-backend-tls`와 `-backend-ca`(그리고 `-backend-name`)로 대상에 TLS로 붙는다. TLS를 켜면 연결 제한 시간이 양쪽의 TLS 핸드셰이크까지 잰다. 연결이 오류로 끝나도 TLS 세션이 이미 받아 둔 암호문은 소켓으로 마저 내보낸 뒤에 닫는다.
+- 예제 `examples/redis_relay.rs`: Redis 바이트 전달 프록시. `-pair LISTEN=TARGET[@SHARE]`마다 스레드별 그룹을 하나씩 두어, 한 스레드가 여러 대상의 연결을 맡아도 스레드의 시간이 대상별 몫(주지 않으면 같은 몫)대로 나뉜다. `-stats`는 `-pair`별로 핸들러가 쓴 시간을 모든 스레드에 걸쳐 더한 값과 그 비율(`handler_ms`, `handler_pct`)도 찍는다. 예제가 직접 잰 값이다. 한 소켓의 차례에 곧바로 이어서 온 준비 이벤트에서는 바이트를 옮기지 않고 다음 차례로 미뤄, 한 번에 차례 예산의 두 배를 쓰지 않는다. 연결 제한 시간(`-connect-timeout-ms`)과 유휴 제한 시간(`-idle-timeout-s`)이 있다. 유휴 제한 시간은 전달하는 명령마다 타이머를 건드리지 않는다. `-tls-cert`와 `-tls-key`로 클라이언트의 TLS를 받고, `-backend-tls`와 `-backend-ca`(그리고 `-backend-name`)로 대상에 TLS로 붙는다. TLS를 켜면 연결 제한 시간이 양쪽의 TLS 핸드셰이크까지 잰다. 연결이 오류로 끝나도 TLS 세션이 이미 받아 둔 암호문은 소켓으로 마저 내보낸 뒤에 닫는다.
 
 ### 없앤 것
 

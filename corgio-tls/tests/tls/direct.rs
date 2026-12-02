@@ -1,5 +1,5 @@
-//! 런타임 없이 스트림을 직접 부르는 시험. 소켓의 상태(상대가 읽지 않는다, 이쪽의 보내기가 닫혔다)를
-//! 시험이 정해 놓고, 스트림이 그때 돌려주는 값을 하나씩 본다. 준비 소식을 기다리는 대신 `WouldBlock`이
+//! 런타임 없이 스트림을 직접 부르는 테스트. 소켓의 상태(상대가 읽지 않는다, 이쪽의 보내기가 닫혔다)를
+//! 테스트가 정해 놓고, 스트림이 그때 돌려주는 값을 하나씩 본다. 준비 이벤트를 기다리는 대신 `WouldBlock`이
 //! 아닌 값이 나올 때까지 잠깐씩 쉬며 다시 부른다.
 
 use crate::common::{self, BlockingClient, Pki, Versions, NAME, SOCKET_BUFFER, TIMEOUT};
@@ -124,7 +124,7 @@ fn pending_ciphertext_is_bounded_by_the_buffer_limit() {
         stream.set_buffer_limit(LIMIT);
         let accepted = write_until_refused(&mut stream, &common::payload(1024 * 1024));
         assert!(accepted > 0);
-        // 받지 않은 까닭은 소켓이 막혀서이므로, 쓰기 소식을 받아야 한다고 알려 준다.
+        // 받지 않은 이유는 소켓이 막혀서이므로, 쓰기 이벤트를 받아야 한다고 알려 준다.
         assert!(stream.interest().is_writable());
 
         let (_socket, mut session) = stream.into_parts();
@@ -167,7 +167,7 @@ fn close_write_that_would_block_sends_fin_once_flushed() {
                 let mut received = Vec::new();
                 client.read_to_end(&mut received).map(|_| received)
             });
-            // 쓰기 소식 대신 다시 부른다. Ok(())면 FIN까지 나갔다.
+            // 쓰기 이벤트 대신 다시 부른다. Ok(())면 FIN까지 나갔다.
             retry(|| stream.flush()).unwrap();
             reader.join().unwrap().unwrap()
         });
@@ -200,7 +200,7 @@ fn peer_closing_during_the_handshake_is_unexpected_eof() {
     }
 }
 
-// 스트림을 만들지 못하면 까닭과 함께 넘겨준 소켓이 돌아온다.
+// 스트림을 만들지 못하면 원인과 함께 넘겨준 소켓이 돌아온다.
 #[test]
 fn start_errors_hand_the_socket_back() {
     let pki = Pki::new(0);

@@ -1,8 +1,8 @@
-//! 소스의 정체: OS가 그 소스에 준 번호. 유닉스에서는 파일 디스크립터, 윈도우에서는 소켓 핸들이다.
+//! 소스의 정체: OS가 그 소스에 준 번호. 유닉스에서는 파일 디스크립터, Windows에서는 소켓 핸들이다.
 //!
 //! 런타임은 등록할 때 이 번호를 적어 두고, 같은 소스가 두 번 등록되는지와 번호([`Id`](crate::Id))에
 //! 맞는 소스가 왔는지를 이것으로 본다. `mio`도 소스를 OS별로 같은 방식으로 가른다:
-//! `IoSource<T>`는 유닉스에서 `T: AsRawFd`, 윈도우에서 `T: AsRawSocket`일 때 `event::Source`다.
+//! `IoSource<T>`는 유닉스에서 `T: AsRawFd`, Windows에서 `T: AsRawSocket`일 때 `event::Source`다.
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, RawFd};
@@ -20,11 +20,11 @@ pub(crate) type RawSource = RawSocket;
 ///
 /// 이 트레이트는 직접 구현하지 않는다. 표준 라이브러리의 트레이트를 구현한 타입이면 저절로 갖춘다.
 ///
-/// - 유닉스(리눅스, 맥): `std::os::fd::AsRawFd`를 구현한 모든 타입.
-/// - 윈도우: `std::os::windows::io::AsRawSocket`을 구현한 모든 타입.
+/// - 유닉스(Linux, macOS): `std::os::fd::AsRawFd`를 구현한 모든 타입.
+/// - Windows: `std::os::windows::io::AsRawSocket`을 구현한 모든 타입.
 ///
 /// `mio`의 소켓([`mio::net::TcpStream`], [`mio::net::TcpListener`], [`mio::net::UdpSocket`])은 세
-/// OS 모두에서 여기에 든다. 윈도우에서 소켓이 아닌 소스(`mio::windows::NamedPipe`처럼 소켓 핸들이
+/// OS 모두에서 여기에 든다. Windows에서 소켓이 아닌 소스(`mio::windows::NamedPipe`처럼 소켓 핸들이
 /// 없는 것)는 여기에 들지 않아, [`Context::register`](crate::Context::register)로 등록할 수 없다.
 ///
 /// 런타임은 등록된 소스의 이 번호를 적어 두고, 같은 소스가 두 번 등록되는지와 번호

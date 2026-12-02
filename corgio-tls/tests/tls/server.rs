@@ -42,7 +42,7 @@ fn multi_megabyte_payload_is_intact_in_both_directions() {
     let pki = Pki::new(0);
     let sent = common::payload(LEN);
     for versions in common::versions() {
-        // 읽기와 쓰기 소식을 함께 등록해 둔 서버와, interest()를 따라 등록을 바꾸는 서버.
+        // 읽기와 쓰기 이벤트를 함께 등록해 둔 서버와, interest()를 따라 등록을 바꾸는 서버.
         for tracked in [false, true] {
             let mut options = Options::new(pki.server_config(versions, &[]));
             options.tracked = tracked;
@@ -64,7 +64,7 @@ fn multi_megabyte_payload_is_intact_in_both_directions() {
             // 클라이언트는 쓰기가 막혀야 읽으므로 서버의 쓰기도 막혔어야 한다.
             assert!(stats.blocked_writes.load(Relaxed) > 0);
             if tracked {
-                // 쓰기가 막혔을 때 쓰기 소식을 청하지 않았다면 여기까지 오지 못한다.
+                // 쓰기가 막혔을 때 쓰기 이벤트를 요청하지 않았다면 여기까지 오지 못한다.
                 assert!(stats.stream_writable.load(Relaxed) > 0);
             }
             server.stop();

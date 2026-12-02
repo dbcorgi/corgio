@@ -1,23 +1,23 @@
-//! 스레드 하나의 그룹과 몫. 일이 줄 서 있는 그룹 가운데 다음에 일할 그룹을 고른다.
+//! 스레드 하나의 그룹과 몫. 일이 큐에 들어 있는 그룹 가운데 다음에 일할 그룹을 고른다.
 //!
-//! 그룹마다 줄(먼저 온 것이 먼저 나간다) 하나와 몫, 가상 시간이 있다. 그룹의 일이 돌고 나면 그 일에 든
-//! 값(런타임에서는 핸들러 호출에 걸린 시간)을 몫으로 나눠 그 그룹의 가상 시간에 더하고, 다음 일은 줄이
-//! 비지 않은 그룹 가운데 가상 시간이 가장 작은 그룹에서 꺼낸다. 그래서 줄이 계속 차 있는 그룹들은 값을
-//! 몫에 비례해 나눠 쓰고, 혼자 줄이 차 있는 그룹은 몫과 상관없이 전부를 쓴다. glommio의 태스크 큐
-//! (`executor/mod.rs`의 `TaskQueue::account_vruntime`과 `run_one_task_queue`)와 리눅스 CFS가 쓰는
+//! 그룹마다 큐(먼저 온 것이 먼저 나간다) 하나와 몫, 가상 시간이 있다. 그룹의 일이 돌고 나면 그 일에 든
+//! 값(런타임에서는 핸들러 호출에 걸린 시간)을 몫으로 나눠 그 그룹의 가상 시간에 더하고, 다음 일은 큐가
+//! 비지 않은 그룹 가운데 가상 시간이 가장 작은 그룹에서 꺼낸다. 그래서 큐가 계속 차 있는 그룹들은 값을
+//! 몫에 비례해 나눠 쓰고, 혼자 큐가 차 있는 그룹은 몫과 상관없이 전부를 쓴다. glommio의 태스크 큐
+//! (`executor/mod.rs`의 `TaskQueue::account_vruntime`과 `run_one_task_queue`)와 Linux CFS가 쓰는
 //! 방식이다.
 //!
-//! 줄이 비어 있던 그룹은 쉬는 동안 몫을 모아 두지 못한다. 다시 일이 생기면 그 그룹의 가상 시간을, 그때
+//! 큐가 비어 있던 그룹은 쉬는 동안 몫을 모아 두지 못한다. 다시 일이 생기면 그 그룹의 가상 시간을, 그때
 //! 일하고 있는 그룹들의 가장 작은 가상 시간(`floor`)보다 작게 두지 않는다. glommio(`maybe_activate`)는
 //! 이때 가상 시간을 그 값으로 덮어써서 더 쓴 것까지 잊지만, 여기서는 CFS(`place_entity`)처럼 둘 중 큰
-//! 쪽을 쓴다. 준비 소식으로 일하는 그룹은 줄이 자주 비므로, 빌 때마다 더 쓴 것을 잊으면 몫이 지켜지지
+//! 쪽을 쓴다. 준비 이벤트로 일하는 그룹은 큐가 자주 비므로, 빌 때마다 더 쓴 것을 잊으면 몫이 지켜지지
 //! 않는다. 더 쓴 양은 많아야 일 하나의 값이다(일은 도중에 끊지 않는다).
 //!
 //! `floor`는 마지막으로 일을 꺼낼 때의 값이라, 그 일의 값이 매겨지기 전의 자리다. 그래서 일이 도는
-//! 동안 다시 줄 선 그룹은 그 일 하나의 값만큼 앞선 자리에서 시작할 수 있다. 덜 쓴 그룹만 이 자리를
+//! 동안 다시 큐에 들어간 그룹은 그 일 하나의 값만큼 앞선 자리에서 시작할 수 있다. 덜 쓴 그룹만 이 자리를
 //! 얻으므로 쌓이지는 않는다.
 //!
-//! 이 모듈은 시계를 보지 않고, 줄에 서는 것이 무엇인지도 모른다. 값은 부르는 쪽이 재서 준다.
+//! 이 모듈은 시계를 보지 않고, 큐에 들어가는 것이 무엇인지도 모른다. 값은 부르는 쪽이 재서 준다.
 
 use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
@@ -29,7 +29,7 @@ const _: () = assert!(usize::BITS == 64);
 
 /// 그룹에 줄 수 있는 가장 큰 몫. 몫은 1부터 이 값까지의 정수다
 /// ([`Context::create_group`](crate::Context::create_group),
-/// [`Context::set_share`](crate::Context::set_share)). 리눅스 cgroup v2의 `cpu.weight`와 같은 범위다.
+/// [`Context::set_share`](crate::Context::set_share)). Linux cgroup v2의 `cpu.weight`와 같은 범위다.
 pub const MAX_SHARE: u32 = 10_000;
 
 /// 기본 그룹([`Group::default`])이 처음에 갖는 몫. 다른 그룹의 몫은 이 값에 견주어 정하면 된다.
@@ -46,11 +46,11 @@ pub const DEFAULT_SHARE: u32 = 100;
 ///
 /// # 나누는 것
 ///
-/// 그룹에 속한 소스의 일에 걸린 시간이다. 일 하나는 런타임이 그 소스를 줄에서 한 번 꺼내 전하는
+/// 그룹에 속한 소스의 일에 걸린 시간이다. 일 하나는 런타임이 그 소스를 큐에서 한 번 꺼내 전하는
 /// 것이다: [`Handler::ready`](crate::Handler::ready) 호출 하나이거나,
-/// [`Handler::turn`](crate::Handler::turn) 호출 하나이거나, 그 소스에 차례와 소식이 함께 기다리고
-/// 있었으면 `turn`과 `ready`를 잇달아 부르는 두 호출이다. 런타임은 준비 소식과 청한 차례를 그 소스의
-/// 그룹에 줄 세워 두었다가, 줄이 비지 않은 그룹 가운데 지금까지 쓴 시간을 몫으로 나눈 값이 가장 작은
+/// [`Handler::turn`](crate::Handler::turn) 호출 하나이거나, 그 소스에 차례와 이벤트가 함께 기다리고
+/// 있었으면 `turn`과 `ready`를 잇달아 부르는 두 호출이다. 런타임은 준비 이벤트와 요청된 차례를 그 소스의
+/// 그룹 큐에 넣어 두었다가, 큐가 비지 않은 그룹 가운데 지금까지 쓴 시간을 몫으로 나눈 값이 가장 작은
 /// 그룹의 일부터 전한다. 시간은 일 앞뒤에 시계를 읽어 잰다. 바이트 수나 호출 횟수가 아니므로 일 하나가
 /// 무거운 그룹(큰 결과를 옮긴다, TLS를 쓴다)은 그만큼 덜 불린다. 재는 것은 벽시계 시간이라서, 일 도중에
 /// OS가 스레드를 쉬게 한 시간도 그 일의 것으로 셈한다.
@@ -62,30 +62,30 @@ pub const DEFAULT_SHARE: u32 = 100;
 ///   다만 다른 그룹의 일이 도는 동안 일이 생긴 그룹은, 그 일 하나에 걸린 시간만큼 앞선 자리에서 시작할
 ///   수 있다.
 /// - 일이 있는 그룹이 하나뿐이면 그 그룹이 몫과 상관없이 스레드를 다 쓴다.
-/// - 같은 그룹의 소스들은 줄 선 순서대로 한 번씩 불린다.
+/// - 같은 그룹의 소스들은 큐에 들어간 순서대로 한 번씩 불린다.
 ///
 /// # 시간이 매겨지는 곳
 ///
-/// 시간이 매겨지는 것은 줄에서 꺼내 전한 일뿐이다.
+/// 시간이 매겨지는 것은 큐에서 꺼내 전한 일뿐이다.
 ///
 /// - 핸들러가 등록한 소스의 `ready`와 `turn`은 그 소스의 그룹에 매겨진다.
 /// - 소스 없이 만든 자리([`Context::create_token`](crate::Context::create_token))의 `turn`은 그 자리를
 ///   넣은 그룹에 매겨진다.
-/// - 런타임의 듣기 소켓이 연결을 받는 일은 기본 그룹에 매겨진다. 받은 연결을 그 스레드가 맡으면
+/// - 런타임의 리슨 소켓이 연결을 수락하는 일은 기본 그룹에 매겨진다. 수락한 연결을 그 스레드가 맡으면
 ///   [`Handler::accepted`](crate::Handler::accepted)가 그 자리에서 불리므로, 거기에 걸린 시간도 기본
 ///   그룹의 것이다. 핸들러가 그 연결을 어느 그룹에 등록하든 그렇다.
 /// - 타이머([`Handler::timer`](crate::Handler::timer)), 메시지
-///   ([`Handler::message`](crate::Handler::message)), 다른 스레드가 받아서 맡긴 연결의 `accepted`는 어느
+///   ([`Handler::message`](crate::Handler::message)), 다른 스레드가 수락해서 맡긴 연결의 `accepted`는 어느
 ///   그룹에도 매겨지지 않고, 몫과 상관없이 전해진다. 여기서 시작하는 긴 일을 몫에 넣으려면, 그 일을 맡을
-///   소스의 차례를 청해([`Context::request_turn`](crate::Context::request_turn)) 그 차례에서 한다.
+///   소스의 차례를 요청해([`Context::request_turn`](crate::Context::request_turn)) 그 차례에서 한다.
 ///
 /// # 기본 그룹
 ///
 /// [`Group::default`]는 스레드마다 처음부터 있는 기본 그룹이다. 처음 몫은 [`DEFAULT_SHARE`]이고, 없앨
 /// 수 없다.
-/// [`Context::register`](crate::Context::register)로 등록한 소스와 런타임의 듣기 소켓이 여기에 든다.
+/// [`Context::register`](crate::Context::register)로 등록한 소스와 런타임의 리슨 소켓이 여기에 든다.
 /// 기본 그룹의 번호는 모든 스레드에서 같다. 그룹을 만들지 않으면 모든 소스가 이 한 그룹에 있으므로
-/// 나눌 것이 없다. 그런 스레드는 시간을 재지 않고 준비 소식을 줄 세우지도 않는다
+/// 나눌 것이 없다. 그런 스레드는 시간을 재지 않고 준비 이벤트를 큐에 넣지도 않는다
 /// ([`Handler`](crate::Handler#그룹과-몫)).
 ///
 /// # 죽은 번호
@@ -134,14 +134,14 @@ pub(crate) struct Shares<T> {
     slots: Vec<Slot<T>>,
     // 비어 있는 자리 번호.
     free: Vec<usize>,
-    // 줄이 비지 않은 그룹의 (가상 시간, 자리 번호). 가장 작은 것이 맨 위다. `running`은 여기 없다.
+    // 큐가 비지 않은 그룹의 (가상 시간, 자리 번호). 가장 작은 것이 맨 위다. `running`은 여기 없다.
     active: BinaryHeap<Reverse<(u64, usize)>>,
     // 마지막으로 일을 꺼낸 그룹의 자리 번호. 그 일의 값이 매겨지고 나서, 다음 일을 꺼낼 때 `active`로
     // 돌아간다.
     running: Option<usize>,
     // 마지막으로 일을 꺼낼 때의 가장 작은 가상 시간. 줄어들지 않는다.
     floor: u64,
-    // 모든 그룹의 줄에 서 있는 것의 수.
+    // 모든 그룹의 큐에 들어 있는 것의 수.
     queued: usize,
 }
 
@@ -210,7 +210,7 @@ impl<T> Shares<T> {
     /// 그룹을 없앤다. 죽은 번호면 `NotFound`, 기본 그룹이면 `InvalidInput`, 등록된 소스가 남아 있으면
     /// `ResourceBusy`이고, 어느 쪽이든 아무것도 바꾸지 않는다.
     ///
-    /// 줄에 남은 것은 버린다. 등록된 소스가 없으니 남은 것은 모두 이미 풀린 등록의 것이다.
+    /// 큐에 남은 것은 버린다. 등록된 소스가 없으니 남은 것은 모두 이미 해제된 등록의 것이다.
     pub(crate) fn remove(&mut self, group: Group) -> io::Result<()> {
         let state = self.state(group)?;
         let (sources, queued) = (state.sources, state.queue.len());
@@ -251,7 +251,7 @@ impl<T> Shares<T> {
         state.sources -= 1;
     }
 
-    /// 그룹의 줄 뒤에 넣는다. 그룹은 살아 있어야 한다.
+    /// 그룹의 큐 뒤에 넣는다. 그룹은 살아 있어야 한다.
     pub(crate) fn push(&mut self, group: Group, item: T) {
         let (slot, floor) = (group.slot(), self.floor);
         let idle = self.running != Some(slot);
@@ -269,12 +269,12 @@ impl<T> Shares<T> {
         self.queued += 1;
     }
 
-    /// 다음 일을 꺼낸다: 줄이 비지 않은 그룹 가운데 가상 시간이 가장 작은 그룹의 맨 앞. 가상 시간이
-    /// 같으면 자리 번호가 작은 그룹이다. 줄 선 것이 없으면 `None`이다.
+    /// 다음 일을 꺼낸다: 큐가 비지 않은 그룹 가운데 가상 시간이 가장 작은 그룹의 맨 앞. 가상 시간이
+    /// 같으면 자리 번호가 작은 그룹이다. 큐에 들어간 것이 없으면 `None`이다.
     ///
     /// 이 뒤에 부르는 [`charge`](Shares::charge)는 이 그룹에 매겨진다.
     pub(crate) fn pop(&mut self) -> Option<T> {
-        // 앞서 일한 그룹에 줄이 남아 있으면, 값이 매겨진 가상 시간으로 다른 그룹들과 다시 견준다.
+        // 앞서 일한 그룹의 큐에 남은 것이 있으면, 값이 매겨진 가상 시간으로 다른 그룹들과 다시 견준다.
         let waiting = self.running.take().and_then(|slot| {
             let state = self.slots[slot].state.as_ref().expect("running group");
             (!state.queue.is_empty()).then_some((state.vruntime, slot))
@@ -314,7 +314,7 @@ impl<T> Shares<T> {
             return;
         }
         // 가상 시간이 u64를 넘는다. 모든 그룹의 가상 시간을 `floor`만큼 당겨 자리를 만든다. 그룹
-        // 사이의 차이는 그대로다. `floor`보다 작던 그룹은 0이 되는데, 줄이 빈 그룹뿐이고 일이 생기면
+        // 사이의 차이는 그대로다. `floor`보다 작던 그룹은 0이 되는데, 큐가 빈 그룹뿐이고 일이 생기면
         // 어차피 `floor`에 맞춰진다.
         let floor = std::mem::take(&mut self.floor);
         for state in self.slots.iter_mut().filter_map(|slot| slot.state.as_mut()) {
@@ -331,7 +331,7 @@ impl<T> Shares<T> {
         state.vruntime = state.vruntime.saturating_add(scaled);
     }
 
-    /// 모든 그룹의 줄에 서 있는 것의 수.
+    /// 모든 그룹의 큐에 들어 있는 것의 수.
     pub(crate) fn queued(&self) -> usize {
         self.queued
     }
@@ -361,7 +361,7 @@ mod tests {
     use super::*;
     use std::io::ErrorKind;
 
-    // 그룹 하나의 일: 줄에 서는 것은 그룹의 순번이고, 일 하나의 값은 `cost`다.
+    // 그룹 하나의 일: 큐에 들어가는 것은 그룹의 순번이고, 일 하나의 값은 `cost`다.
     struct Load {
         group: Group,
         share: u32,
@@ -374,7 +374,7 @@ mod tests {
     }
 
     // 늘 일이 있는 그룹들을 `picks`번 돌리고 그룹별로 매겨진 값을 돌려준다. 꺼낸 일은 값을 매긴 뒤
-    // 다시 줄 세운다. 일을 하나 돌릴 때마다, 어느 그룹도 다른 그룹보다 제 몫에 견주어 자기 일 하나의
+    // 다시 큐에 넣는다. 일을 하나 돌릴 때마다, 어느 그룹도 다른 그룹보다 제 몫에 견주어 자기 일 하나의
     // 값보다 더 앞서 있지 않은지 본다.
     fn run(shares: &mut Shares<usize>, loads: &[Load], picks: usize) -> Vec<u64> {
         let mut got = vec![0_u64; loads.len()];
@@ -397,7 +397,7 @@ mod tests {
         got
     }
 
-    // 그룹마다 일을 하나씩 줄 세워 시작한다.
+    // 그룹마다 일을 하나씩 큐에 넣어 시작한다.
     fn start(shares: &mut Shares<usize>, loads: &[Load]) {
         for (at, load) in loads.iter().enumerate() {
             shares.push(load.group, at);
@@ -482,7 +482,7 @@ mod tests {
             shares.push([small.group, large.group][at], at);
         }
         assert!(small_ran <= 1, "the small group ran {small_ran} times");
-        // 큰 그룹의 일이 끝나면 작은 그룹이 다시 다 쓴다. 줄에는 두 그룹의 일이 하나씩 남아 있다.
+        // 큰 그룹의 일이 끝나면 작은 그룹이 다시 다 쓴다. 큐에는 두 그룹의 일이 하나씩 남아 있다.
         let mut left = [shares.pop().unwrap(), shares.pop().unwrap()];
         left.sort();
         assert_eq!(left, [0, 1]);
@@ -578,7 +578,7 @@ mod tests {
         assert_eq!(shares.queued(), 3);
         assert_eq!(shares.pop(), Some(3));
         shares.charge(1_000);
-        // 다시 줄 선 것은 먼저 서 있던 것들 뒤로 간다.
+        // 다시 큐에 들어간 것은 먼저 들어 있던 것들 뒤로 간다.
         shares.push(group, 3);
         assert_eq!(shares.pop(), Some(1));
         assert_eq!(shares.pop(), Some(2));
@@ -596,7 +596,7 @@ mod tests {
 
         let refused = shares.remove(group).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::ResourceBusy);
-        // 거절된 뒤에도 그룹과 줄 선 일은 그대로다.
+        // 거절된 뒤에도 그룹과 큐에 들어간 일은 그대로다.
         assert_eq!(shares.queued(), 1);
         assert_eq!(shares.pop(), Some(7));
         shares.charge(1_000);
@@ -612,7 +612,7 @@ mod tests {
     fn removed_group_drops_its_queue_and_its_id_is_dead() {
         let mut shares = Shares::new();
         let group = shares.create(100).unwrap();
-        // 소스가 줄 선 채로 등록이 풀렸다. 줄에는 그 번호가 남아 있다.
+        // 소스가 큐에 들어간 채로 등록이 해제됐다. 큐에는 그 번호가 남아 있다.
         shares.join(group).unwrap();
         shares.push(group, 7);
         shares.push(group, 8);
@@ -630,7 +630,7 @@ mod tests {
             assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
         }
 
-        // 같은 자리를 다시 쓴 새 그룹은 옛 번호와 같지 않고, 옛 그룹의 줄을 물려받지 않는다.
+        // 같은 자리를 다시 쓴 새 그룹은 옛 번호와 같지 않고, 옛 그룹의 큐를 물려받지 않는다.
         let reused = shares.create(100).unwrap();
         assert_ne!(reused, group);
         shares.push(reused, 9);

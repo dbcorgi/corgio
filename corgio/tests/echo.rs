@@ -14,11 +14,11 @@ use std::sync::Arc;
 use std::thread;
 
 const THREADS: usize = 3;
-// 큰 전송이 차례를 여러 번 청하도록 작게 잡은 차례 예산.
+// 큰 전송이 차례를 여러 번 요청하도록 작게 잡은 차례 예산.
 const TURN_BUDGET: usize = 4096;
 
 enum Turn {
-    // WouldBlock. 다음 소식을 기다린다.
+    // WouldBlock. 다음 이벤트를 기다린다.
     Wait,
     // 차례 예산을 다 썼다.
     Yield,
@@ -32,7 +32,7 @@ struct Conn {
     buf: Vec<u8>,
     start: usize,
     end: usize,
-    // 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 방향은 그 방향의 준비 소식이 올 때까지 다시 해
+    // 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 방향은 그 방향의 준비 이벤트가 올 때까지 다시 해
     // 보지 않는다(`Handler`의 "에지 트리거").
     readable: bool,
     writable: bool,
@@ -157,7 +157,7 @@ fn start(event_capacity: usize) -> (Runtime<()>, SocketAddr, Arc<AtomicUsize>) {
     (runtime, addr, yields)
 }
 
-// 시험마다 같은 내용이 나오는 의사 난수 바이트(xorshift).
+// 테스트마다 같은 내용이 나오는 의사 난수 바이트(xorshift).
 fn payload(len: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     (0..len)
@@ -226,7 +226,7 @@ fn half_closed_client_still_receives_the_rest() {
     let (runtime, addr, _yields) = start(1024);
     let sent = payload(LEN);
 
-    // 소켓 하나를 두 스레드가 함께 쓴다. 복제(`try_clone`)해서 나눠 쓰지 않는다. 윈도우에서는 연결을 맺은
+    // 소켓 하나를 두 스레드가 함께 쓴다. 복제(`try_clone`)해서 나눠 쓰지 않는다. Windows에서는 연결을 맺은
     // 직후에 복제한 소켓이 아직 맺어지지 않은 소켓으로 다뤄져, 그 소켓으로 보내기를 닫으면
     // 오류(WSAENOTCONN)가 나는 일이 있다.
     let client = common::connect(addr);
@@ -253,10 +253,10 @@ fn half_closed_client_still_receives_the_rest() {
 
 #[test]
 fn events_beyond_the_buffer_capacity_are_not_lost() {
-    // 이벤트 버퍼가 하나뿐이면 한 바퀴에 소식 하나만 받는다. 나머지는 다음 바퀴에 받아야 한다.
+    // 이벤트 버퍼가 하나뿐이면 한 주기에 이벤트 하나만 받는다. 나머지는 다음 주기에 받아야 한다.
     let (runtime, addr, _yields) = start(1);
     let mut clients: Vec<_> = (0..4 * THREADS).map(|_| common::connect(addr)).collect();
-    // 모든 연결에 먼저 써서 소식이 한꺼번에 쌓이게 한 뒤에 답을 읽는다.
+    // 모든 연결에 먼저 써서 이벤트가 한꺼번에 쌓이게 한 뒤에 답을 읽는다.
     for (i, client) in clients.iter_mut().enumerate() {
         client
             .write_all(format!("client {i:02}").as_bytes())

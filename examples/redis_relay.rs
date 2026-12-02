@@ -7,30 +7,30 @@
 //! ```
 //!
 //! 연결 하나는 소켓 둘(클라이언트 쪽, 대상 쪽)과 방향 둘로 이뤄진다. `s`쪽 방향은 `socks[s]`에서 읽어
-//! `socks[1 - s]`에 쓴다. 두 소켓은 읽기와 쓰기 소식을 처음부터 함께 받도록 한 번만 등록한다. 그래서
+//! `socks[1 - s]`에 쓴다. 두 소켓은 읽기와 쓰기 이벤트를 처음부터 함께 받도록 한 번만 등록한다. 그래서
 //! 등록을 바꾸는 시스템 콜 없이 쓰기가 막힌 방향이 다시 풀리는 때를 안다.
 //!
-//! 소켓마다 읽기와 쓰기가 막혀 있는지를 적어 둔다. `WouldBlock`을 받은 쪽은 그 방향의 준비 소식이 올
-//! 때까지 다시 해 보지 않는다(`Handler::ready`의 문서). 리눅스와 맥에서는 소식이 상태가 바뀔 때만
-//! 오므로 이렇게 하면 헛된 시스템 콜이 없다. 윈도우에서는 꼭 이렇게 해야 한다. 윈도우에서는 소켓의 어느
-//! 연산이든 `WouldBlock`을 돌려주면 그 소켓에 등록된 방향이 모두 다시 켜져서, 한가한 소켓의 쓰기 소식에
-//! 읽어 보는 프록시는 그 `WouldBlock`이 부른 쓰기 소식을 끝없이 받는다.
+//! 소켓마다 읽기와 쓰기가 막혀 있는지를 적어 둔다. `WouldBlock`을 받은 쪽은 그 방향의 준비 이벤트가 올
+//! 때까지 다시 해 보지 않는다(`Handler::ready`의 문서). Linux와 macOS에서는 이벤트가 상태가 바뀔 때만
+//! 오므로 이렇게 하면 헛된 시스템 콜이 없다. Windows에서는 꼭 이렇게 해야 한다. Windows에서는 소켓의 어느
+//! 연산이든 `WouldBlock`을 돌려주면 그 소켓에 등록된 방향이 모두 다시 켜져서, 한가한 소켓의 쓰기 이벤트에
+//! 읽어 보는 프록시는 그 `WouldBlock`이 부른 쓰기 이벤트를 끝없이 받는다.
 //!
 //! `-pair` 하나(대상 하나)가 스레드마다 그룹 하나다. 연결의 두 소켓은 그 연결이 들어온 `-pair`의 그룹에
 //! 등록한다. 그래서 한 스레드가 여러 대상의 연결을 맡아도, 연결이 많거나 큰 답을 옮기는 대상이 스레드를
 //! 차지하지 못하고 스레드의 시간이 `@SHARE`로 준 몫(1~`MAX_SHARE`, 주지 않으면 `DEFAULT_SHARE`)에 비례해
 //! 나뉜다.
-//! `-stats`를 켜면 핸들러가 준비 소식과 차례마다 걸린 시간을 직접 재서 `-pair`별로 모으고, 1초마다 모든
+//! `-stats`를 켜면 핸들러가 준비 이벤트와 차례마다 걸린 시간을 직접 재서 `-pair`별로 모으고, 1초마다 모든
 //! 스레드의 합을 찍는다. 런타임이 몫을 나눌 때 셈한 값을 읽어 오는 것이 아니다.
 //!
-//! 그룹을 만든 스레드에서는 한 소켓의 차례와 준비 소식이 잇달아 올 수 있다(`Handler::ready`의 문서).
-//! 그때 소식 쪽에서 차례 예산만큼을 또 옮기면 그 연결이 한 번에 예산의 두 배를 쓰므로, 바로 앞의 호출이
-//! 같은 소켓의 차례였던 소식에서는 옮기지 않고 차례를 청해 다음 차례로 미룬다.
+//! 그룹을 만든 스레드에서는 한 소켓의 차례와 준비 이벤트가 잇달아 올 수 있다(`Handler::ready`의 문서).
+//! 그때 이벤트 쪽에서 차례 예산만큼을 또 옮기면 그 연결이 한 번에 예산의 두 배를 쓰므로, 바로 앞의 호출이
+//! 같은 소켓의 차례였던 이벤트에서는 옮기지 않고 차례를 요청해 다음 차례로 미룬다.
 //!
 //! TLS는 쪽마다 따로 켠다. `-tls-cert`와 `-tls-key`를 주면 클라이언트의 TLS를 여기서 받고,
 //! `-backend-tls`를 주면 대상에 TLS로 붙는다. 켜지 않은 쪽은 평문 그대로다. TLS인 쪽의 소켓은
 //! `TlsStream`에 싸여 있고, 방향을 돌리는 코드는 평문 소켓과 똑같이 읽고 쓴다. 다른 점은 셋이다.
-//! 핸드셰이크가 끝난 뒤에야 방향을 돌리고, 쓰기 소식이 오면 쓸 평문이 없어도 세션에 남은 암호문을
+//! 핸드셰이크가 끝난 뒤에야 방향을 돌리고, 쓰기 이벤트가 오면 쓸 평문이 없어도 세션에 남은 암호문을
 //! 내보내며, 양쪽 방향이 끝났거나 오류로 끝나도 세션에 남은 암호문이 다 나간 뒤에 닫는다.
 //!
 //! 연결마다 타이머를 하나만 쓴다. 다 맺어질 때까지(대상과의 TCP 연결, 켜져 있다면 양쪽의 TLS
@@ -92,7 +92,7 @@ enum Sock {
 }
 
 impl Sock {
-    // 등록하거나 등록을 풀 때, 연결이 맺어졌는지 물을 때 쓰는 소켓.
+    // 등록하거나 등록을 해제할 때, 연결이 맺어졌는지 물을 때 쓰는 소켓.
     fn socket_mut(&mut self) -> &mut TcpStream {
         match self {
             Sock::Plain(stream) => stream,
@@ -153,7 +153,7 @@ impl Sock {
     }
 
     // 보내기를 끝낸다. 평문 소켓은 FIN을 보낸다. TLS는 close_notify를 세션에 넣고, 남은 암호문과 함께
-    // 다 나간 뒤에 FIN을 보낸다. 소켓이 받지 않아 남았으면 쓰기 소식에 부르는 flush가 마저 한다.
+    // 다 나간 뒤에 FIN을 보낸다. 소켓이 받지 않아 남았으면 쓰기 이벤트에 부르는 flush가 마저 한다.
     fn close_write(&mut self) -> io::Result<()> {
         match self {
             Sock::Plain(stream) => stream.shutdown(Shutdown::Write),
@@ -205,23 +205,23 @@ impl Pipe {
 
 // 한 차례가 어떻게 끝났는지.
 enum Turn {
-    // WouldBlock. 읽거나 쓸 수 있다는 다음 소식을 기다린다.
+    // WouldBlock. 읽거나 쓸 수 있다는 다음 이벤트를 기다린다.
     Wait,
-    // 차례 예산만큼 읽었다. 소켓에 데이터가 남아 있을 수 있고 새 소식은 오지 않으므로 차례를 청해야 한다.
+    // 차례 예산만큼 읽었다. 소켓에 데이터가 남아 있을 수 있고 새 이벤트는 오지 않으므로 차례를 요청해야 한다.
     Yield,
     // 읽는 쪽이 보내기를 끝냈고, 그 사실을 반대쪽 소켓에 전했다.
     Eof,
 }
 
 struct Conn {
-    // 이 연결이 들어온 듣기 소켓(`-pair`)의 번호.
+    // 이 연결이 들어온 리슨 소켓(`-pair`)의 번호.
     pair: usize,
     socks: [Sock; 2],
     ids: [Id; 2],
     pipes: [Pipe; 2],
     // 방향별로 끝났는지.
     done: [bool; 2],
-    // 소켓별로 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 쪽은 내려 두고, 그 방향의 준비 소식이
+    // 소켓별로 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 쪽은 내려 두고, 그 방향의 준비 이벤트가
     // 오면 올린다. 내려 둔 쪽은 다시 해 보지 않는다.
     readable: [bool; 2],
     writable: [bool; 2],
@@ -242,7 +242,7 @@ struct Conn {
 
 impl Conn {
     // 맺는 일을 막히지 않는 데까지 진행한다: 대상과의 TCP 연결과 양쪽의 TLS 핸드셰이크. 다 맺어졌으면
-    // true다. `backend_writable`은 대상 소켓의 쓰기 소식을 받고 부르는 것인지다. 오류에는 어느 단계의
+    // true다. `backend_writable`은 대상 소켓의 쓰기 이벤트를 받고 부르는 것인지다. 오류에는 어느 단계의
     // 것인지를 붙인다. 붙인 말은 대상 주소 앞에 찍는다.
     fn establish(&mut self, backend_writable: bool) -> Result<bool, (&'static str, io::Error)> {
         // 클라이언트 쪽 핸드셰이크는 대상과 맺어지기를 기다리지 않고 진행한다.
@@ -250,7 +250,7 @@ impl Conn {
             .handshake(CLIENT)
             .map_err(|e| ("client TLS handshake, target", e))?;
         if !self.connected {
-            // 대상과 맺어졌다는 사실은 대상 소켓의 쓰기 소식만 알려 준다. 다른 때에는 묻지 않는다.
+            // 대상과 맺어졌다는 사실은 대상 소켓의 쓰기 이벤트만 알려 준다. 다른 때에는 묻지 않는다.
             if !backend_writable {
                 return Ok(false);
             }
@@ -267,8 +267,8 @@ impl Conn {
         Ok(client && backend)
     }
 
-    // s쪽 소켓의 TLS 핸드셰이크를 막히지 않는 데까지 진행한다. 끝났으면 true다. 기다리던 소식이 아직 오지
-    // 않았으면 스트림을 부르지 않는다: 보낼 것을 소켓이 받지 않았으면 쓰기 소식을, 아니면 읽기 소식을
+    // s쪽 소켓의 TLS 핸드셰이크를 막히지 않는 데까지 진행한다. 끝났으면 true다. 기다리던 이벤트가 아직 오지
+    // 않았으면 스트림을 부르지 않는다: 보낼 것을 소켓이 받지 않았으면 쓰기 이벤트를, 아니면 읽기 이벤트를
     // 기다린다.
     fn handshake(&mut self, s: usize) -> io::Result<bool> {
         let sock = &mut self.socks[s];
@@ -303,7 +303,7 @@ impl Conn {
             // 쓴 바이트가 있으면 그것도 활동이다. 읽지는 못하고 밀린 것만 내보내는 차례도 있다.
             let unsent = pipe.end - pipe.start;
             if unsent > 0 {
-                // 받지 않던 소켓에는 쓰기 소식이 올 때까지 다시 쓰지 않는다.
+                // 받지 않던 소켓에는 쓰기 이벤트가 올 때까지 다시 쓰지 않는다.
                 if !self.writable[1 - s] {
                     return Ok(Turn::Wait);
                 }
@@ -317,7 +317,7 @@ impl Conn {
             if budget == 0 {
                 return Ok(Turn::Yield);
             }
-            // 읽을 것이 없던 소켓은 읽기 소식이 올 때까지 다시 읽지 않는다.
+            // 읽을 것이 없던 소켓은 읽기 이벤트가 올 때까지 다시 읽지 않는다.
             if !self.readable[s] {
                 return Ok(Turn::Wait);
             }
@@ -361,7 +361,7 @@ fn connected(stream: &TcpStream) -> io::Result<bool> {
     }
 }
 
-// 듣기 소켓 하나의 대상.
+// 리슨 소켓 하나의 대상.
 struct Target {
     addr: SocketAddr,
     // 이 대상의 그룹이 스레드마다 갖는 몫.
@@ -372,9 +372,9 @@ struct Target {
 
 // 스레드 하나의 프록시. 연결은 받은 스레드에서 끝까지 처리된다.
 struct Relay {
-    // 듣기 소켓 번호별 대상.
+    // 리슨 소켓 번호별 대상.
     targets: Arc<[Target]>,
-    // 듣기 소켓 번호별로, 그 대상의 연결을 넣는 이 스레드의 그룹.
+    // 리슨 소켓 번호별로, 그 대상의 연결을 넣는 이 스레드의 그룹.
     groups: Vec<Group>,
     // 클라이언트의 TLS를 받을 때 쓰는 설정. 없으면 클라이언트 쪽은 평문이다.
     client_tls: Option<Arc<ServerConfig>>,
@@ -390,8 +390,8 @@ struct Relay {
     idle_timeout: Option<Duration>,
     // 그룹별로 쓴 시간을 재는가(`-stats`).
     stats: bool,
-    // 바로 앞의 핸들러 호출이 차례였으면 그 소켓의 번호. 이어서 온 같은 소켓의 소식에서는 바이트를
-    // 옮기지 않고 다음 차례로 미룬다. 사이에 스레드가 다른 일을 했더라도(다음 바퀴의 소식) 미루는 것은
+    // 바로 앞의 핸들러 호출이 차례였으면 그 소켓의 번호. 이어서 온 같은 소켓의 이벤트에서는 바이트를
+    // 옮기지 않고 다음 차례로 미룬다. 사이에 스레드가 다른 일을 했더라도(다음 주기의 이벤트) 미루는 것은
     // 차례를 한 번 더 거칠 뿐이라 해가 없다.
     turned: Option<Id>,
 }
@@ -406,7 +406,7 @@ fn put<T: Default>(v: &mut Vec<T>, at: usize, value: T) {
 
 impl Relay {
     // 받은 클라이언트의 대상에 연결을 걸고, 두 소켓을 그 대상의 그룹에 등록해 연결로 묶는다. connect는
-    // 논블로킹이라 여기서 기다리지 않는다. 맺어졌다는 사실은 대상 소켓의 쓰기 소식으로 안다. TLS를 켠
+    // 논블로킹이라 여기서 기다리지 않는다. 맺어졌다는 사실은 대상 소켓의 쓰기 이벤트로 안다. TLS를 켠
     // 쪽은 소켓을 TlsStream에 싼다. 싸는 일은 소켓을 읽거나 쓰지 않는다.
     fn open(
         &mut self,
@@ -465,13 +465,13 @@ impl Relay {
         };
         put(&mut self.conns, key, Some(conn));
         self.counters[cx.thread()].conns.fetch_add(1, Relaxed);
-        // TLS 스트림을 만든 뒤에는 소식을 기다리지 않고 핸드셰이크를 한 번 해 본다. 대상 쪽은 연결이
+        // TLS 스트림을 만든 뒤에는 이벤트를 기다리지 않고 핸드셰이크를 한 번 해 본다. 대상 쪽은 연결이
         // 맺어진 뒤에야 시작할 수 있으므로 여기서는 클라이언트 쪽만 나아간다.
         self.establish(cx, key, false);
         Ok(())
     }
 
-    // 맺는 중인 연결을 한 걸음 진행한다. `backend_writable`은 대상 소켓의 쓰기 소식을 받고 부르는
+    // 맺는 중인 연결을 한 걸음 진행한다. `backend_writable`은 대상 소켓의 쓰기 이벤트를 받고 부르는
     // 것인지다. 다 맺어졌으면 타이머를 바꾸고 두 방향을 돌리기 시작한다.
     fn establish(&mut self, cx: &mut Context<'_, ()>, key: usize, backend_writable: bool) {
         let Some(conn) = self.conns[key].as_mut() else {
@@ -499,16 +499,16 @@ impl Relay {
                 }
             }
         }
-        // 두 방향을 모두 한 번씩 돌린다. 기다리는 동안 온 소식은 흘려보냈고, TLS 핸드셰이크의
-        // 마지막 메시지와 함께 온 평문은 이미 세션에 들어 있어 소식이 다시 오지 않는다.
+        // 두 방향을 모두 한 번씩 돌린다. 기다리는 동안 온 이벤트는 흘려보냈고, TLS 핸드셰이크의
+        // 마지막 메시지와 함께 온 평문은 이미 세션에 들어 있어 이벤트가 다시 오지 않는다.
         self.pump(cx, key, CLIENT);
         self.pump(cx, key, BACKEND);
         self.touch(key);
     }
 
-    // s쪽 방향을 한 차례 돌리고 그 결과에 따라 기다리거나, 차례를 청하거나, 닫는다.
+    // s쪽 방향을 한 차례 돌리고 그 결과에 따라 기다리거나, 차례를 요청하거나, 닫는다.
     fn pump(&mut self, cx: &mut Context<'_, ()>, key: usize, s: usize) {
-        // 같은 소식의 앞선 방향이 연결을 닫았을 수 있다.
+        // 같은 이벤트의 앞선 방향이 연결을 닫았을 수 있다.
         let Some(conn) = self.conns[key].as_mut() else {
             return;
         };
@@ -539,7 +539,7 @@ impl Relay {
     }
 
     // 양쪽 방향이 다 끝났으면 닫는다. 다만 TLS 세션에 남은 암호문(마지막 데이터와 close_notify)이 소켓으로
-    // 다 나간 뒤에 닫는다. 남아 있으면 그 소켓의 쓰기 소식이 왔을 때 다시 본다. 상대가 읽지 않아 끝내
+    // 다 나간 뒤에 닫는다. 남아 있으면 그 소켓의 쓰기 이벤트가 왔을 때 다시 본다. 상대가 읽지 않아 끝내
     // 나가지 못하는 연결은 유휴 제한 시간(켜져 있다면)이 닫는다.
     fn finish(&mut self, cx: &mut Context<'_, ()>, key: usize) {
         let Some(conn) = self.conns[key].as_mut() else {
@@ -549,7 +549,7 @@ impl Relay {
             return;
         }
         // 두 소켓을 모두 내보내 본다. 오류가 난 소켓에는 더 보낼 수 없으니 남은 것으로 치지 않는다. 받지
-        // 않던 소켓에는 쓰기 소식이 올 때까지 다시 내보내 보지 않고, 남은 것이 있는지만 본다.
+        // 않던 소켓에는 쓰기 이벤트가 올 때까지 다시 내보내 보지 않고, 남은 것이 있는지만 본다.
         let mut pending = false;
         for (sock, writable) in conn.socks.iter_mut().zip(&mut conn.writable) {
             if !*writable {
@@ -575,7 +575,7 @@ impl Relay {
         }
     }
 
-    // 연결 하나의 일(준비 소식이나 차례)을 한다. `-stats`를 켰으면 걸린 시간을 그 연결의 그룹에 더한다.
+    // 연결 하나의 일(준비 이벤트나 차례)을 한다. `-stats`를 켰으면 걸린 시간을 그 연결의 그룹에 더한다.
     fn timed(
         &mut self,
         cx: &mut Context<'_, ()>,
@@ -595,8 +595,8 @@ impl Relay {
         }
     }
 
-    // s쪽 방향을 돌린다. `defer`면 지금 돌리지 않고 그 방향의 차례를 청해 미룬다. 방향 s는 `socks[s]`에서
-    // 읽으므로 그 소켓의 번호로 청한 차례가 그 방향을 돌린다.
+    // s쪽 방향을 돌린다. `defer`면 지금 돌리지 않고 그 방향의 차례를 요청해 미룬다. 방향 s는 `socks[s]`에서
+    // 읽으므로 그 소켓의 번호로 요청한 차례가 그 방향을 돌린다.
     fn drive(&mut self, cx: &mut Context<'_, ()>, key: usize, s: usize, defer: bool) {
         if !defer {
             return self.pump(cx, key, s);
@@ -606,8 +606,8 @@ impl Relay {
         }
     }
 
-    // 연결 `key`의 sock쪽 소켓에 소식이 왔다. 읽을 수 있다는 소식은 그 소켓에서 읽는 sock쪽 방향에,
-    // 쓸 수 있다는 소식은 그 소켓에 쓰는 반대쪽 방향에 전한다. `defer`면 두 방향을 지금 돌리지 않고
+    // 연결 `key`의 sock쪽 소켓에 이벤트가 왔다. 읽을 수 있다는 이벤트는 그 소켓에서 읽는 sock쪽 방향에,
+    // 쓸 수 있다는 이벤트는 그 소켓에 쓰는 반대쪽 방향에 전한다. `defer`면 두 방향을 지금 돌리지 않고
     // 다음 차례로 미룬다. 맺는 일과 TLS 세션에 남은 암호문을 내보내는 일은 미루지 않는다.
     fn on_ready(
         &mut self,
@@ -620,11 +620,11 @@ impl Relay {
         let Some(conn) = self.conns[key].as_mut() else {
             return;
         };
-        // 소식이 알려 준 방향은 다시 해 볼 만하다.
+        // 이벤트가 알려 준 방향은 다시 해 볼 만하다.
         conn.readable[sock] |= ready.is_readable();
         conn.writable[sock] |= ready.is_writable();
         if !conn.established {
-            // 맺는 중이다. 이 소식으로 맺는 일을 한 걸음 진행한다.
+            // 맺는 중이다. 이 이벤트로 맺는 일을 한 걸음 진행한다.
             return self.establish(cx, key, sock == BACKEND && ready.is_writable());
         }
         if ready.is_readable() {
@@ -648,7 +648,7 @@ impl Relay {
         self.touch(key);
     }
 
-    // 두 소켓의 등록을 풀고 연결을 버린다. 소켓은 버려지면서 닫힌다.
+    // 두 소켓의 등록을 해제하고 연결을 버린다. 소켓은 버려지면서 닫힌다.
     fn close(&mut self, cx: &mut Context<'_, ()>, key: usize) {
         let Some(mut conn) = self.conns[key].take() else {
             return;
@@ -684,14 +684,14 @@ impl Handler for Relay {
 
     fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, ready: Ready) {
         let (key, sock) = self.routes[id.slot()];
-        // 이 소켓의 차례에 곧바로 이어서 온 소식인가. 그 차례가 이미 예산만큼 옮겼다.
+        // 이 소켓의 차례에 곧바로 이어서 온 이벤트인가. 그 차례가 이미 예산만큼 옮겼다.
         let defer = self.turned.take() == Some(id);
         self.timed(cx, key, |relay, cx| {
             relay.on_ready(cx, key, sock, ready, defer)
         });
     }
 
-    // 차례 예산을 다 써서 물러났던 방향, 또는 소식에서 미뤄 둔 방향의 다음 차례.
+    // 차례 예산을 다 써서 물러났던 방향, 또는 이벤트에서 미뤄 둔 방향의 다음 차례.
     fn turn(&mut self, cx: &mut Context<'_, ()>, id: Id) {
         let (key, s) = self.routes[id.slot()];
         self.timed(cx, key, |relay, cx| {

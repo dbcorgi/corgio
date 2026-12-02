@@ -10,7 +10,7 @@ use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
-// 소켓 둘(a, b)을 등록해 두고, 소식이 온 번호의 소켓에서 데이터그램을 받아 그 소켓의 이름을 돌려보내는 핸들러.
+// 소켓 둘(a, b)을 등록해 두고, 이벤트가 온 번호의 소켓에서 데이터그램을 받아 그 소켓의 이름을 돌려보내는 핸들러.
 struct Pair {
     sockets: [(Id, UdpSocket, u8); 2],
 }
@@ -38,7 +38,7 @@ impl Handler for Pair {
 // 등록된 두 소켓과 그 번호를 받아 잘못된 호출을 해 보는 함수.
 type Misuse = fn(&mut Context<'_, ()>, &mut UdpSocket, &mut UdpSocket, Id, Id);
 
-// 두 소켓을 등록하고 `misuse`를 부른 뒤에도, 두 등록이 저마다 제 번호로 소식을 받는지 본다.
+// 두 소켓을 등록하고 `misuse`를 부른 뒤에도, 두 등록이 저마다 제 번호로 이벤트를 받는지 본다.
 fn registrations_survive(misuse: Misuse) {
     let (report, reports) = mpsc::channel();
     let runtime = Builder::new()
@@ -89,7 +89,7 @@ fn registering_a_registered_source_is_rejected() {
 #[test]
 fn reregistering_with_another_source_is_rejected() {
     registrations_survive(|cx, _a, b, id_a, _id_b| {
-        // 통했다면 b의 토큰이 a의 번호로 바뀌고 b는 읽기 소식을 더 받지 못한다.
+        // 통했다면 b의 토큰이 a의 번호로 바뀌고 b는 읽기 이벤트를 더 받지 못한다.
         let mixed = cx
             .reregister(id_a, b, Interest::WRITABLE)
             .map_err(|e| e.kind());
@@ -100,7 +100,7 @@ fn reregistering_with_another_source_is_rejected() {
 #[test]
 fn deregistering_with_another_source_is_rejected() {
     registrations_survive(|cx, _a, b, id_a, _id_b| {
-        // 통했다면 a의 번호가 죽고 b의 등록이 풀린다.
+        // 통했다면 a의 번호가 죽고 b의 등록이 해제된다.
         let mixed = cx.deregister(id_a, b).map_err(|e| e.kind());
         assert_eq!(mixed, Err(ErrorKind::InvalidInput));
     });

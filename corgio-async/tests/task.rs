@@ -1,4 +1,4 @@
-//! 태스크: 결과 받기, 떼어 놓기, 중단, 다른 스레드에서 깨우기, 끝난 태스크의 깨우개, 패닉과 그 정책.
+//! 태스크: 결과 받기, 떼어 놓기, 중단, 다른 스레드에서 깨우기, 끝난 태스크의 waker, 패닉과 그 정책.
 
 mod common;
 
@@ -36,7 +36,7 @@ impl Drop for PanicOnDrop {
     }
 }
 
-// 다른 스레드가 켜 주기를 기다리는 표시. 기다리는 태스크의 깨우개를 맡아 둔다.
+// 다른 스레드가 켜 주기를 기다리는 표시. 기다리는 태스크의 waker를 맡아 둔다.
 #[derive(Default)]
 struct Signal {
     state: Mutex<(bool, Option<Waker>)>,
@@ -55,7 +55,7 @@ impl Signal {
         }
     }
 
-    // 깨우개가 맡겨졌는가. 곧, 기다리는 태스크가 이미 한 번 poll됐는가.
+    // waker가 맡겨졌는가. 곧, 기다리는 태스크가 이미 한 번 poll됐는가.
     fn has_waiter(&self) -> bool {
         self.state.lock().unwrap().1.is_some()
     }
@@ -76,7 +76,7 @@ impl Future for Wait {
     }
 }
 
-// 처음 poll될 때 자기 깨우개를 밖으로 내보내고 바로 끝나는 future.
+// 처음 poll될 때 자기 waker를 밖으로 내보내고 바로 끝나는 future.
 struct LeakWaker(mpsc::Sender<Waker>);
 
 impl Future for LeakWaker {
@@ -120,7 +120,7 @@ fn join_handle_returns_the_value_of_the_task() {
             yield_now().await;
             7
         });
-        // 새 태스크는 spawn 안에서 돌지 않고 줄에 선다.
+        // 새 태스크는 spawn 안에서 돌지 않고 큐에 들어간다.
         assert!(!ran.get());
         assert_eq!(handle.await.unwrap(), 7);
         assert!(ran.get());
@@ -288,7 +288,7 @@ fn task_is_woken_from_another_thread_of_the_runtime() {
                     .expect("the wake from another runtime thread was lost");
             } else {
                 // 1번 스레드의 태스크가, 0번 스레드의 태스크가 기다리기 시작한 뒤에 깨운다. 이 스레드에도
-                // 실행기가 있지만 그 깨우개의 주인이 아니므로 제 줄에 넣으면 안 된다.
+                // 실행기가 있지만 그 waker의 주인이 아니므로 제 큐에 넣으면 안 된다.
                 while !signal.has_waiter() {
                     sleep(Duration::from_millis(5)).await;
                 }
@@ -302,7 +302,7 @@ fn task_is_woken_from_another_thread_of_the_runtime() {
 fn wakes_racing_with_the_task_going_to_wait_are_not_lost() {
     run(1, Builder::new(), |_| async {
         // 다른 스레드가 표시를 받자마자 켠다. 켜는 때가 태스크가 기다리기 시작하는 때와 겹친다: 태스크가
-        // 깨우개를 맡기기 전일 수도, 맡긴 직후일 수도, 태스크가 아직 돌고 있을 때일 수도 있다.
+        // waker를 맡기기 전일 수도, 맡긴 직후일 수도, 태스크가 아직 돌고 있을 때일 수도 있다.
         let (signals, received) = mpsc::channel::<Arc<Signal>>();
         let waker = thread::spawn(move || {
             for signal in received {
@@ -324,7 +324,7 @@ fn wakes_racing_with_the_task_going_to_wait_are_not_lost() {
 #[test]
 fn stale_waker_of_a_finished_task_wakes_nothing() {
     run(1, Builder::new(), |_| async {
-        // 끝난 태스크의 깨우개를 쥔다.
+        // 끝난 태스크의 waker를 쥔다.
         let (leak, leaked) = mpsc::channel();
         spawn(LeakWaker(leak)).await.unwrap();
         let stale = leaked.recv().unwrap();
@@ -347,7 +347,7 @@ fn stale_waker_of_a_finished_task_wakes_nothing() {
         sleep(Duration::from_millis(50)).await;
         assert_eq!(polls.get(), 1);
 
-        // 깨우개를 버려도 아무 일이 없고, 새 태스크는 제 손잡이로 중단된다.
+        // waker를 버려도 아무 일이 없고, 새 태스크는 제 손잡이로 중단된다.
         drop(stale);
         waiting.abort();
         assert!(waiting.await.unwrap_err().is_aborted());

@@ -5,10 +5,10 @@
 //! 이벤트가 올 때 다시 켠다. 표시가 내려간 방향은 시스템 콜을 하지 않고 기다리고, 이벤트는 그 방향을
 //! 기다리던 태스크만 깨운다.
 //!
-//! 방향을 따로 다루는 까닭은 윈도우다. 윈도우에서는 소켓의 어느 연산이든 `WouldBlock`을 돌려주면
+//! 방향을 따로 다루는 이유는 Windows다. Windows에서는 소켓의 어느 연산이든 `WouldBlock`을 돌려주면
 //! `mio`가 그 소켓에 등록된 방향을 모두 다시 켠다. 그래서 쓰기 이벤트에 읽어 보는 코드는 읽기의
 //! `WouldBlock`이 쓰기 이벤트를 다시 부르고, 그 이벤트에 또 읽어 보면서 끝없이 돈다. 이벤트가 알려 준
-//! 방향만 해 보면 이 고리가 생기지 않는다. 리눅스와 맥에서도 같은 규칙으로 돌고, 손해는 없다.
+//! 방향만 해 보면 이 고리가 생기지 않는다. Linux와 macOS에서도 같은 규칙으로 돌고, 손해는 없다.
 
 use crate::budget;
 use crate::executor::{self, Op};
@@ -33,7 +33,7 @@ enum Registration {
     /// 등록을 요청해 두었다. 지금 도는 콜백이 끝날 때 실행기가 등록한다.
     Requested,
     Done(Id),
-    /// 등록하지 못했다. 이 소켓으로는 더 기다릴 수 없다. 까닭은 `Io`의 `failure`에 적혀 있다.
+    /// 등록하지 못했다. 이 소켓으로는 더 기다릴 수 없다. 이유는 `Io`의 `failure`에 적혀 있다.
     Failed,
 }
 
@@ -41,7 +41,7 @@ enum Registration {
 struct Direction {
     /// 해 볼 만하다. 처음에는 켜져 있다.
     ready: Cell<bool>,
-    /// 이 방향을 기다리는 태스크의 깨우개. 한 번에 하나다.
+    /// 이 방향을 기다리는 태스크의 waker. 한 번에 하나다.
     waiter: Cell<Option<Waker>>,
 }
 
@@ -66,14 +66,14 @@ impl Direction {
 pub(crate) struct Io {
     socket: RefCell<mio::net::TcpStream>,
     registration: Cell<Registration>,
-    // 등록(또는 다시 등록)에 실패한 까닭. 기다리는 쪽마다 같은 오류를 받도록 나눠 쓴다.
+    // 등록(또는 다시 등록)에 실패한 이유. 기다리는 쪽마다 같은 오류를 받도록 나눠 쓴다.
     failure: OnceCell<Arc<io::Error>>,
     read: Direction,
     write: Direction,
 }
 
 impl Io {
-    /// 실행기가 등록하거나 등록을 풀 때 쓰는 소켓.
+    /// 실행기가 등록하거나 등록을 해제할 때 쓰는 소켓.
     pub(crate) fn socket(&self) -> &RefCell<mio::net::TcpStream> {
         &self.socket
     }
@@ -85,7 +85,7 @@ impl Io {
 
     /// 실행기가 소켓을 등록하지 못했다. 기다리던 태스크를 깨워 그 오류를 받게 한다.
     pub(crate) fn failed(&self, error: io::Error) {
-        // 처음 실패한 까닭을 남긴다.
+        // 처음 실패한 이유를 남긴다.
         let _ = self.failure.set(Arc::new(error));
         self.registration.set(Registration::Failed);
         for direction in [&self.read, &self.write] {
@@ -95,7 +95,7 @@ impl Io {
         }
     }
 
-    // 등록에 실패한 까닭을 담은 오류. 종류(`kind`)와 글이 원래 오류와 같다.
+    // 등록에 실패한 이유를 담은 오류. 종류(`kind`)와 글이 원래 오류와 같다.
     fn failure(&self) -> io::Error {
         match self.failure.get() {
             Some(error) => io::Error::new(error.kind(), Arc::clone(error)),
@@ -121,8 +121,8 @@ impl Io {
         }
     }
 
-    // `direction`이 준비될 때까지 기다리게 한다: 깨우개를 맡기고, 아직 등록하지 않은 소켓이면 등록을
-    // 요청한다. 같은 방향을 기다리던 다른 태스크가 있었으면 그 깨우개는 버려진다.
+    // `direction`이 준비될 때까지 기다리게 한다: waker를 맡기고, 아직 등록하지 않은 소켓이면 등록을
+    // 요청한다. 같은 방향을 기다리던 다른 태스크가 있었으면 그 waker는 버려진다.
     fn wait(self: &Rc<Self>, cx: &mut Context<'_>, direction: &Direction) -> io::Result<()> {
         match self.registration.get() {
             Registration::Idle => {
@@ -139,11 +139,11 @@ impl Io {
 
     // 쓰기 이벤트를 다시 기다리게 한다: 쓰기 표시를 내리고, 실행기에 이 소켓을 다시 등록하게 한다.
     //
-    // 표시만 내려서는 모자란 OS가 있다. 윈도우에서 `mio`는 이벤트로 알린 방향을 꺼 두고
+    // 표시만 내려서는 모자란 OS가 있다. Windows에서 `mio`는 이벤트로 알린 방향을 꺼 두고
     // (`sys/windows/selector.rs`의 `feed_event`: `self.user_evts &= !afd_events`), 소켓 연산이
     // `WouldBlock`을 돌려줄 때만 다시 켠다(`sys/windows/mod.rs`의 `do_io`). 연결이 맺어졌는지 묻는
     // 호출(`take_error`, `peer_addr`)은 그 길을 타지 않으므로, 다시 등록해서(`do_io`가 하는 일과
-    // 같다) 켠다. 리눅스와 맥에서는 다시 등록하면 지금 준비돼 있는 방향이 이벤트로 다시 온다.
+    // 같다) 켠다. Linux와 macOS에서는 다시 등록하면 지금 준비돼 있는 방향이 이벤트로 다시 온다.
     fn rearm_write(self: &Rc<Self>) {
         self.write.ready.set(false);
         executor::current().defer(Op::Rearm(Rc::clone(self)));
@@ -210,14 +210,14 @@ impl Io {
 ///
 /// 값을 버리면 소켓이 닫힌다. 아직 등록된 적이 없는 소켓(한 번도 기다린 적이 없는 연결)은 그
 /// 자리에서 닫히고, 등록된 소켓은 지금 도는 태스크가 다음에 기다릴 때(실행기가 그 콜백을 마칠 때)
-/// 등록이 풀리면서 닫힌다. 그래서 상대가 닫힘을 보는 때는 값을 버린 때보다 조금 늦을 수 있다.
+/// 등록이 해제되면서 닫힌다. 그래서 상대가 닫힘을 보는 때는 값을 버린 때보다 조금 늦을 수 있다.
 ///
 /// # 한 방향에 태스크 하나
 ///
 /// **같은 연결의 같은 방향(읽기, 또는 쓰기)은 한 번에 한 태스크만 기다려야 한다.** 한 방향을
-/// 기다리는 깨우개는 하나만 두기 때문이다. 두 태스크가 같은 방향을 함께 기다리면 나중에 기다린 쪽이
-/// 앞의 깨우개를 대체한다. 앞의 태스크는 그 방향의 이벤트로 깨워지지 않고, 다른 까닭으로 다시
-/// poll될 때까지 멈춰 있다. 오류도 패닉도 나지 않으니, 이렇게 쓰지 않는 것은 쓰는 쪽의 몫이다.
+/// 기다리는 waker는 하나만 두기 때문이다. 두 태스크가 같은 방향을 함께 기다리면 나중에 기다린 쪽이
+/// 앞의 waker를 대체한다. 앞의 태스크는 그 방향의 이벤트로 깨워지지 않고, 다른 이유로 다시
+/// poll될 때까지 멈춰 있다. 오류도 패닉도 나지 않으니, 이렇게 쓰지 않는 것은 사용자의 몫이다.
 ///
 /// 읽기와 쓰기는 `&self`를 받으므로, 한 태스크가 읽는 동안 다른 태스크(또는 같은 태스크의 다른
 /// future)가 같은 연결에 쓸 수 있다. 읽는 쪽 하나와 쓰는 쪽 하나는 서로를 막지 않는다.
@@ -227,7 +227,7 @@ impl Io {
 /// 읽거나 쓴 바이트는 태스크의 예산([`corgio::Builder::turn_budget`], poll마다 다시 채워진다)에서
 /// 깎인다. 0바이트로 끝난 연산과 [`accept`]는 1로 센다. 한 번의 연산은 남은 예산까지만 옮기고,
 /// 예산이 0이면 연산은 다른 태스크가 돌 때까지 기다린다. 그래서 주고받을 것이 끊이지 않는 연결도 같은
-/// 스레드의 다른 연결을 굶기지 않는다.
+/// 스레드의 다른 연결이 밀리지 않게 한다.
 ///
 /// # 취소 안전성
 ///
@@ -255,7 +255,7 @@ impl TcpStream {
         }
     }
 
-    /// `addr`에 연결한다. 연결이 맺어지면 끝난다. [`accept`]로 받은 연결과 마찬가지로
+    /// `addr`에 연결한다. 연결이 맺어지면 끝난다. [`accept`]로 수락한 연결과 마찬가지로
     /// `TCP_NODELAY`를 켠다.
     ///
     /// 기다리는 시간에는 상한이 없다(OS가 포기할 때까지다). 상한을 두려면
@@ -276,7 +276,7 @@ impl TcpStream {
         loop {
             poll_fn(|cx| io.poll_ready(cx, &io.write)).await?;
             // 이벤트가 왔으면 맺어졌거나 실패한 것이다(`mio::net::TcpStream::connect`의 문서).
-            // 까닭 없이 온 이벤트면 상대 주소가 아직 없으므로, 쓰기 이벤트를 다시 받게 해 두고 한 번
+            // 이유 없이 온 이벤트면 상대 주소가 아직 없으므로, 쓰기 이벤트를 다시 받게 해 두고 한 번
             // 더 기다린다.
             let connected = {
                 let socket = io.socket.borrow();
@@ -291,9 +291,9 @@ impl TcpStream {
                 Err(error) => return Err(error),
             }
         }
-        // 받은 연결과 같게 맞춘다. 맺어진 뒤에 켠다.
+        // 수락한 연결과 같게 맞춘다. 맺어진 뒤에 켠다.
         io.socket.borrow().set_nodelay(true)?;
-        // 맺어진 뒤의 읽기는 받은 연결과 마찬가지로 우선 해 본다.
+        // 맺어진 뒤의 읽기는 수락한 연결과 마찬가지로 우선 해 본다.
         io.read.ready.set(true);
         Ok(stream)
     }
@@ -356,7 +356,7 @@ impl TcpStream {
 impl Drop for TcpStream {
     fn drop(&mut self) {
         // 등록한 적이 없으면 소켓을 닫기만 하면 되고, 이 값이 버려지면서 닫힌다. 등록했으면 등록을
-        // 푸는 일을 실행기에 맡기고, 소켓은 그 작업과 함께 닫힌다. 실행기가 이미 끝났으면 Poll도
+        // 해제하는 일을 실행기에 맡기고, 소켓은 그 작업과 함께 닫힌다. 실행기가 이미 끝났으면 Poll도
         // 함께 닫혔다.
         if matches!(self.io.registration.get(), Registration::Idle) {
             return;
@@ -390,10 +390,10 @@ impl fmt::Debug for TcpStream {
     }
 }
 
-/// 받는 태스크를 기다리며 쌓아 둘 수 있는 연결 수의 상한(리슨 소켓 하나, 스레드 하나에 대해).
+/// 수락할 태스크를 기다리며 쌓아 둘 수 있는 연결 수의 상한(리슨 소켓 하나, 스레드 하나에 대해).
 const ACCEPT_BACKLOG: usize = 1024;
 
-/// 이 스레드에 맡겨졌지만 아직 태스크가 받아 가지 않은, 리슨 소켓 하나의 연결들.
+/// 이 스레드에 맡겨졌지만 아직 태스크가 수락하지 않은, 리슨 소켓 하나의 연결들.
 #[derive(Default)]
 pub(crate) struct AcceptQueue {
     queue: VecDeque<io::Result<(mio::net::TcpStream, SocketAddr)>>,
@@ -401,7 +401,7 @@ pub(crate) struct AcceptQueue {
 }
 
 impl AcceptQueue {
-    /// 맡겨진 연결(또는 받기 오류)을 줄에 넣고, 기다리던 태스크의 깨우개를 내준다. 줄이 가득 찼으면
+    /// 맡겨진 연결(또는 수락 오류)을 큐에 넣고, 기다리던 태스크의 waker를 내준다. 큐가 가득 찼으면
     /// 넣지 않고 버린다(연결이면 닫힌다).
     pub(crate) fn push(
         &mut self,
@@ -413,7 +413,7 @@ impl AcceptQueue {
         self.waiter.take()
     }
 
-    /// 줄 맨 앞의 연결을 꺼낸다. 없으면 깨우개를 맡긴다. 기다리던 다른 태스크의 깨우개는 버려진다.
+    /// 큐 맨 앞의 연결을 꺼낸다. 없으면 waker를 맡긴다. 기다리던 다른 태스크의 waker는 버려진다.
     pub(crate) fn poll_pop(
         &mut self,
         cx: &mut Context<'_>,
@@ -428,25 +428,25 @@ impl AcceptQueue {
     }
 }
 
-/// `listener`번 리슨 소켓에서 이 스레드에 맡겨진 다음 연결을 받는다. `listener`는
+/// `listener`번 리슨 소켓에서 이 스레드에 맡겨진 다음 연결을 수락한다. `listener`는
 /// [`corgio::Builder::listen`]을 부른 순서(0부터)다.
 ///
-/// 런타임이 받은 연결은 받은 순서대로 스레드에 돌아가며 맡겨지고([`corgio::Builder::listen`]), 이
-/// 함수는 그 가운데 이 스레드의 몫만 받는다. 그래서 연결을 받으려면 스레드마다 받는 태스크를 둔다.
+/// 런타임이 수락한 연결은 수락한 순서대로 스레드에 돌아가며 맡겨지고([`corgio::Builder::listen`]), 이
+/// 함수는 그 가운데 이 스레드의 몫만 수락한다. 그래서 연결을 수락하려면 스레드마다 수락하는 태스크를 둔다.
 /// 연결은 논블로킹이고 `TCP_NODELAY`가 켜져 있다.
 ///
-/// 받는 태스크가 없는 동안 맡겨진 연결은 리슨 소켓마다 1024개까지 쌓이고, 넘치는 연결은 닫힌다. 없는
+/// 수락하는 태스크가 없는 동안 맡겨진 연결은 리슨 소켓마다 1024개까지 쌓이고, 넘치는 연결은 닫힌다. 없는
 /// 리슨 소켓 번호를 주면 끝나지 않는다.
 ///
-/// 한 리슨 소켓에서 받는 태스크는 스레드마다 하나만 둔다. 둘이 함께 기다리면 나중 것만 깨워진다.
-/// 기다리던 future를 버려도 연결을 잃지 않는다(취소에 안전하다). 연결 하나를 받을 때마다 태스크의
-/// 차례 예산에서 1을 깎는다. 그래서 쌓인 연결을 잇달아 받는 태스크도 예산만큼 받고 나면 다른 태스크에
+/// 한 리슨 소켓에서 수락하는 태스크는 스레드마다 하나만 둔다. 둘이 함께 기다리면 나중 것만 깨워진다.
+/// 기다리던 future를 버려도 연결을 잃지 않는다(취소에 안전하다). 연결 하나를 수락할 때마다 태스크의
+/// 차례 예산에서 1을 깎는다. 그래서 쌓인 연결을 잇달아 수락하는 태스크도 예산만큼 수락하고 나면 다른 태스크에
 /// 차례를 넘긴다.
 ///
 /// # Errors
 ///
-/// 런타임이 그 리슨 소켓에서 연결을 받지 못했으면([`corgio::Handler::accept_error`]) 그 오류를
-/// 돌려준다. 런타임은 듣기를 그만두지 않으므로 다시 불러 계속 받으면 된다.
+/// 런타임이 그 리슨 소켓에서 연결을 수락하지 못했으면([`corgio::Handler::accept_error`]) 그 오류를
+/// 돌려준다. 런타임은 리슨을 그만두지 않으므로 다시 불러 계속 수락하면 된다.
 ///
 /// # Panics
 ///

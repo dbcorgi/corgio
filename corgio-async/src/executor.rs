@@ -1,10 +1,10 @@
 //! 실행기: 스레드 하나의 태스크를 돌리는 [`corgio::Handler`].
 //!
 //! 스레드의 코드는 모두 핸들러 콜백 안에서 돈다. 실행기는 `corgio`가 전하는 것을 태스크의 깨움으로
-//! 바꾼다: 맡겨진 연결은 받는 태스크를, 준비 이벤트는 그 방향을 기다리던 태스크를, 울린 타이머는
-//! 자던 태스크를 깨운다. 깨워진 태스크는 그 그룹의 실행 줄에 서고, 실행기는 그룹마다 하나씩 둔
-//! 소스 없는 자리([`corgio::Context::create_token`])에 차례를 요청해 그 차례에서 줄 선 태스크를
-//! poll한다. 그래서 태스크가 도는 시간은 `corgio`가 그 그룹의 몫으로 셈한다.
+//! 바꾼다: 맡겨진 연결은 수락을 기다리는 태스크를, 준비 이벤트는 그 방향을 기다리던 태스크를, 울린
+//! 타이머는 자던 태스크를 깨운다. 깨워진 태스크는 그 그룹의 실행 큐에 들어가고, 실행기는 그룹마다
+//! 하나씩 둔 소스 없는 자리([`corgio::Context::create_token`])에 차례를 요청해 그 차례에서 큐에 들어간
+//! 태스크를 poll한다. 그래서 태스크가 도는 시간은 `corgio`가 그 그룹의 몫으로 셈한다.
 //!
 //! # 미룬 작업
 //!
@@ -35,10 +35,10 @@ use std::sync::Arc;
 use std::task::{self, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
-// 그룹을 만든 스레드에서 한 번의 차례에 태스크를 돌리는 시간의 상한. `corgio`가 그런 스레드에서 줄 선
-// 일을 한 번에 돌리는 시간(0.5밀리초, `corgio::Handler`의 "그룹과 몫")과 같은 값이다. `corgio`는 일
-// 하나가 끝날 때마다 시간을 그룹에 매기고 다음 그룹을 고르는데, 실행기의 차례 하나가 그 일 하나다.
-// 차례 하나에서 줄 선 태스크를 다 돌리면 그 시간만큼 다른 그룹과 타이머, 메시지가 밀린다.
+// 그룹을 만든 스레드에서 한 번의 차례에 태스크를 돌리는 시간의 상한. `corgio`가 그런 스레드에서
+// 큐에 들어간 일을 한 번에 돌리는 시간(0.5밀리초, `corgio::Handler`의 "그룹과 몫")과 같은 값이다.
+// `corgio`는 일 하나가 끝날 때마다 시간을 그룹에 매기고 다음 그룹을 고르는데, 실행기의 차례 하나가 그 일 하나다.
+// 차례 하나에서 큐에 들어간 태스크를 다 돌리면 그 시간만큼 다른 그룹과 타이머, 메시지가 밀린다.
 const SLICE: Duration = Duration::from_micros(500);
 
 thread_local! {
@@ -46,7 +46,7 @@ thread_local! {
     static CURRENT: RefCell<Option<Rc<Shared>>> = const { RefCell::new(None) };
 }
 
-// 실행기마다 다른 번호. 깨우개가 지금 스레드가 제 주인 스레드인지 가리는 데 쓴다. 0은 쓰지 않는다
+// 실행기마다 다른 번호. waker가 지금 스레드가 제 주인 스레드인지 가리는 데 쓴다. 0은 쓰지 않는다
 // (기본 그룹의 표시다).
 static NEXT_EXECUTOR: AtomicU64 = AtomicU64::new(1);
 
@@ -78,7 +78,7 @@ pub(crate) fn try_current() -> Option<Rc<Shared>> {
         .flatten()
 }
 
-/// 지금 스레드가 `executor`번 실행기의 스레드면 태스크를 그 그룹의 실행 줄에 세우고 `true`를
+/// 지금 스레드가 `executor`번 실행기의 스레드면 태스크를 그 그룹의 실행 큐에 넣고 `true`를
 /// 돌려준다. 아니면 아무 일도 하지 않고 `false`를 돌려준다.
 pub(crate) fn schedule_local(executor: u64, group: u32, key: Key) -> bool {
     CURRENT
@@ -124,7 +124,7 @@ pub(crate) enum Op {
     CancelTimer(Rc<Timer>),
 }
 
-/// 그룹 하나의 실행 줄.
+/// 그룹 하나의 실행 큐.
 struct Queue {
     /// 깨워져 poll을 기다리는 태스크의 번호. 그사이 끝난 태스크의 번호도 남아 있을 수 있고, 꺼낼 때
     /// 걸러진다.
@@ -160,7 +160,7 @@ pub(crate) struct Shared {
     policy: PanicPolicy,
     remote: Handle<Wakeup>,
     tasks: RefCell<Slab<Entry>>,
-    /// 그룹별 실행 줄. 0번은 기본 그룹이다.
+    /// 그룹별 실행 큐. 0번은 기본 그룹이다.
     queues: RefCell<Vec<Queue>>,
     /// 지금 도는 태스크의 그룹. 태스크 밖에서는 기본 그룹이다.
     group: Cell<u32>,
@@ -168,7 +168,7 @@ pub(crate) struct Shared {
     /// `Id::slot()`으로 찾는, 등록된 소켓과 그룹의 자리.
     sources: RefCell<Vec<Source>>,
     timers: RefCell<Slab<Rc<Timer>>>,
-    /// 리슨 소켓 번호별로, 맡겨졌지만 아직 받아 가지 않은 연결.
+    /// 리슨 소켓 번호별로, 맡겨졌지만 아직 수락하지 않은 연결.
     accepts: RefCell<BTreeMap<usize, AcceptQueue>>,
 }
 
@@ -215,10 +215,10 @@ impl Shared {
         })
     }
 
-    /// 태스크를 표에 넣고 `group`의 실행 줄에 세운다.
+    /// 태스크를 표에 넣고 `group`의 실행 큐에 넣는다.
     pub(crate) fn spawn(&self, group: u32, future: TaskFuture, join: Rc<dyn Outcome>) -> Key {
         let mut tasks = self.tasks.borrow_mut();
-        // 깨우개에 번호가 들어가므로 자리를 먼저 잡는다.
+        // waker에 번호가 들어가므로 자리를 먼저 잡는다.
         let key = tasks.insert(Entry {
             task: None,
             group,
@@ -232,7 +232,7 @@ impl Shared {
             self.remote.clone(),
         ));
         let waker = Waker::from(Arc::clone(&wake));
-        // 새 태스크는 이 호출 안에서 돌지 않고 줄에 선다. 줄 세우는 일은 태스크 표를 만지지 않는다.
+        // 새 태스크는 이 호출 안에서 돌지 않고 큐에 들어간다. 큐에 넣는 일은 태스크 표를 만지지 않는다.
         wake.wake_by_ref();
         let entry = tasks.get_mut(key).expect("just inserted");
         entry.task = Some(Task {
@@ -260,7 +260,7 @@ impl Shared {
         }
     }
 
-    /// 태스크를 `group`의 실행 줄에 세우고, 그 그룹의 차례를 아직 요청하지 않았으면 요청해 둔다.
+    /// 태스크를 `group`의 실행 큐에 넣고, 그 그룹의 차례를 아직 요청하지 않았으면 요청해 둔다.
     fn schedule(&self, group: u32, key: Key) {
         let mut queues = self.queues.borrow_mut();
         let queue = &mut queues[group as usize];
@@ -285,7 +285,7 @@ impl Shared {
             .poll_pop(cx)
     }
 
-    // 맡겨진 연결이나 받기 오류를 그 리슨 소켓의 줄에 넣고 받는 태스크를 깨운다.
+    // 맡겨진 연결이나 수락 오류를 그 리슨 소켓의 큐에 넣고 수락을 기다리는 태스크를 깨운다.
     fn accepted(&self, listener: usize, accepted: io::Result<(TcpStream, SocketAddr)>) {
         let waiter = self
             .accepts
@@ -298,9 +298,9 @@ impl Shared {
         }
     }
 
-    // `group`의 차례: 차례가 시작할 때 줄 서 있던 태스크를 한 번씩 poll한다. 도는 동안 깨워진 태스크는
-    // 다음 차례로 넘어간다. 그룹을 만든 스레드에서는 [`SLICE`]가 지나면 줄에 태스크가 남아 있어도
-    // 차례를 끝낸다. 남은 태스크가 있으면 차례를 다시 요청해 둔다.
+    // `group`의 차례: 차례가 시작할 때 큐에 들어 있던 태스크를 한 번씩 poll한다. 도는 동안 깨워진
+    // 태스크는 다음 차례로 넘어간다. 그룹을 만든 스레드에서는 [`SLICE`]가 지나면 큐에 태스크가 남아
+    // 있어도 차례를 끝낸다. 남은 태스크가 있으면 차례를 다시 요청해 둔다.
     fn run(&self, group: u32) {
         let (mut left, grouped) = {
             let mut queues = self.queues.borrow_mut();
@@ -346,7 +346,7 @@ impl Shared {
         let taken = {
             let mut tasks = self.tasks.borrow_mut();
             let Some(entry) = tasks.get_mut(key) else {
-                // 줄 선 뒤에 끝난 태스크의 번호다.
+                // 큐에 들어간 뒤에 끝난 태스크의 번호다.
                 return;
             };
             let Some(task) = entry.task.take() else {
@@ -364,7 +364,7 @@ impl Shared {
             // poll되기 전에 중단됐다.
             Err(task) => return self.retire(task, JoinError::aborted()),
         };
-        // 이 뒤로 온 깨움은 태스크를 다시 줄 세운다.
+        // 이 뒤로 온 깨움은 태스크를 다시 큐에 넣는다.
         task.wake.unqueue();
         budget::refill(self.turn_budget);
         #[cfg(test)]
@@ -398,7 +398,7 @@ impl Shared {
         }
     }
 
-    // 끝나지 못한 태스크의 future를 버리고 그 까닭을 `JoinHandle` 쪽에 알린다. 패닉으로 끝났고 정책이
+    // 끝나지 못한 태스크의 future를 버리고 그 이유를 `JoinHandle` 쪽에 알린다. 패닉으로 끝났고 정책이
     // 멈춤이면 알리는 대신 런타임을 멈춘다.
     fn retire(&self, task: Task, error: JoinError) {
         let Task { future, join, .. } = task;
@@ -420,7 +420,7 @@ impl Shared {
     // 태스크의 패닉으로 런타임을 멈춘다: 남은 태스크를 모두 버린 뒤에 그 패닉을 다시 일으킨다. 패닉은
     // 이 콜백 밖으로 퍼져, 핸들러의 패닉과 똑같이 그 스레드를 끝내고 런타임을 멈춘다.
     //
-    // 남은 태스크를 여기서 먼저 버리는 까닭: 패닉이 퍼지는 도중에 버려지면, 그 가운데 하나의 Drop이
+    // 남은 태스크를 여기서 먼저 버리는 이유: 패닉이 퍼지는 도중에 버려지면, 그 가운데 하나의 Drop이
     // 패닉하는 순간 프로세스가 죽는다(패닉이 퍼지는 중의 패닉).
     fn stop(&self, payload: Box<dyn Any + Send>) -> ! {
         self.discard_tasks();
@@ -523,7 +523,7 @@ impl Executor {
     // 적어 둔 작업을 적힌 순서대로 처리한다. 모든 콜백의 끝에서 부른다.
     //
     // 처리하는 동안 새 작업이 적힐 수 있다(등록에 실패해 태스크를 깨우면 차례 요청이 적힌다). 그래서
-    // 줄을 통째로 옮겨 담아 처리하고, 빌 때까지 되풀이한다.
+    // 큐를 통째로 옮겨 담아 처리하고, 빌 때까지 되풀이한다.
     fn flush(&mut self, cx: &mut Context<'_, Wakeup>) {
         loop {
             std::mem::swap(&mut self.batch, &mut *self.shared.ops.borrow_mut());
@@ -564,7 +564,7 @@ impl Shared {
             Op::Deregister(io) => {
                 if let Some(id) = io.id() {
                     self.place(id, Source::Vacant);
-                    // 등록이 풀리지 않았어도 할 수 있는 일이 없다. 소켓은 곧 닫히고, 닫히면 OS가
+                    // 등록이 해제되지 않았어도 할 수 있는 일이 없다. 소켓은 곧 닫히고, 닫히면 OS가
                     // Poll에서 뺀다.
                     let _ = cx.deregister(id, &mut *io.socket().borrow_mut());
                 }
@@ -574,7 +574,7 @@ impl Shared {
                     let both = Interest::READABLE | Interest::WRITABLE;
                     let rearmed = cx.reregister(id, &mut *io.socket().borrow_mut(), both);
                     if let Err(error) = rearmed {
-                        // 이벤트를 더 받을 수 없는 소켓이다. 등록을 풀고, 기다리는 쪽에 오류로 알린다.
+                        // 이벤트를 더 받을 수 없는 소켓이다. 등록을 해제하고, 기다리는 쪽에 오류로 알린다.
                         self.place(id, Source::Vacant);
                         let _ = cx.deregister(id, &mut *io.socket().borrow_mut());
                         io.failed(error);
@@ -626,7 +626,7 @@ impl Handler for Executor {
     fn ready(&mut self, cx: &mut Context<'_, Wakeup>, id: Id, ready: Ready) {
         #[cfg(test)]
         READY_CALLS.set(READY_CALLS.get() + 1);
-        // 깨우개가 무엇을 하든 표를 빌린 채로 부르지 않도록 소켓을 먼저 꺼낸다.
+        // waker가 무엇을 하든 표를 빌린 채로 부르지 않도록 소켓을 먼저 꺼낸다.
         let io = match self.shared.sources.borrow().get(id.slot()) {
             Some(Source::Socket(io)) => Some(Rc::clone(io)),
             _ => None,

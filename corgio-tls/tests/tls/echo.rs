@@ -22,7 +22,7 @@ pub struct Options {
     pub threads: usize,
     /// 차례 예산.
     pub turn_budget: usize,
-    /// `false`면 읽기와 쓰기 소식을 처음부터 함께 등록해 두고 바꾸지 않는다. `true`면 읽기만 등록하고,
+    /// `false`면 읽기와 쓰기 이벤트를 처음부터 함께 등록해 두고 바꾸지 않는다. `true`면 읽기만 등록하고,
     /// 스트림을 부른 뒤마다 `TlsStream::interest`를 보고 등록을 바꾼다.
     pub tracked: bool,
     /// 핸드셰이크가 이 시간 안에 끝나지 않으면 연결을 닫는다.
@@ -33,7 +33,7 @@ pub struct Options {
 }
 
 impl Options {
-    /// 스레드 하나, 차례 예산 4096바이트, 읽기와 쓰기 소식을 함께 등록, 핸드셰이크 제한 시간은 시험의
+    /// 스레드 하나, 차례 예산 4096바이트, 읽기와 쓰기 이벤트를 함께 등록, 핸드셰이크 제한 시간은 테스트의
     /// 제한 시간.
     pub fn new(config: Arc<ServerConfig>) -> Options {
         Options {
@@ -50,7 +50,7 @@ impl Options {
 /// 서버가 세는 것(모든 스레드, 모든 연결의 합).
 #[derive(Default)]
 pub struct Stats {
-    /// 준비 소식을 받은 횟수.
+    /// 준비 이벤트를 받은 횟수.
     pub events: AtomicUsize,
     /// 차례 예산을 다 써서 물러난 횟수.
     pub yields: AtomicUsize,
@@ -60,9 +60,9 @@ pub struct Stats {
     pub blocked_writes: AtomicUsize,
     /// 핸드셰이크가 끝난 그 호출에서 이미 평문이 세션에 들어 있던 횟수.
     pub early_plaintext: AtomicUsize,
-    /// 핸드셰이크 도중에 쓰기 소식을 받도록 등록을 바꾼 횟수(`tracked`일 때).
+    /// 핸드셰이크 도중에 쓰기 이벤트를 받도록 등록을 바꾼 횟수(`tracked`일 때).
     pub handshake_writable: AtomicUsize,
-    /// 핸드셰이크가 끝난 뒤에 쓰기 소식을 받도록 등록을 바꾼 횟수(`tracked`일 때).
+    /// 핸드셰이크가 끝난 뒤에 쓰기 이벤트를 받도록 등록을 바꾼 횟수(`tracked`일 때).
     pub stream_writable: AtomicUsize,
     /// 마지막으로 받은 연결에서, TLS를 시작하기 전에 소켓이 받아 준 평문의 바이트 수
     /// (`Options::fill_socket`).
@@ -137,7 +137,7 @@ impl Server {
 
 // 한 차례가 어떻게 끝났는지.
 enum Turn {
-    // 소켓의 다음 소식을 기다린다.
+    // 소켓의 다음 이벤트를 기다린다.
     Wait,
     // 차례 예산을 다 썼다.
     Yield,
@@ -149,7 +149,7 @@ enum Turn {
 struct Conn {
     id: Id,
     tls: TlsStream,
-    // 지금 등록해 둔 소식.
+    // 지금 등록해 둔 이벤트.
     registered: Interest,
     // 핸드셰이크가 끝났을 때 세션에서 읽은 것. 끝나기 전에는 없다.
     negotiated: Option<Negotiated>,
@@ -160,14 +160,14 @@ struct Conn {
     end: usize,
     // 상대가 보내기를 끝냈다.
     eof: bool,
-    // 소켓의 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 쪽은 내려 두고, 그 방향의 소식이 오면
+    // 소켓의 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 쪽은 내려 두고, 그 방향의 이벤트가 오면
     // 올린다(`TlsStream`의 6번 규칙).
     readable: bool,
     writable: bool,
 }
 
 impl Conn {
-    // 쓰기 소식이 왔다. 세션에 남은 암호문을 내보낸다. 소켓이 아직 다 받지 않으면 다음 쓰기 소식을 기다린다.
+    // 쓰기 이벤트가 왔다. 세션에 남은 암호문을 내보낸다. 소켓이 아직 다 받지 않으면 다음 쓰기 이벤트를 기다린다.
     fn flush(&mut self) -> io::Result<()> {
         match self.tls.flush() {
             Err(e) if e.kind() == ErrorKind::WouldBlock => self.writable = false,
@@ -176,16 +176,16 @@ impl Conn {
         Ok(())
     }
 
-    // 쓰기가 막혀 있는가: 스트림이 `WouldBlock`을 돌려준 뒤로 쓰기 소식이 오지 않았고, 소켓이 받지 않은
+    // 쓰기가 막혀 있는가: 스트림이 `WouldBlock`을 돌려준 뒤로 쓰기 이벤트가 오지 않았고, 소켓이 받지 않은
     // 암호문이 세션에 그대로 있다. 그사이 읽는 호출이 암호문을 다 내보냈다면 막혀 있지 않다. 그때는
-    // `interest`에서 쓰기가 빠지므로, `interest`를 따라 등록을 바꾸는 핸들러에게는 쓰기 소식이 오지 않는다.
+    // `interest`에서 쓰기가 빠지므로, `interest`를 따라 등록을 바꾸는 핸들러에게는 쓰기 이벤트가 오지 않는다.
     fn blocked(&self) -> bool {
         !self.writable && self.tls.interest().is_writable()
     }
 
     fn pump(&mut self, mut budget: usize, stats: &Stats) -> io::Result<Turn> {
         if self.negotiated.is_none() {
-            // 보낼 것을 소켓이 받지 않았으면 쓰기 소식이, 아니면 읽기 소식이 와야 핸드셰이크가 나아간다.
+            // 보낼 것을 소켓이 받지 않았으면 쓰기 이벤트가, 아니면 읽기 이벤트가 와야 핸드셰이크가 나아간다.
             let waits_for_write = self.tls.interest().is_writable();
             if (waits_for_write && !self.writable) || (!waits_for_write && !self.readable) {
                 return Ok(Turn::Wait);
@@ -210,10 +210,10 @@ impl Conn {
             if self.tls.buffered_plaintext() > 0 {
                 stats.early_plaintext.fetch_add(1, Relaxed);
             }
-            // 돌아가지 않고 바로 읽어 본다. 핸드셰이크와 함께 온 평문에는 소식이 다시 오지 않는다.
+            // 돌아가지 않고 바로 읽어 본다. 핸드셰이크와 함께 온 평문에는 이벤트가 다시 오지 않는다.
         }
         loop {
-            // 돌려보낼 것이나 끝낼 것이 남았는데 쓰기가 막혀 있으면, 쓰기 소식을 기다린다.
+            // 돌려보낼 것이나 끝낼 것이 남았는데 쓰기가 막혀 있으면, 쓰기 이벤트를 기다린다.
             if self.blocked() && (self.start < self.end || self.eof) {
                 return Ok(Turn::Wait);
             }
@@ -271,7 +271,7 @@ struct Echo {
 }
 
 impl Echo {
-    // `flush`면 일하기 전에 세션에 남은 암호문을 내보낸다(쓰기 소식의 몫).
+    // `flush`면 일하기 전에 세션에 남은 암호문을 내보낸다(쓰기 이벤트의 몫).
     fn pump(&mut self, cx: &mut Context<'_, ()>, id: Id, flush: bool) {
         let Some(conn) = self.conns.get_mut(&id.slot()) else {
             return;
@@ -319,14 +319,14 @@ impl Echo {
         }
     }
 
-    // 등록을 풀고 연결을 버린 뒤, 어떻게 끝났는지 알린다.
+    // 등록을 해제하고 연결을 버린 뒤, 어떻게 끝났는지 알린다.
     fn close(&mut self, cx: &mut Context<'_, ()>, id: Id, end: End) {
         let mut conn = self.conns.remove(&id.slot()).expect("a live connection");
         cx.deregister(id, conn.tls.socket_mut()).unwrap();
         if let Some(timer) = conn.timer {
             cx.cancel_timer(timer);
         }
-        // 시험이 먼저 끝나 받는 쪽이 없을 수 있다.
+        // 테스트가 먼저 끝나 받는 쪽이 없을 수 있다.
         let _ = self.ended.send(end);
     }
 }
@@ -379,7 +379,7 @@ impl Handler for Echo {
             writable: true,
         };
         self.conns.insert(id.slot(), conn);
-        // 소식을 기다리지 않고 핸드셰이크를 한 번 해 본다.
+        // 이벤트를 기다리지 않고 핸드셰이크를 한 번 해 본다.
         self.pump(cx, id, false);
     }
 

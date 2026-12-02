@@ -1,8 +1,8 @@
-//! 그룹을 만든 스레드는 준비 소식을 줄 세웠다가 전한다. 그 길에서도 런타임의 약속이 지켜진다: 받은
-//! 바이트가 그대로 돌아오고, 죽은 번호로는 아무것도 오지 않고, 차례와 소식이 모두 전해지고, 그룹이
-//! 생기거나 없어지는 도중에도 소식을 잃지 않는다.
+//! 그룹을 만든 스레드는 준비 이벤트를 큐에 넣었다가 전한다. 그 길에서도 런타임의 약속이 지켜진다: 받은
+//! 바이트가 그대로 돌아오고, 죽은 번호로는 아무것도 오지 않고, 차례와 이벤트가 모두 전해지고, 그룹이
+//! 생기거나 없어지는 도중에도 이벤트를 잃지 않는다.
 //!
-//! 그룹을 만들지 않은 스레드의 같은 약속은 다른 시험 파일들(`echo`, `stale_id` 등)이 본다. 몫대로 나뉘는지는
+//! 그룹을 만들지 않은 스레드의 같은 약속은 다른 테스트 파일들(`echo`, `stale_id` 등)이 본다. 몫대로 나뉘는지는
 //! `shares`가 본다.
 
 mod common;
@@ -18,20 +18,20 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-// 기다림의 제한 시간. 넘기면 시험이 멈춰 서지 않고 실패한다.
+// 기다림의 제한 시간. 넘기면 테스트가 멈춰 서지 않고 실패한다.
 const TIMEOUT: Duration = Duration::from_secs(10);
-// 스레드를 붙들어 두는 시간. 그동안 시험이 보낸 데이터와 메시지를 스레드가 다음 poll에서 한 묶음으로 받는다.
+// 스레드를 붙들어 두는 시간. 그동안 테스트가 보낸 데이터와 메시지를 스레드가 다음 poll에서 한 묶음으로 받는다.
 const HOLD: Duration = Duration::from_millis(300);
 // 붙들린 스레드에 데이터를 보내기 전에 기다리는 시간. 스레드가 붙들린 뒤에 보내려는 것이다.
 const SETTLE: Duration = Duration::from_millis(50);
 
 // --- 받은 바이트를 그대로 돌려보내는 핸들러 ---
 
-// 큰 전송이 차례를 여러 번 청하도록 작게 잡은 차례 예산.
+// 큰 전송이 차례를 여러 번 요청하도록 작게 잡은 차례 예산.
 const TURN_BUDGET: usize = 4096;
 
 enum Turn {
-    // WouldBlock. 다음 소식을 기다린다.
+    // WouldBlock. 다음 이벤트를 기다린다.
     Wait,
     // 차례 예산을 다 썼다.
     Yield,
@@ -45,7 +45,7 @@ struct Conn {
     buf: Vec<u8>,
     start: usize,
     end: usize,
-    // 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 방향은 그 방향의 준비 소식이 올 때까지 다시 해
+    // 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 방향은 그 방향의 준비 이벤트가 올 때까지 다시 해
     // 보지 않는다(`Handler`의 "에지 트리거").
     readable: bool,
     writable: bool,
@@ -88,8 +88,8 @@ impl Conn {
     }
 }
 
-// 듣기 소켓 0번의 연결은 기본 그룹에, 1번의 연결은 만든 그룹에 넣는다. 그룹이 있으므로 두 쪽 모두 소식이
-// 줄 섰다가 전해진다.
+// 리슨 소켓 0번의 연결은 기본 그룹에, 1번의 연결은 만든 그룹에 넣는다. 그룹이 있으므로 두 쪽 모두 이벤트가
+// 큐에 들어갔다가 전해진다.
 struct Echo {
     groups: [Group; 2],
     conns: Vec<Option<Conn>>,
@@ -157,7 +157,7 @@ impl Handler for Echo {
     }
 }
 
-// 시험마다 같은 내용이 나오는 의사 난수 바이트(xorshift).
+// 테스트마다 같은 내용이 나오는 의사 난수 바이트(xorshift).
 fn payload(len: usize, seed: u64) -> Vec<u8> {
     let mut state = seed;
     (0..len)
@@ -221,7 +221,7 @@ fn multi_megabyte_payload_is_intact_on_a_thread_with_groups() {
 
 // --- 불린 것을 적어 두는 핸들러 ---
 
-// 스레드에서 돌릴 일. 시험이 메시지로 보낸다.
+// 스레드에서 돌릴 일. 테스트가 메시지로 보낸다.
 struct Job(Box<Work>);
 
 type Work = dyn FnOnce(&mut Probe, &mut Context<'_, Job>) + Send;
@@ -230,15 +230,15 @@ type Work = dyn FnOnce(&mut Probe, &mut Context<'_, Job>) + Send;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Call {
     Turn(Id),
-    // 번호, 읽기 소식인가, 쓰기 소식인가.
+    // 번호, 읽기 이벤트인가, 쓰기 이벤트인가.
     Ready(Id, bool, bool),
 }
 
-// 호출을 적은 뒤에 부르는 것. 시험이 정한다.
+// 호출을 적은 뒤에 부르는 것. 테스트가 정한다.
 type Hook = Box<dyn FnMut(&mut Probe, &mut Context<'_, Job>, Call)>;
 
-// 준비 소식과 차례를 받은 순서대로 적어 두는 핸들러. 소스는 UDP 소켓이고, 시험이 데이터그램을 보내면
-// 읽기 소식이 온다.
+// 준비 이벤트와 차례를 받은 순서대로 적어 두는 핸들러. 소스는 UDP 소켓이고, 테스트가 데이터그램을 보내면
+// 읽기 이벤트가 온다.
 #[derive(Default)]
 struct Probe {
     log: Vec<Call>,
@@ -258,7 +258,7 @@ impl Probe {
         (id, addr)
     }
 
-    // 등록을 풀고 소켓을 닫는다.
+    // 등록을 해제하고 소켓을 닫는다.
     fn close(&mut self, cx: &mut Context<'_, Job>, id: Id) {
         let at = self.sockets.iter().position(|(live, _)| *live == id);
         let (_, mut socket) = self.sockets.remove(at.expect("a live id"));
@@ -281,7 +281,7 @@ impl Handler for Probe {
     type Message = Job;
 
     fn ready(&mut self, cx: &mut Context<'_, Job>, id: Id, ready: Ready) {
-        // 온 데이터그램은 읽어 버린다. 죽은 번호의 소식이 왔다면 여기에 소켓이 없고, 적힌 것을 시험이 본다.
+        // 온 데이터그램은 읽어 버린다. 죽은 번호의 이벤트가 왔다면 여기에 소켓이 없고, 적힌 것을 테스트가 본다.
         if let Some((_, socket)) = self.sockets.iter().find(|(live, _)| *live == id) {
             while socket.recv(&mut [0; 8]).is_ok() {}
         }
@@ -368,7 +368,7 @@ impl Fixture {
     }
 }
 
-// 읽기 소식.
+// 읽기 이벤트.
 fn readable(id: Id) -> Call {
     Call::Ready(id, true, false)
 }
@@ -380,8 +380,8 @@ fn queued_work_of_a_deregistered_source_is_never_delivered() {
         let group = cx.create_group(100).unwrap();
         let a = probe.open(cx, group);
         let b = probe.open(cx, group);
-        // 소식이 먼저 온 쪽이 다른 쪽에 차례까지 청해 놓고 등록을 푼 뒤, 그 자리에 새 소켓을 등록한다.
-        // 다른 쪽의 소식과 차례는 이미 줄에 서 있지만 오면 안 된다.
+        // 이벤트가 먼저 온 쪽이 다른 쪽에 차례까지 요청해 놓고 등록을 해제한 뒤, 그 자리에 새 소켓을 등록한다.
+        // 다른 쪽의 이벤트와 차례는 이미 큐에 들어가 있지만 오면 안 된다.
         probe.hook = Some(Box::new(move |probe, cx, call| {
             let Call::Ready(first, ..) = call else {
                 return;
@@ -392,7 +392,7 @@ fn queued_work_of_a_deregistered_source_is_never_delivered() {
             let (reused, _) = probe.open(cx, group);
             assert_eq!(reused.slot(), other.slot());
             assert_ne!(reused, other);
-            // 이 묶음의 남은 일이 지나간 뒤를 보도록 차례를 청해 둔다. 뒤의 호출은 적기만 한다.
+            // 이 묶음의 남은 일이 지나간 뒤를 보도록 차례를 요청해 둔다. 뒤의 호출은 적기만 한다.
             cx.request_turn(first);
             probe.hook = Some(Box::new(|_probe, _cx, _call| {}));
         }));
@@ -422,9 +422,9 @@ fn queued_work_of_a_deregistered_source_is_never_delivered() {
     fixture.stop();
 }
 
-// 차례가 줄 서 있는 소스에 소식이 오게 한다. 도우미 소스의 차례 안에서 대상 소스에 데이터그램을 보내고,
-// 그것이 도착할 시간을 준 뒤, 대상 소스의 차례를 청한다. 그 차례는 다음 바퀴에 오고, 그사이의 poll이
-// 소식을 받는다. 대상의 차례 안에서는 도우미의 차례를 다시 청해, 그 뒤에 무엇이 오는지 보이게 한다.
+// 차례가 큐에 들어가 있는 소스에 이벤트가 오게 한다. 도우미 소스의 차례 안에서 대상 소스에 데이터그램을 보내고,
+// 그것이 도착할 시간을 준 뒤, 대상 소스의 차례를 요청한다. 그 차례는 다음 주기에 오고, 그사이의 poll이
+// 이벤트를 받는다. 대상의 차례 안에서는 도우미의 차례를 다시 요청해, 그 뒤에 무엇이 오는지 보이게 한다.
 // (도우미, 대상)의 번호를 돌려준다.
 fn turn_meets_readiness(fixture: &Fixture, grouped: bool) -> (Id, Id) {
     fixture.run(move |probe, cx| {
@@ -456,7 +456,7 @@ fn turn_meets_readiness(fixture: &Fixture, grouped: bool) -> (Id, Id) {
 fn turn_and_readiness_of_one_source_come_together_on_a_thread_with_groups() {
     let fixture = start();
     let (helper, target) = turn_meets_readiness(&fixture, true);
-    // 차례와 소식이 모두, 한 번씩 온다. 차례가 먼저이고 소식이 곧바로 뒤따른다. 차례 안에서 청한 도우미의
+    // 차례와 이벤트가 모두, 한 번씩 온다. 차례가 먼저이고 이벤트가 곧바로 뒤따른다. 차례 안에서 요청한 도우미의
     // 차례는 그 뒤다.
     assert_eq!(
         fixture.log(4),
@@ -474,7 +474,7 @@ fn turn_and_readiness_of_one_source_come_together_on_a_thread_with_groups() {
 fn turn_and_readiness_of_one_source_both_come_on_a_thread_without_groups() {
     let fixture = start();
     let (helper, target) = turn_meets_readiness(&fixture, false);
-    // 그룹이 없으면 소식은 받은 자리에서 전해지므로 둘이 붙어 오지 않는다. 순서는 약속이 아니고, 모두 한
+    // 그룹이 없으면 이벤트는 받은 자리에서 전해지므로 둘이 붙어 오지 않는다. 순서는 약속이 아니고, 모두 한
     // 번씩 오는 것만 본다.
     let log = fixture.log(4);
     let count = |call: Call| log.iter().filter(|logged| **logged == call).count();
@@ -490,11 +490,11 @@ fn turn_and_readiness_of_one_source_both_come_on_a_thread_without_groups() {
 fn first_group_created_while_readiness_is_being_delivered_loses_nothing() {
     let fixture = start();
     let (a, b) = fixture.run(|probe, cx| {
-        // 아직 그룹이 없다. 소식은 받은 자리에서 전해진다.
+        // 아직 그룹이 없다. 이벤트는 받은 자리에서 전해진다.
         let a = probe.open(cx, Group::default());
         let b = probe.open(cx, Group::default());
         probe.hook = Some(Box::new(|probe, cx, call| {
-            // 첫 소식을 받다가 그룹을 만든다. 같은 묶음의 남은 소식은 이제 줄에 선다. 먼저 청해 둔 차례도
+            // 첫 이벤트를 받다가 그룹을 만든다. 같은 묶음의 남은 이벤트는 이제 큐에 들어간다. 먼저 요청해 둔 차례도
             // 남아 있다.
             if let Call::Ready(first, ..) = call {
                 cx.request_turn(first);
@@ -516,7 +516,7 @@ fn first_group_created_while_readiness_is_being_delivered_loses_nothing() {
     let (second, second_addr) = if first == a.0 { b } else { a };
     assert_eq!(log, [readable(first), Call::Turn(first), readable(second)]);
 
-    // 그 뒤의 소식은 줄을 거쳐 전해진다.
+    // 그 뒤의 이벤트는 큐를 거쳐 전해진다.
     fixture.send_to(second_addr);
     assert_eq!(fixture.log(4)[3..], [readable(second)]);
     fixture.stop();
@@ -530,14 +530,14 @@ fn last_group_removed_while_readiness_is_queued_loses_nothing() {
         (group, probe.open(cx, Group::default()))
     });
 
-    // 스레드가 풀려나면 소식을 줄 세우고, 이어서 같은 바퀴에 온 메시지가 마지막 그룹을 없앤다. 줄 선
-    // 소식은 그 뒤에 전해져야 한다.
+    // 스레드가 풀려나면 이벤트를 큐에 넣고, 이어서 같은 주기에 온 메시지가 마지막 그룹을 없앤다. 큐에 들어간
+    // 이벤트는 그 뒤에 전해져야 한다.
     fixture.hold();
     fixture.send_to(addr);
     fixture.run(move |_probe, cx| cx.remove_group(group).unwrap());
     assert_eq!(fixture.log(1), [readable(target)]);
 
-    // 그룹이 없어진 뒤의 소식은 받은 자리에서 전해진다.
+    // 그룹이 없어진 뒤의 이벤트는 받은 자리에서 전해진다.
     fixture.send_to(addr);
     assert_eq!(fixture.log(2), [readable(target), readable(target)]);
     fixture.stop();

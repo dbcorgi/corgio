@@ -10,7 +10,7 @@ corgio-async = { path = "../corgio-async" }
 corgio-tls = { path = "../corgio-tls" }
 
 [target.'cfg(unix)'.dev-dependencies]
-# 예제가 논블로킹 connect가 끝났는지 볼 때 쓴다(EINPROGRESS). 윈도우에는 이 오류가 없다.
+# 예제가 논블로킹 connect가 끝났는지 볼 때 쓴다(EINPROGRESS). Windows에는 이 오류가 없다.
 libc = "0.2"
 
 [[example]]

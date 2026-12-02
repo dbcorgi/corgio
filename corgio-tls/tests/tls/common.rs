@@ -1,4 +1,4 @@
-//! 시험이 함께 쓰는 것: 시험할 때 만드는 인증서와 설정, 런타임 밖의 블로킹 상대, 보낼 데이터.
+//! 테스트가 함께 쓰는 것: 테스트할 때 만드는 인증서와 설정, 런타임 밖의 블로킹 상대, 보낼 데이터.
 
 use corgio::{mio, Runtime};
 use corgio_tls::rustls::pki_types::{
@@ -17,12 +17,12 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// 상대가 답하지 않을 때 시험이 멈춰 서지 않고 실패하게 하는 제한 시간.
+/// 상대가 답하지 않을 때 테스트가 멈춰 서지 않고 실패하게 하는 제한 시간.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 시험이 쓰는 소켓의 버퍼 크기. 런타임 쪽 소켓은 보내는 버퍼를, 블로킹 상대의 소켓은 받는 버퍼를 이
+/// 테스트가 쓰는 소켓의 버퍼 크기. 런타임 쪽 소켓은 보내는 버퍼를, 블로킹 상대의 소켓은 받는 버퍼를 이
 /// 크기로 줄인다. 그래야 루프백에서도 런타임의 쓰기가 막힌다. 줄이지 않으면 OS가 버퍼를 몇 MiB까지
-/// 키워, 시험이 보내는 것을 통째로 받아 버린다.
+/// 키워, 테스트가 보내는 것을 통째로 받아 버린다.
 pub const SOCKET_BUFFER: usize = 4096;
 
 /// 인증서에 적힌 이름.
@@ -31,7 +31,7 @@ pub const NAME: &str = "localhost";
 /// 설정에 주는 프로토콜 버전 목록.
 pub type Versions = &'static [&'static SupportedProtocolVersion];
 
-/// 켜져 있는 버전을 하나씩. 시험은 이 목록을 돌며 버전마다 한 번씩 한다.
+/// 켜져 있는 버전을 하나씩. 테스트는 이 목록을 돌며 버전마다 한 번씩 한다.
 pub fn versions() -> Vec<Versions> {
     static TLS13: Versions = &[&rustls::version::TLS13];
     #[cfg(feature = "tls12")]
@@ -44,7 +44,7 @@ pub fn versions() -> Vec<Versions> {
     all.to_vec()
 }
 
-/// 시험용 인증 기관 하나와 그것이 서명한 [`NAME`]의 인증서 하나.
+/// 테스트용 인증 기관 하나와 그것이 서명한 [`NAME`]의 인증서 하나.
 pub struct Pki {
     ca: CertificateDer<'static>,
     /// 서버가 내미는 인증서.
@@ -106,8 +106,8 @@ impl Pki {
     }
 }
 
-/// 시험이 띄운 런타임. 멈추고 기다리는 데 제한 시간이 있고, 시험이 실패해 그냥 버려질 때는 기다리지
-/// 않는다. 그래서 핸들러가 돌아오지 않아도 시험은 멈춰 서지 않고 실패한다.
+/// 테스트가 띄운 런타임. 멈추고 기다리는 데 제한 시간이 있고, 테스트가 실패해 그냥 버려질 때는 기다리지
+/// 않는다. 그래서 핸들러가 돌아오지 않아도 테스트는 멈춰 서지 않고 실패한다.
 pub struct Running<M: Send + 'static>(Option<Runtime<M>>);
 
 impl<M: Send + 'static> Running<M> {
@@ -142,8 +142,8 @@ impl<M: Send + 'static> Running<M> {
 
 impl<M: Send + 'static> Drop for Running<M> {
     fn drop(&mut self) {
-        // 멈추지 않고 버려졌다(시험이 실패했다). 런타임은 버려질 때 스레드가 끝나기를 기다리므로, 그
-        // 일을 다른 스레드에 넘겨 시험 스레드가 붙잡히지 않게 한다.
+        // 멈추지 않고 버려졌다(테스트가 실패했다). 런타임은 버려질 때 스레드가 끝나기를 기다리므로, 그
+        // 일을 다른 스레드에 넘겨 테스트 스레드가 붙잡히지 않게 한다.
         if let Some(runtime) = self.0.take() {
             thread::spawn(move || drop(runtime));
         }
@@ -287,12 +287,12 @@ where
     (addr, thread)
 }
 
-/// 루프백에서 듣는 소켓을 열고, 그 주소와 연결 하나를 받아 오는 함수를 돌려준다. 제한 시간 안에
+/// 루프백에서 리슨 소켓을 열고, 그 주소와 연결 하나를 받아 오는 함수를 돌려준다. 제한 시간 안에
 /// 연결이 오지 않으면 그 함수가 패닉한다. 받은 연결의 받는 버퍼는 [`SOCKET_BUFFER`]이고, 읽기와 쓰기에
 /// 제한 시간이 걸려 있다.
 pub fn blocking_listener() -> (SocketAddr, impl FnOnce() -> TcpStream + Send + 'static) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    // 받는 연결은 듣는 소켓의 버퍼 크기를 물려받는다.
+    // 수락한 연결은 리슨 소켓의 버퍼 크기를 물려받는다.
     SockRef::from(&listener)
         .set_recv_buffer_size(SOCKET_BUFFER)
         .unwrap();
@@ -352,7 +352,7 @@ pub fn connected(stream: &mio::net::TcpStream) -> io::Result<bool> {
     }
 }
 
-/// 시험마다 같은 내용이 나오는 의사 난수 바이트(xorshift).
+/// 테스트마다 같은 내용이 나오는 의사 난수 바이트(xorshift).
 pub fn payload(len: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     (0..len)

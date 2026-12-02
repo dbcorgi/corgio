@@ -1,4 +1,4 @@
-//! 등록한 소스가 받을 소식의 종류를 바꾼다(reregister). 번호는 그대로이고, 바꾼 종류의 소식만 온다.
+//! 등록한 소스가 받을 이벤트의 종류를 바꾼다(reregister). 번호는 그대로이고, 바꾼 종류의 이벤트만 온다.
 
 mod common;
 
@@ -8,11 +8,11 @@ use corgio::{Builder, Context, Handler, Id, Ready};
 use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
 
-// "ping"을 읽으면 쓰기 소식만 받도록 바꾸고, 쓰기 소식이 오면 "pong"을 쓴 뒤 읽기 소식만 받도록 되돌리는 핸들러.
+// "ping"을 읽으면 쓰기 이벤트만 받도록 바꾸고, 쓰기 이벤트가 오면 "pong"을 쓴 뒤 읽기 이벤트만 받도록 되돌리는 핸들러.
 #[derive(Default)]
 struct Flip {
     conn: Option<(Id, TcpStream)>,
-    // 지금 쓰기 소식을 기다리는 중인가.
+    // 지금 쓰기 이벤트를 기다리는 중인가.
     writing: bool,
     problems: Vec<&'static str>,
 }
@@ -59,7 +59,7 @@ impl Handler for Flip {
         let mut ping = [0; 4];
         match stream.read(&mut ping) {
             Ok(4) => {
-                // 소켓에는 쓸 자리가 있으므로 바꾸자마자 쓰기 소식이 온다.
+                // 소켓에는 쓸 자리가 있으므로 바꾸자마자 쓰기 이벤트가 온다.
                 cx.reregister(id, stream, Interest::WRITABLE).unwrap();
                 self.writing = true;
             }
@@ -84,7 +84,7 @@ fn reregister_switches_between_read_and_write_events() {
         .unwrap();
     let mut client = common::connect(runtime.local_addrs()[0]);
 
-    // 두 번 왕복해, 읽기 → 쓰기 → 읽기로 바꾼 뒤에도 소식이 제대로 오는지 본다.
+    // 두 번 왕복해, 읽기 → 쓰기 → 읽기로 바꾼 뒤에도 이벤트가 제대로 오는지 본다.
     for _ in 0..2 {
         client.write_all(b"ping").unwrap();
         let mut reply = [0; 4];

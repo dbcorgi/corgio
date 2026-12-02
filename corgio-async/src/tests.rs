@@ -85,7 +85,7 @@ async fn echo(stream: TcpStream) {
 
 // 한가한 연결은 스레드를 깨우지 않는다. 세 OS에서 모두 돈다.
 //
-// 윈도우에서는 읽기가 `WouldBlock`을 받으면 `mio`가 쓰기 방향도 다시 켜고, 보낼 자리가 있는 소켓은
+// Windows에서는 읽기가 `WouldBlock`을 받으면 `mio`가 쓰기 방향도 다시 켜고, 보낼 자리가 있는 소켓은
 // 곧바로 쓰기 이벤트를 낸다. 그 이벤트에 읽어 보면 다시 `WouldBlock`이라 끝없이 돈다. 이 층은 이벤트가
 // 알려 준 방향의 표시만 켜고 그 방향을 기다리던 태스크만 깨우므로, 덧붙는 쓰기 이벤트는 많아야 한 번
 // 받고 아무 태스크도 깨우지 않는다.
@@ -159,7 +159,7 @@ fn largest_batch(grouped: bool) -> usize {
 
 #[test]
 fn turn_runs_every_queued_task_when_the_thread_has_no_groups() {
-    // 그룹이 없으면 차례 하나에서 줄 서 있던 태스크를 모두 한 번씩 돌린다. 시계는 읽지 않는다.
+    // 그룹이 없으면 차례 하나에서 큐에 들어 있던 태스크를 모두 한 번씩 돌린다. 시계는 읽지 않는다.
     assert!(largest_batch(false) >= 40);
 }
 
@@ -208,16 +208,16 @@ fn dropped_stream_is_deregistered() {
         drop(stream);
         yield_now().await;
         let after_drop = executor::current().registered_sockets();
-        // 등록이 풀리고 닫혔으므로 상대는 끝을 본다.
+        // 등록이 해제되고 닫혔으므로 상대는 끝을 본다.
         assert_eq!(client.read(&mut buf).unwrap(), 0);
         (while_open, after_drop)
     });
     assert_eq!((while_open, after_drop), (1, 0));
 }
 
-// 연결을 맺을 때 까닭 없는 쓰기 이벤트를 받으면, 쓰기 이벤트를 다시 받게 해 두고 기다린다
+// 연결을 맺을 때 이유 없는 쓰기 이벤트를 받으면, 쓰기 이벤트를 다시 받게 해 두고 기다린다
 // (`TcpStream::connect`). 그 "다시 받게 하는 일"이 세 OS에서 모두 이벤트를 다시 부르는지 본다.
-// 윈도우에서는 이벤트로 알린 방향이 꺼져 있어서, 다시 켜지 않으면 영영 오지 않는다.
+// Windows에서는 이벤트로 알린 방향이 꺼져 있어서, 다시 켜지 않으면 영영 오지 않는다.
 #[test]
 fn rearmed_socket_reports_writable_again() {
     serve(|addr| async move {
@@ -244,7 +244,7 @@ fn registration_failure_reaches_the_waiters_with_the_original_error() {
         let _client = connect(addr);
         let (stream, _peer) = accept(0).await.unwrap();
         stream.fail_registration(Error::new(ErrorKind::OutOfMemory, "the poll is full"));
-        // 기다려야 하는 연산이 등록에 실패한 까닭을 그대로 받는다. 여러 번 물어도 같다.
+        // 기다려야 하는 연산이 등록에 실패한 이유를 그대로 받는다. 여러 번 물어도 같다.
         let mut buf = [0; 4];
         for _ in 0..2 {
             let error = stream.read(&mut buf).await.unwrap_err();

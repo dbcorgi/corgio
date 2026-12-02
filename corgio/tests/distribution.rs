@@ -13,7 +13,7 @@ use std::time::Duration;
 
 const THREADS: usize = 3;
 
-// 맡은 연결에 자기 스레드 번호, 듣기 소켓 번호, 상대 포트를 적어 보내고 닫는 핸들러.
+// 맡은 연결에 자기 스레드 번호, 리슨 소켓 번호, 상대 포트를 적어 보내고 닫는 핸들러.
 // 메시지를 받으면 그 시간만큼 스레드를 붙들어 둔다.
 struct Tag {
     // 스레드별로 맡은 연결 수.
@@ -63,7 +63,7 @@ fn connections_are_assigned_round_robin() {
     assert_eq!(addrs.len(), 2);
 
     // 앞 연결의 답을 다 받고 나서 다음 연결을 맺으므로, 맺은 순서가 곧 런타임이 받은 순서다.
-    // 순번은 듣기 소켓을 통틀어 세므로 두 듣기 소켓을 번갈아 써도 규칙은 같다.
+    // 순번은 리슨 소켓을 통틀어 세므로 두 리슨 소켓을 번갈아 써도 규칙은 같다.
     const CONNECTIONS: usize = 4 * THREADS;
     for n in 0..CONNECTIONS {
         let listener = n % addrs.len();
@@ -99,8 +99,8 @@ fn burst_larger_than_one_accept_turn_is_fully_accepted() {
         .unwrap();
     let addr = runtime.local_addrs()[0];
 
-    // 듣기 소켓을 가진 0번 스레드를 붙들어 두고 그동안 연결을 쌓는다. 스레드가 풀려나면 한 차례에
-    // 받는 상한(64개)보다 많은 연결이 기다리고 있으므로, 듣기 소켓은 차례를 다시 청해 가며 받아야 한다.
+    // 리슨 소켓을 가진 0번 스레드를 붙들어 두고 그동안 연결을 쌓는다. 스레드가 풀려나면 한 차례에
+    // 수락하는 상한(64개)보다 많은 연결이 기다리고 있으므로, 리슨 소켓은 차례를 다시 요청해 가며 수락해야 한다.
     const CONNECTIONS: usize = 100;
     runtime
         .handle()
@@ -109,7 +109,7 @@ fn burst_larger_than_one_accept_turn_is_fully_accepted() {
     thread::sleep(Duration::from_millis(50));
     let clients: Vec<_> = (0..CONNECTIONS).map(|_| common::connect(addr)).collect();
 
-    // 연결은 맺은 순서대로 대기열에 들어가고 그 순서대로 받아진다.
+    // 연결은 맺은 순서대로 대기열에 들어가고 그 순서대로 수락된다.
     for (n, mut client) in clients.into_iter().enumerate() {
         let mut tag = Vec::new();
         client.read_to_end(&mut tag).unwrap();

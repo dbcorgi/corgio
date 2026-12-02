@@ -1,4 +1,4 @@
-//! 스레드 밖에서 스레드로 들어가는 길: 스레드마다 하나인 우편함과 깨우개, 그리고 멈춤 표시.
+//! 스레드 밖에서 스레드로 들어가는 길: 스레드마다 하나인 메시지 큐와 waker, 그리고 멈춤 표시.
 
 use mio::net::TcpStream;
 use mio::Waker;
@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
-/// 우편함에 들어가는 것.
+/// 메시지 큐에 들어가는 것.
 pub(crate) enum Mail<M> {
-    /// 듣기 소켓을 가진 스레드가 받아서 이 스레드에 맡긴 연결. 아직 어느 Poll에도 등록된 적이 없다.
+    /// 리슨 소켓을 가진 스레드가 수락해서 이 스레드에 맡긴 연결. 아직 어느 Poll에도 등록된 적이 없다.
     Accepted {
         listener: usize,
         stream: TcpStream,
@@ -21,7 +21,7 @@ pub(crate) enum Mail<M> {
     Message(M),
 }
 
-/// 스레드 하나의 우편함에 넣는 쪽 끝과, 그 스레드의 Poll을 깨우는 깨우개.
+/// 스레드 하나의 메시지 큐에 넣는 쪽 끝과, 그 스레드의 Poll을 깨우는 waker.
 pub(crate) struct Remote<M> {
     pub(crate) sender: Sender<Mail<M>>,
     pub(crate) waker: Waker,
@@ -61,7 +61,7 @@ impl<M> Handle<M> {
     /// `thread`번 스레드에 메시지를 보낸다. 그 스레드의 [`Handler::message`](crate::Handler::message)가
     /// 메시지마다 꼭 한 번 불린다. 같은 보낸 쪽에서 같은 스레드로 간 메시지는 보낸 순서대로 도착한다.
     ///
-    /// 기다리지 않는다. 우편함에는 상한이 없으므로, 받는 스레드가 처리하는 것보다 빨리 보내면 쌓인다.
+    /// 기다리지 않는다. 메시지 큐에는 상한이 없으므로, 받는 스레드가 처리하는 것보다 빨리 보내면 쌓인다.
     ///
     /// # Errors
     ///
@@ -70,9 +70,9 @@ impl<M> Handle<M> {
     /// # Panics
     ///
     /// `thread`가 [`threads`](Handle::threads) 이상이면 패닉한다. 스레드를 깨우지 못했을 때도 패닉한다
-    /// (깨우개가 쓰는 OS 자원이 망가진 경우뿐이다).
+    /// (waker가 쓰는 OS 자원이 망가진 경우뿐이다).
     pub fn send(&self, thread: usize, message: M) -> Result<(), SendError<M>> {
-        // 돌아오는 우편은 방금 넣으려던 그 메시지다.
+        // 돌려받은 것은 방금 넣으려던 그 메시지다.
         if let Err(Mail::Message(message)) = self.post(thread, Mail::Message(message)) {
             return Err(SendError(message));
         }
@@ -84,9 +84,9 @@ impl<M> Handle<M> {
     /// 스레드는 멈춤 표시를 Poll에서 돌아온 직후에만 본다. 그래서 스레드마다 끝나는 때가 다르다.
     ///
     /// - Poll에서 자던 스레드는 깨어나, 핸들러를 더 부르지 않고 끝난다.
-    /// - 이벤트 루프를 한 바퀴 돌던 스레드는 그 바퀴를 마저 돈다. 이미 받아 둔 이벤트 묶음의 남은
-    ///   소식, 우편함의 메시지와 맡겨진 연결(한 바퀴의 상한까지), 그때 청해져 있는 차례는 이 호출이
-    ///   돌아간 뒤에도 핸들러에 전해질 수 있다. 그 바퀴가 끝나면 스레드가 끝난다.
+    /// - 이벤트 루프의 한 주기를 돌던 스레드는 그 주기를 마저 돈다. 이미 받아 둔 이벤트 묶음의 남은
+    ///   이벤트, 메시지 큐의 메시지와 맡겨진 연결(한 주기의 상한까지), 그때 요청돼 있는 차례는 이 호출이
+    ///   돌아간 뒤에도 핸들러에 전해질 수 있다. 그 주기가 끝나면 스레드가 끝난다.
     /// - 아직 핸들러를 만들지 않은 스레드는 핸들러를 만들고 나서 곧바로 끝난다.
     ///
     /// 그 밖에 남은 이벤트·차례·메시지·타이머는 버려진다. 이 호출 뒤에 보낸 메시지는 받는 스레드가 아직 끝나지
@@ -95,7 +95,7 @@ impl<M> Handle<M> {
     ///
     /// # Panics
     ///
-    /// 스레드를 깨우지 못하면 패닉한다(깨우개가 쓰는 OS 자원이 망가진 경우뿐이다).
+    /// 스레드를 깨우지 못하면 패닉한다(waker가 쓰는 OS 자원이 망가진 경우뿐이다).
     pub fn stop(&self) {
         if !self.shared.stopped.swap(true, Ordering::Release) {
             for thread in 0..self.threads() {
@@ -108,7 +108,7 @@ impl<M> Handle<M> {
         self.shared.stopped.load(Ordering::Acquire)
     }
 
-    /// 우편을 넣고 그 스레드를 깨운다. 그 스레드가 이미 끝났으면 우편을 돌려준다.
+    /// 메시지를 넣고 그 스레드를 깨운다. 그 스레드가 이미 끝났으면 메시지를 돌려준다.
     pub(crate) fn post(&self, thread: usize, mail: Mail<M>) -> Result<(), Mail<M>> {
         self.shared.remotes[thread]
             .sender
@@ -124,7 +124,7 @@ impl<M> Handle<M> {
     }
 
     fn wake(&self, thread: usize) {
-        // 깨우개는 eventfd에 쓰거나, kqueue 사용자 이벤트를 켜거나, 윈도우의 완료 포트에 완료 하나를 넣는
+        // waker는 eventfd에 쓰거나, kqueue 사용자 이벤트를 켜거나, Windows의 완료 포트에 완료 하나를 넣는
         // 일이라, 실패는 그 fd나 핸들이 망가졌다는 뜻이다. 넘어가면 그 스레드가 영영 깨지 않을 수
         // 있으므로 여기서 드러낸다.
         self.shared.remotes[thread]

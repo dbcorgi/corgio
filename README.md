@@ -21,7 +21,7 @@ flowchart LR
 | **실행 모델** | 스레드 수는 시작할 때 정하고 바꾸지 않는다. 스레드마다 mio Poll을 하나씩 따로 쓴다 |
 | **쓰는 방식** | 사용자가 `Handler` 트레이트를 구현하면, 이벤트가 생길 때 런타임이 같은 스레드에서 그 메서드를 부른다 |
 | **들어 있는 것** | 연결 수락과 스레드 배정, 타이머, 스레드 안의 몫 나누기, 스레드 사이 메시지, TLS(`corgio-tls`), `async`/`await`(`corgio-async`, 선택) |
-| **의존성** | `corgio`는 mio만 쓴다. `corgio-tls`는 여기에 [rustls](https://github.com/rustls/rustls)를 더한다. `corgio-async`는 `corgio`만 쓴다 |
+| **의존성** | `corgio`는 mio를 쓰고, CPU 고정에는 Linux에서 `libc`, Windows에서 `windows-sys`를 직접 부른다(둘 다 mio가 이미 쓰는 것과 같은 버전). `corgio-tls`는 여기에 [rustls](https://github.com/rustls/rustls)를 더한다. `corgio-async`는 `corgio`만 쓴다 |
 | **안전** | `corgio-tls`와 `corgio-async`는 `#![forbid(unsafe_code)]`. `corgio`는 스레드를 CPU에 고정하는 OS 호출 모듈 하나에만 `unsafe`가 있다 |
 | **상태** | 0.1.0, 미공개. 공개 API는 바뀔 수 있다 |
 

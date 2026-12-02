@@ -22,7 +22,7 @@ const THREADS: usize = 3;
 // 큰 전송이 차례를 여러 번 넘기도록 작게 잡은 차례 예산.
 const TURN_BUDGET: usize = 4096;
 
-// 연결을 받는 태스크들이 센 것(모든 스레드의 합).
+// 연결을 수락하는 태스크들이 센 것(모든 스레드의 합).
 #[derive(Default)]
 struct Stats {
     // 연결 태스크가 한 번의 poll에서 소켓으로 옮긴(읽은 것과 쓴 것을 더한) 바이트 수의 최댓값.
@@ -91,7 +91,7 @@ fn start(threads: usize, event_capacity: usize) -> (Runtime<Wakeup>, SocketAddr,
                     moved,
                     stats: Arc::clone(&stats),
                 };
-                // 연결의 오류는 그 태스크의 패닉으로 드러낸다. 테스트가 실패했을 때 까닭이 찍힌다.
+                // 연결의 오류는 그 태스크의 패닉으로 드러낸다. 테스트가 실패했을 때 이유가 찍힌다.
                 spawn(async {
                     if let Err(error) = echoing.await {
                         panic!("echo ended with an error: {error:?}");
@@ -274,7 +274,7 @@ fn half_closed_client_still_receives_the_rest() {
 
 #[test]
 fn events_beyond_the_buffer_capacity_are_not_lost() {
-    // 이벤트 버퍼가 하나뿐이면 한 바퀴에 이벤트 하나만 받는다. 나머지는 다음 바퀴에 받아야 한다.
+    // 이벤트 버퍼가 하나뿐이면 한 주기에 이벤트 하나만 받는다. 나머지는 다음 주기에 받아야 한다.
     let (runtime, addr, _stats) = start(THREADS, 1);
     let mut clients: Vec<_> = (0..4 * THREADS).map(|_| connect(addr)).collect();
     // 모든 연결에 먼저 써서 이벤트가 한꺼번에 쌓이게 한 뒤에 답을 읽는다.
@@ -292,7 +292,7 @@ fn events_beyond_the_buffer_capacity_are_not_lost() {
     common::stop(runtime);
 }
 
-// 이 스레드의 리슨 소켓에 블로킹 소켓으로 연결하고, 그 연결의 서버 쪽 끝을 받는다. 스레드가 하나라서
+// 이 스레드의 리슨 소켓에 블로킹 소켓으로 연결하고, 그 연결의 서버 쪽 끝을 수락한다. 스레드가 하나라서
 // 연결은 이 스레드에 맡겨진다. 연결은 OS가 대기열에서 맺어 주므로 블로킹 connect는 곧 돌아온다.
 async fn pair(addr: SocketAddr) -> (TcpStream, std::net::TcpStream) {
     let peer = connect(addr);
@@ -355,7 +355,7 @@ fn later_waiter_replaces_the_earlier_one_on_the_same_direction() {
         let short = Duration::from_millis(100);
         assert!(timeout(short, earlier.as_mut()).await.is_err());
 
-        // 앞의 태스크의 깨우개는 대체돼 버려졌으므로, 그 뒤에 온 데이터도 그 태스크를 깨우지 않는다.
+        // 앞의 태스크의 waker는 대체돼 버려졌으므로, 그 뒤에 온 데이터도 그 태스크를 깨우지 않는다.
         peer.write_all(b"y").unwrap();
         assert!(timeout(short, earlier.as_mut()).await.is_err());
         // 데이터는 소켓에 남아 있고, 다음에 읽는 쪽이 받는다.
@@ -411,7 +411,7 @@ fn reads_and_writes_of_one_connection_run_side_by_side() {
 #[test]
 fn connect_reaches_a_listener_and_reports_a_refusal() {
     serve(Builder::new(), |addr| async move {
-        // 이 런타임의 리슨 소켓에 연결하고, 받은 쪽 끝과 주고받는다.
+        // 이 런타임의 리슨 소켓에 연결하고, 수락한 쪽 끝과 주고받는다.
         let serving = spawn(async {
             let (stream, _peer) = accept(0).await.unwrap();
             let mut buf = [0; 4];
@@ -442,7 +442,7 @@ fn connect_reaches_a_listener_and_reports_a_refusal() {
         drop(client);
         serving.await.unwrap();
 
-        // 듣는 곳이 없는 포트에는 맺어지지 않는다. 방금까지 듣다가 닫은 포트를 쓴다.
+        // 리슨하는 곳이 없는 포트에는 맺어지지 않는다. 방금까지 리슨하다가 닫은 포트를 쓴다.
         let closed = {
             let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             probe.local_addr().unwrap()
@@ -457,7 +457,7 @@ fn connect_reaches_a_listener_and_reports_a_refusal() {
 #[test]
 fn connections_wait_for_a_task_to_accept_them() {
     serve(Builder::new(), |addr| async move {
-        // 받는 태스크가 없는 동안 맡겨진 연결은 쌓여 있다가, 받는 순서대로 나온다.
+        // 수락하는 태스크가 없는 동안 맡겨진 연결은 쌓여 있다가, 수락한 순서대로 나온다.
         let mut peers: Vec<_> = (0..3).map(|_| connect(addr)).collect();
         for (i, peer) in peers.iter_mut().enumerate() {
             peer.write_all(&[i as u8]).unwrap();
@@ -472,7 +472,7 @@ fn connections_wait_for_a_task_to_accept_them() {
         }
         assert_eq!(seen, [0, 1, 2]);
 
-        // 받기를 기다리다 그만둬도 연결을 잃지 않는다.
+        // 수락을 기다리다 그만둬도 연결을 잃지 않는다.
         assert!(timeout(Duration::from_millis(20), accept(0)).await.is_err());
         let late = connect(addr);
         let (stream, from) = timeout(TIMEOUT, accept(0)).await.unwrap().unwrap();
@@ -512,7 +512,7 @@ fn operations_that_move_no_bytes_still_use_up_the_budget() {
         let turns = turns.get();
         assert!(turns >= ROUNDS / 8 / 2, "the other task ran {turns} times");
 
-        // 쌓인 연결을 잇달아 받는 일도 예산을 쓴다.
+        // 쌓인 연결을 잇달아 수락하는 일도 예산을 쓴다.
         let peers: Vec<_> = (0..40).map(|_| connect(addr)).collect();
         sleep(Duration::from_millis(100)).await;
         let (counter, finished) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(false)));

@@ -1,9 +1,9 @@
 //! 그룹과 몫: 일이 끊이지 않는 그룹들이 스레드의 시간을 몫대로 나눠 쓰고, 그동안에도 타이머와 메시지가
 //! 제때 전해진다.
 //!
-//! 고르는 규칙 자체(비례, 쉬던 그룹, 몫 바꾸기, 그룹 없애기)는 시계 없이 값을 넣어 보는 단위 시험
-//! (`shares::tests`, `sources::tests`)이 본다. 여기서는 런타임을 끝에서 끝까지 돌려, 실제 소켓의 준비
-//! 소식과 청한 차례가 그 규칙대로 전해지는지를 넉넉한 범위로 본다.
+//! 고르는 규칙 자체(비례, 쉬던 그룹, 몫 바꾸기, 그룹 없애기)는 시계 없이 값을 넣어 보는 단위 테스트
+//! (`shares::tests`, `sources::tests`)가 본다. 여기서는 런타임을 끝에서 끝까지 돌려, 실제 소켓의 준비
+//! 이벤트와 요청된 차례가 그 규칙대로 전해지는지를 넉넉한 범위로 본다.
 
 mod common;
 
@@ -20,34 +20,34 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-// 기다림의 제한 시간. 넘기면 시험이 멈춰 서지 않고 실패한다.
+// 기다림의 제한 시간. 넘기면 테스트가 멈춰 서지 않고 실패한다.
 const TIMEOUT: Duration = Duration::from_secs(10);
-// 클라이언트가 연결마다 미리 보내 두는 바이트 수. 서버는 호출 하나에 한 바이트만 읽으므로 시험이 끝날
+// 클라이언트가 연결마다 미리 보내 두는 바이트 수. 서버는 호출 하나에 한 바이트만 읽으므로 테스트가 끝날
 // 때까지 읽을 것이 남아 있고, 양쪽 소켓 버퍼에 다 들어가므로 보내는 쪽이 막히지 않는다.
 const BACKLOG: usize = 32 * 1024;
 
-// 스레드에서 돌릴 일. 시험이 메시지로 보낸다.
+// 스레드에서 돌릴 일. 테스트가 메시지로 보낸다.
 struct Job(Box<Work>);
 
 type Work = dyn FnOnce(&mut Busy, &mut Context<'_, Job>) + Send;
 
-// 듣기 소켓(0번, 1번)마다 그룹을 하나씩 두고, 받은 연결을 그 그룹에 넣는 핸들러. 연결은 호출마다 한
-// 바이트를 읽고, 정해진 시간만큼 스레드를 붙들고, 다음 차례를 청한다. 읽을 것이 남아 있는 연결은 그래서
+// 리슨 소켓(0번, 1번)마다 그룹을 하나씩 두고, 받은 연결을 그 그룹에 넣는 핸들러. 연결은 호출마다 한
+// 바이트를 읽고, 정해진 시간만큼 스레드를 붙들고, 다음 차례를 요청한다. 읽을 것이 남아 있는 연결은 그래서
 // 일이 끊이지 않는다.
 struct Busy {
-    // 듣기 소켓 번호별 그룹.
+    // 리슨 소켓 번호별 그룹.
     groups: [Group; 2],
-    // 연결 표. 자리는 번호의 자리(`Id::slot`)이고, 값은 소켓과 그 연결이 들어온 듣기 소켓 번호다.
+    // 연결 표. 자리는 번호의 자리(`Id::slot`)이고, 값은 소켓과 그 연결이 들어온 리슨 소켓 번호다.
     conns: Vec<Option<(TcpStream, usize)>>,
-    // 듣기 소켓 번호별로, 그 연결의 호출 하나가 스레드를 붙드는 시간.
+    // 리슨 소켓 번호별로, 그 연결의 호출 하나가 스레드를 붙드는 시간.
     work: [Duration; 2],
-    // 듣기 소켓 번호별로 연결이 불린 횟수. 호출마다 붙드는 시간이 같으므로 횟수가 곧 쓴 시간이다.
+    // 리슨 소켓 번호별로 연결이 불린 횟수. 호출마다 붙드는 시간이 같으므로 횟수가 곧 쓴 시간이다.
     calls: Arc<[AtomicUsize; 2]>,
     // 받은 연결의 수.
     accepted: Arc<AtomicUsize>,
     // 울린 타이머의 시각.
     fired: mpsc::Sender<Instant>,
-    // 그룹을 다루는 시험이 등록해 두는 소켓.
+    // 그룹을 다루는 테스트가 등록해 두는 소켓.
     socket: Option<UdpSocket>,
 }
 
@@ -58,7 +58,7 @@ impl Busy {
         };
         match stream.read(&mut [0]) {
             Ok(1) => {}
-            // 읽을 것이 떨어졌다. 다음 소식을 기다린다.
+            // 읽을 것이 떨어졌다. 다음 이벤트를 기다린다.
             Err(e) if e.kind() == ErrorKind::WouldBlock => return,
             // 상대가 닫았거나 오류가 났다.
             _ => {
@@ -120,17 +120,17 @@ struct Fixture {
     calls: Arc<[AtomicUsize; 2]>,
     accepted: Arc<AtomicUsize>,
     fired: mpsc::Receiver<Instant>,
-    // 열어 둔 클라이언트 연결. 시험이 끝날 때까지 닫지 않는다.
+    // 열어 둔 클라이언트 연결. 테스트가 끝날 때까지 닫지 않는다.
     clients: Vec<std::net::TcpStream>,
 }
 
-// 스레드 하나, 듣기 소켓 둘로 런타임을 띄운다. `shares`가 있으면 듣기 소켓마다 그 몫으로 그룹을 만들고,
+// 스레드 하나, 리슨 소켓 둘로 런타임을 띄운다. `shares`가 있으면 리슨 소켓마다 그 몫으로 그룹을 만들고,
 // 없으면 그룹을 만들지 않아 모든 연결이 기본 그룹에 든다. 호출 하나가 붙드는 시간은 어느 연결이나 같다.
 fn start(shares: Option<[u32; 2]>, work: Duration) -> Fixture {
     start_with(shares, [work; 2])
 }
 
-// `start`와 같되, 호출 하나가 붙드는 시간을 듣기 소켓마다 따로 준다.
+// `start`와 같되, 호출 하나가 붙드는 시간을 리슨 소켓마다 따로 준다.
 fn start_with(shares: Option<[u32; 2]>, work: [Duration; 2]) -> Fixture {
     let calls = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
     let accepted = Arc::new(AtomicUsize::new(0));
@@ -164,7 +164,7 @@ fn start_with(shares: Option<[u32; 2]>, work: [Duration; 2]) -> Fixture {
 }
 
 impl Fixture {
-    // `listener`번 듣기 소켓에 연결을 `count`개 맺고, 연결마다 읽을 것을 미리 보내 둔다.
+    // `listener`번 리슨 소켓에 연결을 `count`개 맺고, 연결마다 읽을 것을 미리 보내 둔다.
     fn load(&mut self, listener: usize, count: usize) {
         let addr = self.runtime.local_addrs()[listener];
         for _ in 0..count {
@@ -174,7 +174,7 @@ impl Fixture {
         }
     }
 
-    // 맺은 연결을 서버가 모두 받고, 두 듣기 소켓의 연결이 모두 불리기 시작할 때까지 기다린다.
+    // 맺은 연결을 서버가 모두 수락하고, 두 리슨 소켓의 연결이 모두 불리기 시작할 때까지 기다린다.
     fn wait_until_busy(&self) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -187,7 +187,7 @@ impl Fixture {
         }
     }
 
-    // `window` 동안 듣기 소켓별로 연결들이 불린 횟수.
+    // `window` 동안 리슨 소켓별로 연결들이 불린 횟수.
     fn calls_during(&self, window: Duration) -> [f64; 2] {
         let read = || [0, 1].map(|at| self.calls[at].load(Relaxed));
         let before = read();
@@ -196,7 +196,7 @@ impl Fixture {
         [0, 1].map(|at| (after[at] - before[at]) as f64)
     }
 
-    // `window` 동안 1번 듣기 소켓의 연결들이 불린 횟수가 전체에서 차지한 비율.
+    // `window` 동안 1번 리슨 소켓의 연결들이 불린 횟수가 전체에서 차지한 비율.
     fn fraction_of_second(&self, window: Duration) -> f64 {
         let [first, second] = self.calls_during(window);
         second / (first + second)
@@ -287,7 +287,7 @@ fn group_alone_uses_the_whole_thread() {
     let before = fixture.calls[1].load(Relaxed);
     thread::sleep(WINDOW);
     let calls = fixture.calls[1].load(Relaxed) - before;
-    // 쉬지 않고 불렸다면 600밀리초에 3000번이다. 몫대로만 불렸다면(101분의 1) 30번이다. 다른 시험과
+    // 쉬지 않고 불렸다면 600밀리초에 3000번이다. 몫대로만 불렸다면(101분의 1) 30번이다. 다른 테스트와
     // CPU를 나눠 쓰는 느린 CI를 감안해 300번을 본다.
     assert!(calls >= 300, "called {calls} times");
     fixture.stop();
@@ -327,9 +327,9 @@ fn median(mut delays: Vec<Duration>) -> Duration {
 
 #[test]
 fn timer_and_message_are_not_held_up_by_saturated_groups() {
-    // 두 그룹에 연결 서른 개씩, 호출 하나가 2밀리초를 붙든다. 줄 선 일을 다 돌리고 나서야 타이머와
-    // 메시지를 살핀다면 한 바퀴가 120밀리초다. 조각이 0.5밀리초이므로 돌고 있던 호출 하나(2밀리초)만
-    // 기다리면 된다. 다른 시험과 CPU를 나눠 쓰는 느린 CI를 감안해 한 바퀴의 절반을 본다.
+    // 두 그룹에 연결 서른 개씩, 호출 하나가 2밀리초를 붙든다. 큐에 들어간 일을 다 돌리고 나서야 타이머와
+    // 메시지를 살핀다면 한 주기가 120밀리초다. 조각이 0.5밀리초이므로 돌고 있던 호출 하나(2밀리초)만
+    // 기다리면 된다. 다른 테스트와 CPU를 나눠 쓰는 느린 CI를 감안해 한 주기의 절반을 본다.
     const EACH: usize = 30;
     const HEAVY: Duration = Duration::from_millis(2);
     const LATE: Duration = Duration::from_millis(60);
@@ -366,8 +366,8 @@ fn timer_and_message_are_not_held_up_by_saturated_groups() {
 
 #[test]
 fn stop_is_not_held_up_by_saturated_groups() {
-    // 두 그룹에 연결 서른 개씩, 호출 하나가 10밀리초를 붙든다. 줄 선 일을 다 돌리고 나서야 멈춤 표시를
-    // 본다면 한 바퀴가 600밀리초여서, 멈추라고 한 때부터 평균 300밀리초가 걸린다. 조각이 0.5밀리초이므로
+    // 두 그룹에 연결 서른 개씩, 호출 하나가 10밀리초를 붙든다. 큐에 들어간 일을 다 돌리고 나서야 멈춤 표시를
+    // 본다면 한 주기가 600밀리초여서, 멈추라고 한 때부터 평균 300밀리초가 걸린다. 조각이 0.5밀리초이므로
     // 돌고 있던 호출 하나(10밀리초)만 기다리면 된다. 세 번 모두 150밀리초 안이어야 한다.
     const EACH: usize = 30;
     const HEAVY: Duration = Duration::from_millis(10);
@@ -388,8 +388,8 @@ fn stop_is_not_held_up_by_saturated_groups() {
 
 #[test]
 fn new_connections_are_accepted_while_groups_are_saturated() {
-    // 두 그룹에 연결 서른 개씩, 호출 하나가 4밀리초를 붙든다. 듣기 소켓은 기본 그룹에 있고, 기본 그룹에는
-    // 다른 일이 없다. 줄 선 일을 다 돌리고 나서야 새 연결을 본다면 한 바퀴가 240밀리초다.
+    // 두 그룹에 연결 서른 개씩, 호출 하나가 4밀리초를 붙든다. 리슨 소켓은 기본 그룹에 있고, 기본 그룹에는
+    // 다른 일이 없다. 큐에 들어간 일을 다 돌리고 나서야 새 연결을 본다면 한 주기가 240밀리초다.
     const EACH: usize = 30;
     const HEAVY: Duration = Duration::from_millis(4);
     const LATE: Duration = Duration::from_millis(60);
@@ -403,7 +403,7 @@ fn new_connections_are_accepted_while_groups_are_saturated() {
     for _ in 0..9 {
         let before = fixture.accepted.load(Relaxed);
         let asked = Instant::now();
-        // 보내는 것이 없으므로 이 연결은 받아진 뒤에 일하지 않는다.
+        // 보내는 것이 없으므로 이 연결은 수락된 뒤에 일하지 않는다.
         let client = common::connect(addr);
         while fixture.accepted.load(Relaxed) == before {
             assert!(
@@ -460,7 +460,7 @@ fn groups_are_created_changed_and_removed() {
             "removed the default group",
         );
 
-        // 소스가 등록돼 있는 그룹은 없앨 수 없다. 등록을 풀면 없앨 수 있다.
+        // 소스가 등록돼 있는 그룹은 없앨 수 없다. 등록을 해제하면 없앨 수 있다.
         let mut socket = UdpSocket::bind("127.0.0.1:0".parse().unwrap()).unwrap();
         let id = cx
             .register_in(group, &mut socket, Interest::READABLE)
@@ -469,7 +469,7 @@ fn groups_are_created_changed_and_removed() {
             kind(cx.remove_group(group)) == Err(ErrorKind::ResourceBusy),
             "removed a group that has a source",
         );
-        // 줄 선 차례가 있는 채로 등록을 풀고 그룹을 없앤다. 그 차례는 오지 않는다(오면 연결 표에 없는
+        // 큐에 들어간 차례가 있는 채로 등록을 해제하고 그룹을 없앤다. 그 차례는 오지 않는다(오면 연결 표에 없는
         // 번호라서 패닉한다).
         cx.request_turn(id);
         cx.deregister(id, &mut socket).unwrap();

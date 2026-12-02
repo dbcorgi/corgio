@@ -1,7 +1,7 @@
 //! 평문으로 시작한 연결을 TLS로 넘기기(이미 읽어 버린 TLS 바이트를 `prefix`로 넘긴다)와, TLS 스트림을
 //! 소켓과 세션으로 나누기.
 //!
-//! 서버는 연결을 받으면 평문으로 `HELLO\n`을 보낸다. 클라이언트가 `STARTTLS\n`을 보내면 그 뒤로는
+//! 서버는 연결을 수락하면 평문으로 `HELLO\n`을 보낸다. 클라이언트가 `STARTTLS\n`을 보내면 그 뒤로는
 //! TLS다. 클라이언트는 `STARTTLS\n`과 TLS의 첫 메시지를 한 번의 쓰기로 보내므로, 서버는 둘을 한 번에
 //! 읽는다.
 
@@ -45,9 +45,9 @@ enum Conn {
 
 // 연결을 한 걸음 나아가게 한 결과.
 enum Step {
-    // 소켓의 다음 소식을 기다린다.
+    // 소켓의 다음 이벤트를 기다린다.
     Keep(Conn),
-    // 끝났다. 소켓의 등록을 풀고 버린다.
+    // 끝났다. 소켓의 등록을 해제하고 버린다.
     Close(TcpStream),
 }
 
@@ -92,7 +92,7 @@ impl Starter {
         };
         if !established {
             // TLS로 넘어간 바로 그 호출에서도 여기로 온다. 첫 메시지를 prefix로 다 받았다면 그 답을
-            // 보내야 하는데, 소켓에는 새 소식이 오지 않는다.
+            // 보내야 하는데, 소켓에는 새 이벤트가 오지 않는다.
             match tls.handshake() {
                 Ok(true) => {}
                 Ok(false) => {
@@ -133,7 +133,7 @@ impl Starter {
                     let _ = tls.close_write();
                     return Step::Close(tls.into_parts().0);
                 }
-                // 시험의 메시지는 작아서 한 번에 다 받아진다.
+                // 테스트의 메시지는 작아서 한 번에 다 받아진다.
                 Ok(n) => assert_eq!(tls.write(&buf[..n]).unwrap(), n),
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     let established = true;
@@ -167,8 +167,8 @@ impl Handler for Starter {
         mut stream: TcpStream,
         _peer: SocketAddr,
     ) {
-        // 소켓은 평문일 때 등록하고, TLS로 넘어간 뒤에도 그 등록을 그대로 쓴다. 이 시험이 주고받는 것은
-        // 작아서 쓰기가 막히지 않으므로 읽기 소식만 받는다. 그래서 소식이 올 때마다 읽어 봐도 된다.
+        // 소켓은 평문일 때 등록하고, TLS로 넘어간 뒤에도 그 등록을 그대로 쓴다. 이 테스트가 주고받는 것은
+        // 작아서 쓰기가 막히지 않으므로 읽기 이벤트만 받는다. 그래서 이벤트가 올 때마다 읽어 봐도 된다.
         let id = cx.register(&mut stream, Interest::READABLE).unwrap();
         assert_eq!(stream.write(GREETING).unwrap(), GREETING.len());
         let line = Vec::new();

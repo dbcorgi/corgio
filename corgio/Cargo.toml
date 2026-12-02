@@ -26,6 +26,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 libc = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]
-# src/net.rs의 시험이 손으로 적은 WSA 오류 번호를 견주고, tests/placement.rs가 스레드의 CPU 고정을
+# src/net.rs의 테스트가 손으로 적은 WSA 오류 번호를 견주고, tests/placement.rs가 스레드의 CPU 고정을
 # GetThreadGroupAffinity로 확인하는 데 쓴다. mio가 쓰는 것과 같은 버전이다.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_SystemInformation", "Win32_System_Threading"] }

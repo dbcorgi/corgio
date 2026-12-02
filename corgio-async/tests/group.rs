@@ -44,7 +44,7 @@ async fn busy(stream: TcpStream, listener: usize, counters: Arc<Counters>) {
     }
 }
 
-// `listener`번 리슨 소켓의 연결을 받아 연결마다 태스크를 만든다. 만든 태스크는 이 태스크의 그룹에 든다.
+// `listener`번 리슨 소켓의 연결을 수락해 연결마다 태스크를 만든다. 만든 태스크는 이 태스크의 그룹에 든다.
 async fn serve(listener: usize, counters: Arc<Counters>) {
     loop {
         let (stream, _peer) = accept(listener).await.unwrap();

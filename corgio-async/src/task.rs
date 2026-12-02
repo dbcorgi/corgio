@@ -1,6 +1,6 @@
-//! 태스크: 만들기([`spawn`], [`spawn_in`]), 깨우개, 그리고 결과를 받는 [`JoinHandle`].
+//! 태스크: 만들기([`spawn`], [`spawn_in`]), waker, 그리고 결과를 받는 [`JoinHandle`].
 //!
-//! 태스크의 future와 결과는 그것을 만든 스레드를 떠나지 않는다. 다른 스레드로 갈 수 있는 것은 깨우개
+//! 태스크의 future와 결과는 그것을 만든 스레드를 떠나지 않는다. 다른 스레드로 갈 수 있는 것은 waker
 //! ([`TaskWaker`])뿐이고, 거기에는 태스크의 번호와 주인 스레드만 들어 있다.
 
 use crate::executor::{self, Shared, Wakeup};
@@ -25,7 +25,7 @@ pub(crate) type TaskFuture = Pin<Box<dyn Future<Output = ()>>>;
 pub(crate) struct Task {
     /// 사용자의 future를 감싼 것. 끝나면 결과를 [`JoinHandle`]과 함께 쓰는 상태에 적는다.
     pub(crate) future: TaskFuture,
-    /// `wake`로 만든 깨우개. poll할 때마다 새로 만들지 않도록 여기 둔다.
+    /// `wake`로 만든 waker. poll할 때마다 새로 만들지 않도록 여기 둔다.
     pub(crate) waker: Waker,
     pub(crate) wake: Arc<TaskWaker>,
     /// 결과를 받는 쪽. 태스크가 패닉하거나 중단됐을 때 실행기가 여기에 알린다.
@@ -40,15 +40,15 @@ pub(crate) struct Entry {
     pub(crate) aborted: bool,
 }
 
-/// 태스크의 깨우개. `Arc`에 담겨 [`Waker`]가 되므로 어느 스레드로든 갈 수 있다.
+/// 태스크의 waker. `Arc`에 담겨 [`Waker`]가 되므로 어느 스레드로든 갈 수 있다.
 pub(crate) struct TaskWaker {
     key: Key,
     group: u32,
     /// 주인 실행기의 번호와 그 실행기가 도는 스레드의 번호.
     executor: u64,
     thread: usize,
-    /// 이미 깨워져 실행 줄에 서 있거나 서러 가는 중이다. 실행기가 poll 직전에 내린다. 그래서 깨움이
-    /// 몇 번 겹쳐도 태스크는 줄에 한 번만 선다.
+    /// 이미 깨워져 실행 큐에 들어 있거나 들어가는 중이다. 실행기가 poll 직전에 내린다. 그래서 깨움이
+    /// 몇 번 겹쳐도 태스크는 큐에 한 번만 들어간다.
     queued: AtomicBool,
     remote: Handle<Wakeup>,
 }
@@ -71,7 +71,7 @@ impl TaskWaker {
         }
     }
 
-    /// 실행기가 태스크를 poll하기 직전에 부른다. 이 뒤의 깨움은 태스크를 다시 줄 세운다.
+    /// 실행기가 태스크를 poll하기 직전에 부른다. 이 뒤의 깨움은 태스크를 다시 큐에 넣는다.
     pub(crate) fn unqueue(&self) {
         self.queued.store(false, Ordering::Release);
     }
@@ -86,7 +86,7 @@ impl Wake for TaskWaker {
         if self.queued.swap(true, Ordering::AcqRel) {
             return;
         }
-        // 주인 스레드에서 깨우면 실행 줄에 바로 넣는다. 다른 스레드(다른 런타임의 스레드도 여기에
+        // 주인 스레드에서 깨우면 실행 큐에 바로 넣는다. 다른 스레드(다른 런타임의 스레드도 여기에
         // 든다)에서는 주인 스레드에 메시지로 보낸다. 주인 스레드가 이미 끝났으면 깨울 것도 없다.
         if !executor::schedule_local(self.executor, self.group, self.key) {
             let _ = self.remote.send(self.thread, Wakeup(self.key));
@@ -94,10 +94,10 @@ impl Wake for TaskWaker {
     }
 }
 
-/// 기다리는 태스크의 깨우개를 `slot`에 맡긴다. 앞서 맡긴 깨우개가 다른 태스크의 것이면 대체한다.
+/// 기다리는 태스크의 waker를 `slot`에 맡긴다. 앞서 맡긴 waker가 다른 태스크의 것이면 대체한다.
 ///
-/// 같은 태스크가 다시 기다리는 것이면(기다리던 future를 다시 poll한 경우) 맡겨 둔 깨우개를 그대로
-/// 둔다. 깨우개를 복제하고 버리는 데 드는 원자 연산을 아낀다.
+/// 같은 태스크가 다시 기다리는 것이면(기다리던 future를 다시 poll한 경우) 맡겨 둔 waker를 그대로
+/// 둔다. waker를 복제하고 버리는 데 드는 원자 연산을 아낀다.
 pub(crate) fn park(slot: &Cell<Option<Waker>>, waker: &Waker) {
     let parked = match slot.take() {
         Some(parked) if parked.will_wake(waker) => parked,
@@ -106,11 +106,11 @@ pub(crate) fn park(slot: &Cell<Option<Waker>>, waker: &Waker) {
     slot.set(Some(parked));
 }
 
-/// 태스크가 값을 내지 못하고 끝난 까닭: 패닉했거나([`is_panic`](JoinError::is_panic)),
+/// 태스크가 값을 내지 못하고 끝난 이유: 패닉했거나([`is_panic`](JoinError::is_panic)),
 /// [`JoinHandle::abort`]로 중단됐다([`is_aborted`](JoinError::is_aborted)).
 ///
 /// `Send`이고 `Sync`인 [`Error`]라서 `?`로 다른 오류 타입(`Box<dyn Error + Send + Sync>`,
-/// [`std::io::Error::other`])에 실을 수 있다.
+/// `std::io::Error::other`)에 실을 수 있다.
 pub struct JoinError {
     cause: Cause,
 }
@@ -190,7 +190,7 @@ impl fmt::Display for JoinError {
 impl Error for JoinError {}
 
 enum Stage<T> {
-    /// 아직 돌고 있다. 결과를 기다리는 태스크의 깨우개가 있을 수 있다.
+    /// 아직 돌고 있다. 결과를 기다리는 태스크의 waker가 있을 수 있다.
     Running(Option<Waker>),
     Finished(Result<T, JoinError>),
     /// [`JoinHandle`]이 결과를 가져갔다.
@@ -264,7 +264,7 @@ where
 /// 태스크를 만들어 지금 도는 태스크와 같은 그룹에 넣는다. 태스크 밖(스레드의 시작 함수 안)에서
 /// 부르면 기본 그룹에 넣는다.
 ///
-/// 태스크는 이 호출 안에서 돌지 않고 실행 줄에 선다. 만든 스레드에서만 돌고 다른 스레드로 옮겨지지
+/// 태스크는 이 호출 안에서 돌지 않고 실행 큐에 들어간다. 만든 스레드에서만 돌고 다른 스레드로 옮겨지지
 /// 않으므로 future는 `Send`가 아니어도 된다.
 ///
 /// 돌려받은 [`JoinHandle`]을 버려도 태스크는 계속 돈다.

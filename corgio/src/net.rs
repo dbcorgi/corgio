@@ -1,4 +1,4 @@
-//! 듣기 소켓: 연결을 받아 스레드에 나눠 준다.
+//! 리슨 소켓: 연결을 수락해 스레드에 나눠 준다.
 
 use crate::handle::Mail;
 use crate::handler::{Context, Handler};
@@ -12,16 +12,16 @@ use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-// 듣기 소켓이 한 차례에 받는 연결 수의 상한. 연결이 몰려와도 같은 스레드의 다른 일이 굶지 않게 한다.
+// 리슨 소켓이 한 차례에 수락하는 연결 수의 상한. 연결이 몰려와도 같은 스레드의 다른 일이 밀리지 않게 한다.
 const ACCEPT_BATCH: usize = 64;
 
-// 연결 하나에 그치지 않는 오류(파일 디스크립터 부족 등)로 받기에 실패한 뒤 다시 받아 보기까지 쉬는 시간.
-// 곧바로 다시 받으면 같은 오류로 헛돌고, 다음 준비 소식만 기다리면 새 연결이 오지 않는 한 대기열의
-// 연결이 영영 남는다(에지 트리거). nginx가 EMFILE/ENFILE에서 받기를 끄고 다시 켜기까지 쓰는
+// 연결 하나에 그치지 않는 오류(파일 디스크립터 부족 등)로 수락에 실패한 뒤 다시 수락해 보기까지 쉬는 시간.
+// 곧바로 다시 수락하면 같은 오류로 헛돌고, 다음 준비 이벤트만 기다리면 새 연결이 오지 않는 한 대기열의
+// 연결이 영영 남는다(에지 트리거). nginx가 EMFILE/ENFILE에서 수락을 끄고 다시 켜기까지 쓰는
 // accept_mutex_delay의 기본값(500ms, ngx_event_accept.c)과 같은 값이다.
 const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
-/// `listener`번 듣기 소켓을 맡을 스레드. 듣기 소켓이 여럿이면 스레드에 돌아가며 놓인다.
+/// `listener`번 리슨 소켓을 맡을 스레드. 리슨 소켓이 여럿이면 스레드에 돌아가며 놓인다.
 pub(crate) fn home(listener: usize, threads: usize) -> usize {
     listener % threads
 }
@@ -31,15 +31,15 @@ fn assign(sequence: usize, threads: usize) -> usize {
     sequence % threads
 }
 
-/// 받으려던 연결 하나에 그치는 accept 오류의 errno.
+/// 수락하려던 연결 하나에 그치는 accept 오류의 errno.
 ///
-/// 리눅스의 accept(2)는 받으려던 연결에 걸려 있던 네트워크 오류를 accept의 오류로 돌려주며, 이런 오류는
-/// EAGAIN처럼 보고 다시 받으라고 한다: ENETDOWN, EPROTO, ENOPROTOOPT, EHOSTDOWN, ENONET, EHOSTUNREACH,
-/// EOPNOTSUPP, ENETUNREACH. 여기에 받기 전에 상대가 끊은 연결(ECONNABORTED)과 방화벽이 막은 연결(EPERM)을
+/// Linux의 accept(2)는 수락하려던 연결에 걸려 있던 네트워크 오류를 accept의 오류로 돌려주며, 이런 오류는
+/// EAGAIN처럼 보고 다시 수락하라고 한다: ENETDOWN, EPROTO, ENOPROTOOPT, EHOSTDOWN, ENONET, EHOSTUNREACH,
+/// EOPNOTSUPP, ENETUNREACH. 여기에 수락하기 전에 상대가 끊은 연결(ECONNABORTED)과 방화벽이 막은 연결(EPERM)을
 /// 더한다. ECONNRESET과 ECONNREFUSED는 accept(2)에 적혀 있지 않지만, 나온다면 연결 하나의 일이라
-/// 듣기 소켓을 쉬게 하면 안 되므로 조심하는 뜻에서 함께 둔다(hyper도 그렇게 한다). 표준 라이브러리는
+/// 리슨 소켓을 쉬게 하면 안 되므로 조심하는 뜻에서 함께 둔다(hyper도 그렇게 한다). 표준 라이브러리는
 /// 이 가운데 여럿을 따로 구분하지 않으므로 errno로 가른다. 번호는 OS마다 달라서 대상 OS별로 적었고,
-/// `libc`의 값과 같은지는 시험이 확인한다.
+/// `libc`의 값과 같은지는 테스트가 확인한다.
 #[cfg(target_os = "linux")]
 mod errno {
     /// 허용되지 않은 동작. 방화벽 규칙이 연결을 막았다.
@@ -56,7 +56,7 @@ mod errno {
     pub(super) const ENETDOWN: i32 = 100;
     /// 네트워크에 닿을 수 없다.
     pub(super) const ENETUNREACH: i32 = 101;
-    /// 받기 전에 연결이 끊겼다.
+    /// 수락하기 전에 연결이 끊겼다.
     pub(super) const ECONNABORTED: i32 = 103;
     /// 상대가 연결을 리셋했다. accept(2)에는 없지만 조심하는 뜻에서 둔다.
     pub(super) const ECONNRESET: i32 = 104;
@@ -83,7 +83,7 @@ mod errno {
     ];
 }
 
-/// 맥에는 ENONET이 없다. 나머지는 리눅스와 같은 오류이고 번호만 다르다.
+/// macOS에는 ENONET이 없다. 나머지는 Linux와 같은 오류이고 번호만 다르다.
 #[cfg(target_os = "macos")]
 mod errno {
     /// 허용되지 않은 동작.
@@ -94,7 +94,7 @@ mod errno {
     pub(super) const ENETDOWN: i32 = 50;
     /// 네트워크에 닿을 수 없다.
     pub(super) const ENETUNREACH: i32 = 51;
-    /// 받기 전에 연결이 끊겼다.
+    /// 수락하기 전에 연결이 끊겼다.
     pub(super) const ECONNABORTED: i32 = 53;
     /// 상대가 연결을 리셋했다. accept(2)에는 없지만 조심하는 뜻에서 둔다.
     pub(super) const ECONNRESET: i32 = 54;
@@ -124,18 +124,18 @@ mod errno {
     ];
 }
 
-/// 윈도우의 accept는 리눅스와 달리 받으려던 연결에 걸려 있던 네트워크 오류를 돌려주지 않는다.
+/// Windows의 accept는 Linux와 달리 수락하려던 연결에 걸려 있던 네트워크 오류를 돌려주지 않는다.
 /// 마이크로소프트의 accept 문서에 적힌 오류 가운데 연결 하나에 그치는 것은 WSAECONNRESET("An incoming
 /// connection was indicated, but was subsequently terminated by the remote peer prior to accepting the
-/// call") 하나다. WSAECONNABORTED와 WSAECONNREFUSED는 그 문서에 없지만, 유닉스 쪽과 같은 까닭으로
+/// call") 하나다. WSAECONNABORTED와 WSAECONNREFUSED는 그 문서에 없지만, 유닉스 쪽과 같은 이유로
 /// 조심하는 뜻에서 함께 둔다. 같은 문서의 WSAENETDOWN("The network subsystem has failed"), WSAEMFILE,
-/// WSAENOBUFS는 연결 하나의 일이 아니므로 여기에 없고, 쉬었다가 다시 받는다. 번호가
-/// `windows-sys`의 값과 같은지는 시험이 확인한다.
+/// WSAENOBUFS는 연결 하나의 일이 아니므로 여기에 없고, 쉬었다가 다시 수락한다. 번호가
+/// `windows-sys`의 값과 같은지는 테스트가 확인한다.
 #[cfg(windows)]
 mod errno {
-    /// 받기 전에 연결이 끊겼다. accept 문서에는 없지만 조심하는 뜻에서 둔다.
+    /// 수락하기 전에 연결이 끊겼다. accept 문서에는 없지만 조심하는 뜻에서 둔다.
     pub(super) const WSAECONNABORTED: i32 = 10053;
-    /// 받기 전에 상대가 연결을 끊었다.
+    /// 수락하기 전에 상대가 연결을 끊었다.
     pub(super) const WSAECONNRESET: i32 = 10054;
     /// 연결이 거절됐다. accept 문서에는 없지만 조심하는 뜻에서 둔다.
     pub(super) const WSAECONNREFUSED: i32 = 10061;
@@ -143,15 +143,15 @@ mod errno {
     pub(super) const PER_CONNECTION: &[i32] = &[WSAECONNABORTED, WSAECONNRESET, WSAECONNREFUSED];
 }
 
-/// 그 밖의 유닉스는 번호를 확인하지 않았다. 모든 오류를 "쉬었다가 다시 받는" 쪽으로 다루므로 받기가
+/// 그 밖의 유닉스는 번호를 확인하지 않았다. 모든 오류를 "쉬었다가 다시 수락하는" 쪽으로 다루므로 수락이
 /// 멈추지는 않는다.
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod errno {
     pub(super) const PER_CONNECTION: &[i32] = &[];
 }
 
-/// accept가 낸 오류가 받으려던 연결 하나에 그치는 것인가. 그렇다면 그 연결만 건너뛰고 곧바로 다음
-/// 연결을 받는다. 아니면(파일 디스크립터나 메모리가 모자란 경우 등) 쉬었다가 다시 받는다.
+/// accept가 낸 오류가 수락하려던 연결 하나에 그치는 것인가. 그렇다면 그 연결만 건너뛰고 곧바로 다음
+/// 연결을 수락한다. 아니면(파일 디스크립터나 메모리가 모자란 경우 등) 쉬었다가 다시 수락한다.
 fn is_per_connection(error: &io::Error) -> bool {
     error
         .raw_os_error()
@@ -162,12 +162,12 @@ pub(crate) struct Listener {
     // Builder::listen을 부른 순서.
     index: usize,
     inner: TcpListener,
-    // 받기에 실패한 뒤 걸어 둔 재시도 타이머. 이 타이머가 걸려 있는 동안에는 받지 않는다.
+    // 수락에 실패한 뒤 걸어 둔 재시도 타이머. 이 타이머가 걸려 있는 동안에는 수락하지 않는다.
     retry: Option<TimerId>,
 }
 
 impl Listener {
-    /// 주소에 묶어 듣기 시작한다. 소켓은 논블로킹이다.
+    /// 주소에 묶어 리슨하기 시작한다. 소켓은 논블로킹이다.
     pub(crate) fn bind(index: usize, addr: SocketAddr) -> io::Result<Listener> {
         Ok(Listener {
             index,
@@ -188,19 +188,19 @@ impl Listener {
         registry.register(&mut self.inner, id.token(), Interest::READABLE)
     }
 
-    /// 듣기 소켓의 한 차례. 받을 연결이 없을 때까지(WouldBlock) 받되, 상한만큼 받았으면 다음 차례를
-    /// 청하고 물러난다. 받은 연결은 맡을 스레드를 정해, 이 스레드 것이면 바로 핸들러에 주고 아니면
-    /// 그 스레드의 우편함에 넣는다.
+    /// 리슨 소켓의 한 차례. 수락할 연결이 없을 때까지(WouldBlock) 수락하되, 상한만큼 수락했으면 다음 차례를
+    /// 요청하고 물러난다. 수락한 연결은 맡을 스레드를 정해, 이 스레드 것이면 바로 핸들러에 주고 아니면
+    /// 그 스레드의 메시지 큐에 넣는다.
     ///
-    /// 연결 하나에 그치지 않는 오류가 나면 핸들러에 알리고, 재시도 타이머를 걸어 그때까지 받기를 쉰다.
-    /// 타이머가 울리면 이 듣기 소켓에 차례가 와서 다시 받는다.
+    /// 연결 하나에 그치지 않는 오류가 나면 핸들러에 알리고, 재시도 타이머를 걸어 그때까지 수락을 쉰다.
+    /// 타이머가 울리면 이 리슨 소켓에 차례가 와서 다시 수락한다.
     pub(crate) fn turn<H: Handler>(
         &mut self,
         id: Id,
         handler: &mut H,
         cx: &mut Context<'_, H::Message>,
     ) {
-        // 쉬는 중에 온 준비 소식이다. 대기열의 연결은 재시도 타이머가 울리면 받는다.
+        // 쉬는 중에 온 준비 이벤트다. 대기열의 연결은 재시도 타이머가 울리면 수락한다.
         if self
             .retry
             .is_some_and(|retry| cx.timers.owner(retry).is_some())
@@ -310,7 +310,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn errors_of_one_connection_do_not_pause_accepting() {
-        // 받기 전에 상대가 끊은 연결, 방화벽이 막은 연결, 리눅스가 accept로 돌려주는 그 연결의 네트워크 오류.
+        // 수락하기 전에 상대가 끊은 연결, 방화벽이 막은 연결, Linux가 accept로 돌려주는 그 연결의 네트워크 오류.
         for code in [
             libc::ECONNABORTED,
             libc::ECONNRESET,
@@ -336,7 +336,7 @@ mod tests {
     fn errors_of_one_connection_do_not_pause_accepting() {
         use windows_sys::Win32::Networking::WinSock;
 
-        // 받기 전에 상대가 끊은 연결.
+        // 수락하기 전에 상대가 끊은 연결.
         for code in [
             WinSock::WSAECONNRESET,
             WinSock::WSAECONNABORTED,
@@ -355,7 +355,7 @@ mod tests {
             let error = io::Error::from_raw_os_error(code);
             assert!(!is_per_connection(&error), "{error}");
         }
-        // 그 밖의 오류와 errno가 없는 오류도 쉬었다가 다시 받는다. EACCES는 EPERM과 같은 종류
+        // 그 밖의 오류와 errno가 없는 오류도 쉬었다가 다시 수락한다. EACCES는 EPERM과 같은 종류
         // (PermissionDenied)로 보이지만 연결 하나의 일이 아니다.
         for error in [
             io::Error::from_raw_os_error(libc::EACCES),
@@ -381,7 +381,7 @@ mod tests {
             let error = io::Error::from_raw_os_error(code);
             assert!(!is_per_connection(&error), "{error}");
         }
-        // 그 밖의 오류와 OS 오류 번호가 없는 오류도 쉬었다가 다시 받는다.
+        // 그 밖의 오류와 OS 오류 번호가 없는 오류도 쉬었다가 다시 수락한다.
         for error in [
             io::Error::from_raw_os_error(WinSock::WSAEACCES),
             io::Error::from_raw_os_error(WinSock::WSAEINVAL),
