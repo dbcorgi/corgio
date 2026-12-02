@@ -30,10 +30,17 @@ fn multi_megabyte_payload_is_intact_in_both_directions() {
             Some(versions[0].version)
         );
         assert!(server.stats.yields.load(Relaxed) > 0);
+        // 쓰기가 막혔는지는 윈도우에서 보지 않는다. 이 시험은 소켓의 보내는 버퍼를 줄여 쓰기가 막히게
+        // 하는데, 윈도우의 논블로킹 쓰기는 줄인 버퍼보다 훨씬 많이 받아 준다(읽지 않는 상대에게도 버퍼의
+        // 열 배를 한 번에 받는다). 그래서 서로 쉬지 않고 읽는 두 런타임 사이에서는 쓰기가 한 번도 막히지
+        // 않고 끝날 때가 있다. 윈도우에서 쓰기가 막히는 경우는 읽지 않는 상대와 주고받는 `server`와
+        // `client`의 같은 이름 시험, 그리고 `direct`가 본다.
+        #[cfg(not(windows))]
         assert!(server.stats.blocked_writes.load(Relaxed) > 0);
         server.stop();
     }
     assert!(client.yields.load(Relaxed) > 0);
+    #[cfg(not(windows))]
     assert!(client.blocked_writes.load(Relaxed) > 0);
     client.stop();
 }

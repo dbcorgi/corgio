@@ -70,7 +70,7 @@ impl<M> Handle<M> {
     /// # Panics
     ///
     /// `thread`가 [`threads`](Handle::threads) 이상이면 패닉한다. 스레드를 깨우지 못했을 때도 패닉한다
-    /// (깨우개의 파일 디스크립터가 망가진 경우뿐이다).
+    /// (깨우개가 쓰는 OS 자원이 망가진 경우뿐이다).
     pub fn send(&self, thread: usize, message: M) -> Result<(), SendError<M>> {
         // 돌아오는 우편은 방금 넣으려던 그 메시지다.
         if let Err(Mail::Message(message)) = self.post(thread, Mail::Message(message)) {
@@ -95,7 +95,7 @@ impl<M> Handle<M> {
     ///
     /// # Panics
     ///
-    /// 스레드를 깨우지 못하면 패닉한다(깨우개의 파일 디스크립터가 망가진 경우뿐이다).
+    /// 스레드를 깨우지 못하면 패닉한다(깨우개가 쓰는 OS 자원이 망가진 경우뿐이다).
     pub fn stop(&self) {
         if !self.shared.stopped.swap(true, Ordering::Release) {
             for thread in 0..self.threads() {
@@ -124,8 +124,9 @@ impl<M> Handle<M> {
     }
 
     fn wake(&self, thread: usize) {
-        // 깨우개는 eventfd에 쓰거나 kqueue 사용자 이벤트를 켜는 일이라, 실패는 fd가 망가졌다는 뜻이다.
-        // 넘어가면 그 스레드가 영영 깨지 않을 수 있으므로 여기서 드러낸다.
+        // 깨우개는 eventfd에 쓰거나, kqueue 사용자 이벤트를 켜거나, 윈도우의 완료 포트에 완료 하나를 넣는
+        // 일이라, 실패는 그 fd나 핸들이 망가졌다는 뜻이다. 넘어가면 그 스레드가 영영 깨지 않을 수
+        // 있으므로 여기서 드러낸다.
         self.shared.remotes[thread]
             .waker
             .wake()

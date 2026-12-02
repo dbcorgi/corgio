@@ -11,6 +11,11 @@ categories = ["asynchronous", "network-programming"]
 [dependencies]
 mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net"] }
 
-[dev-dependencies]
-# tests/accept_retry.rs가 파일 디스크립터 한도를 낮추는 데 쓴다.
+[target.'cfg(unix)'.dev-dependencies]
+# src/net.rs의 시험이 손으로 적은 errno를 견주고, tests/accept_retry.rs가 파일 디스크립터 한도를
+# 낮추고, tests/signal.rs가 스레드에 신호를 보내는 데 쓴다.
 libc = "0.2"
+
+[target.'cfg(windows)'.dev-dependencies]
+# src/net.rs의 시험이 손으로 적은 WSA 오류 번호를 견주는 데 쓴다. mio가 쓰는 것과 같은 버전이다.
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }

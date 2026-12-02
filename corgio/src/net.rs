@@ -2,13 +2,14 @@
 
 use crate::handle::Mail;
 use crate::handler::{Context, Handler};
+use crate::raw::sealed::{Sealed, Token};
+use crate::raw::RawSource;
 use crate::sources::Id;
 use crate::timers::{Owner, TimerId};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Interest, Registry};
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, RawFd};
 use std::time::{Duration, Instant};
 
 // 듣기 소켓이 한 차례에 받는 연결 수의 상한. 연결이 몰려와도 같은 스레드의 다른 일이 굶지 않게 한다.
@@ -123,9 +124,28 @@ mod errno {
     ];
 }
 
+/// 윈도우의 accept는 리눅스와 달리 받으려던 연결에 걸려 있던 네트워크 오류를 돌려주지 않는다.
+/// 마이크로소프트의 accept 문서에 적힌 오류 가운데 연결 하나에 그치는 것은 WSAECONNRESET("An incoming
+/// connection was indicated, but was subsequently terminated by the remote peer prior to accepting the
+/// call") 하나다. WSAECONNABORTED와 WSAECONNREFUSED는 그 문서에 없지만, 유닉스 쪽과 같은 까닭으로
+/// 조심하는 뜻에서 함께 둔다. 같은 문서의 WSAENETDOWN("The network subsystem has failed"), WSAEMFILE,
+/// WSAENOBUFS는 연결 하나의 일이 아니므로 여기에 없고, 쉬었다가 다시 받는다. 번호가
+/// `windows-sys`의 값과 같은지는 시험이 확인한다.
+#[cfg(windows)]
+mod errno {
+    /// 받기 전에 연결이 끊겼다. accept 문서에는 없지만 조심하는 뜻에서 둔다.
+    pub(super) const WSAECONNABORTED: i32 = 10053;
+    /// 받기 전에 상대가 연결을 끊었다.
+    pub(super) const WSAECONNRESET: i32 = 10054;
+    /// 연결이 거절됐다. accept 문서에는 없지만 조심하는 뜻에서 둔다.
+    pub(super) const WSAECONNREFUSED: i32 = 10061;
+
+    pub(super) const PER_CONNECTION: &[i32] = &[WSAECONNABORTED, WSAECONNRESET, WSAECONNREFUSED];
+}
+
 /// 그 밖의 유닉스는 번호를 확인하지 않았다. 모든 오류를 "쉬었다가 다시 받는" 쪽으로 다루므로 받기가
 /// 멈추지는 않는다.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod errno {
     pub(super) const PER_CONNECTION: &[i32] = &[];
 }
@@ -160,8 +180,8 @@ impl Listener {
         self.inner.local_addr()
     }
 
-    pub(crate) fn raw_fd(&self) -> RawFd {
-        self.inner.as_raw_fd()
+    pub(crate) fn raw(&self) -> RawSource {
+        self.inner.raw_source(Token)
     }
 
     pub(crate) fn register(&mut self, registry: &Registry, id: Id) -> io::Result<()> {
@@ -277,6 +297,18 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn errno_numbers_match_the_platform() {
+        use windows_sys::Win32::Networking::WinSock;
+
+        assert_eq!(errno::WSAECONNABORTED, WinSock::WSAECONNABORTED);
+        assert_eq!(errno::WSAECONNRESET, WinSock::WSAECONNRESET);
+        assert_eq!(errno::WSAECONNREFUSED, WinSock::WSAECONNREFUSED);
+        assert_eq!(errno::PER_CONNECTION.len(), 3);
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn errors_of_one_connection_do_not_pause_accepting() {
         // 받기 전에 상대가 끊은 연결, 방화벽이 막은 연결, 리눅스가 accept로 돌려주는 그 연결의 네트워크 오류.
         for code in [
@@ -300,6 +332,23 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
+    fn errors_of_one_connection_do_not_pause_accepting() {
+        use windows_sys::Win32::Networking::WinSock;
+
+        // 받기 전에 상대가 끊은 연결.
+        for code in [
+            WinSock::WSAECONNRESET,
+            WinSock::WSAECONNABORTED,
+            WinSock::WSAECONNREFUSED,
+        ] {
+            let error = io::Error::from_raw_os_error(code);
+            assert!(is_per_connection(&error), "{error}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
     fn resource_errors_pause_accepting() {
         // 파일 디스크립터, 버퍼, 메모리가 모자란 경우는 곧바로 다시 받아도 같은 오류다.
         for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
@@ -312,6 +361,31 @@ mod tests {
             io::Error::from_raw_os_error(libc::EACCES),
             io::Error::from_raw_os_error(libc::EINVAL),
             io::Error::from(ErrorKind::PermissionDenied),
+            io::Error::from(ErrorKind::ConnectionAborted),
+        ] {
+            assert!(!is_per_connection(&error), "{error}");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn resource_errors_pause_accepting() {
+        use windows_sys::Win32::Networking::WinSock;
+
+        // 소켓 핸들이나 버퍼가 모자란 경우와 네트워크 전체가 내려간 경우는 곧바로 다시 받아도 같은 오류다.
+        for code in [
+            WinSock::WSAEMFILE,
+            WinSock::WSAENOBUFS,
+            WinSock::WSAENETDOWN,
+        ] {
+            let error = io::Error::from_raw_os_error(code);
+            assert!(!is_per_connection(&error), "{error}");
+        }
+        // 그 밖의 오류와 OS 오류 번호가 없는 오류도 쉬었다가 다시 받는다.
+        for error in [
+            io::Error::from_raw_os_error(WinSock::WSAEACCES),
+            io::Error::from_raw_os_error(WinSock::WSAEINVAL),
+            io::Error::from(ErrorKind::ConnectionReset),
             io::Error::from(ErrorKind::ConnectionAborted),
         ] {
             assert!(!is_per_connection(&error), "{error}");

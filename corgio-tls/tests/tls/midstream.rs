@@ -167,9 +167,9 @@ impl Handler for Starter {
         mut stream: TcpStream,
         _peer: SocketAddr,
     ) {
-        // 소켓은 평문일 때 등록하고, TLS로 넘어간 뒤에도 그 등록을 그대로 쓴다.
-        let both = Interest::READABLE | Interest::WRITABLE;
-        let id = cx.register(&mut stream, both).unwrap();
+        // 소켓은 평문일 때 등록하고, TLS로 넘어간 뒤에도 그 등록을 그대로 쓴다. 이 시험이 주고받는 것은
+        // 작아서 쓰기가 막히지 않으므로 읽기 소식만 받는다. 그래서 소식이 올 때마다 읽어 봐도 된다.
+        let id = cx.register(&mut stream, Interest::READABLE).unwrap();
         assert_eq!(stream.write(GREETING).unwrap(), GREETING.len());
         let line = Vec::new();
         self.conns.insert(id, Conn::Plain { stream, line });

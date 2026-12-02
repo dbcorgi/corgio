@@ -1,6 +1,8 @@
 //! 쓰는 쪽이 구현하는 [`Handler`]와, 호출마다 빌려주는 [`Context`].
 
 use crate::handle::Handle;
+use crate::raw::sealed::Token;
+use crate::raw::{AsRawSource, RawSource};
 use crate::shares::Group;
 use crate::sources::{Id, Kind, Ready, Sources};
 use crate::timers::{Owner, TimerId, Timers};
@@ -10,7 +12,6 @@ use mio::{Interest, Registry};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, RawFd};
 use std::time::{Duration, Instant};
 
 /// 스레드 하나의 일을 맡는 쪽. 스레드마다 값이 하나씩 만들어지고, 모든 메서드는 그 스레드에서만 불린다.
@@ -26,10 +27,15 @@ use std::time::{Duration, Instant};
 ///
 /// # 에지 트리거
 ///
-/// 준비 소식은 상태가 바뀔 때 한 번만 온다. [`ready`](Handler::ready)를 받은 핸들러는 읽기나 쓰기가
+/// 준비 소식은 상태가 바뀔 때 온다(윈도우에서는 같은 상태로 다시 올 수도 있다. [`ready`](Handler::ready)의
+/// 설명을 본다). [`ready`](Handler::ready)를 받은 핸들러는 읽기나 쓰기가
 /// [`WouldBlock`](io::ErrorKind::WouldBlock)으로 끝날 때까지 계속하거나, 그 전에 물러난다면
 /// [`Context::request_turn`]으로 다음 차례를 청해야 한다. 둘 다 하지 않고 돌아가면 소켓에 데이터가
 /// 남아 있어도 다음 소식이 오지 않는다.
+///
+/// `WouldBlock`을 받은 방향은 그 방향의 소식이 올 때까지 다시 해 보지 않는다. 윈도우에서는 이것을
+/// 지키지 않으면 스레드가 헛돈다. 까닭과 OS별 차이는 [`ready`](Handler::ready)의 "막힌 쪽은 다시 해
+/// 보지 않는다"에 적혀 있다.
 ///
 /// # 차례 예산
 ///
@@ -117,6 +123,7 @@ pub trait Handler {
     ///   더 오지 않아도 그때 받아진다. 파일 디스크립터가 모자란 경우처럼 오류가 이어지는 동안에는 다시
     ///   받아 볼 때마다, 곧 0.5초에 한 번씩 불린다. 받기에 실패한 그 연결이 어떻게 되는지는 OS에 달렸다.
     ///   파일 디스크립터가 모자랄 때 리눅스는 연결을 대기열에 그대로 두지만, 맥은 그 연결을 버린다.
+    ///   윈도우에서 어떻게 되는지는 확인하지 못했다.
     /// - 받은 연결에 `TCP_NODELAY`를 켜지 못했다. 그 연결을 맡은 스레드에서 불리고, 그 연결만 버려진다.
     ///   받기를 쉬지는 않는다.
     ///
@@ -137,6 +144,28 @@ pub trait Handler {
     ///
     /// 에지 트리거이므로 [트레이트 설명](Handler#에지-트리거)의 의무를 지켜야 한다. 소식은 까닭 없이
     /// 올 수도 있으니, 해 본 읽기나 쓰기가 `WouldBlock`이면 오류로 보지 말고 다음 소식을 기다린다.
+    ///
+    /// # 막힌 쪽은 다시 해 보지 않는다
+    ///
+    /// 읽기가 `WouldBlock`을 돌려줬으면 [`Ready::is_readable`]인 소식이 올 때까지 다시 읽지 않고, 쓰기가
+    /// `WouldBlock`을 돌려줬으면 [`Ready::is_writable`]인 소식이 올 때까지 다시 쓰지 않는다. 소식이
+    /// 알려 주지 않은 방향을 "혹시나" 해 보지 않는다는 뜻이다. 소켓마다 방향별로 "해 볼 만한가"를 적어
+    /// 두면 된다: `WouldBlock`을 받으면 내리고, 그 방향의 소식이 오면 올린다(`examples/redis_relay.rs`).
+    /// 읽기만 등록해 둔 소켓에는 쓰기 소식이 오지 않으므로, 그런 소켓의 소식에는 언제나 읽어 봐도 된다.
+    ///
+    /// OS마다 이것을 어겼을 때 생기는 일이 다르다.
+    ///
+    /// - 리눅스(epoll)와 맥(kqueue): 소식은 상태가 바뀔 때만 온다. 막힌 쪽을 다시 해 보면 헛된 시스템 콜
+    ///   하나로 끝난다.
+    /// - 윈도우(IOCP): `mio`가 에지 트리거를 흉내 낸다. 소식을 한 번 전한 방향은 꺼 두었다가
+    ///   (`mio` 1.2.5 `src/sys/windows/selector.rs`의 `SockState::feed_event`), 그 소켓의 읽기나 쓰기가
+    ///   `WouldBlock`을 돌려주면 그 소켓에 등록된 방향을 **모두** 다시 켠다
+    ///   (`src/sys/windows/mod.rs`의 `IoSourceState::do_io`). 다시 켠 방향이 그때 준비돼 있으면 소식이
+    ///   곧바로 또 온다. 그래서 읽기와 쓰기를 함께 등록한 소켓에서 읽기가 `WouldBlock`으로 끝나면, 소켓에
+    ///   쓸 자리가 있는 한 쓰기 소식이 한 번 더 온다. 그 소식에 또 읽어 `WouldBlock`을 받으면 쓰기 소식이
+    ///   또 오고, 이것이 끝없이 되풀이된다(한가한 연결 하나에 0.5초 동안 수만 번). 같은 식으로, 쓰기가
+    ///   막힌 소켓에 읽지 않은 데이터가 남아 있으면 쓰기를 다시 해 볼 때마다 읽기 소식이 다시 온다.
+    ///   규칙을 지키는 핸들러에게는 `WouldBlock`마다 소식이 한 번 더 올 뿐이고, 그 소식에는 할 일이 없다.
     ///
     /// # 차례에 이어서 올 때
     ///
@@ -199,9 +228,10 @@ impl<M> Context<'_, M> {
     ///
     /// 소스는 등록을 풀 때까지 살아 있어야 하고, 이 스레드를 떠나면 안 된다.
     ///
-    /// 런타임은 등록된 소스의 파일 디스크립터를 적어 두고, 번호와 소스가 짝이 맞는지를 그것으로 본다.
-    /// 그래서 소스는 [`AsRawFd`]여야 한다. 등록을 풀지 않고 소스를 닫으면 그 디스크립터가 등록된 채로
-    /// 남아, OS가 같은 디스크립터 번호를 준 다음 소스의 등록이 `AlreadyExists`로 거절된다.
+    /// 런타임은 OS가 등록된 소스에 준 번호(유닉스의 파일 디스크립터, 윈도우의 소켓 핸들)를 적어 두고,
+    /// 번호와 소스가 짝이 맞는지를 그것으로 본다. 그래서 소스는 [`AsRawSource`]여야 한다. `mio`의
+    /// 소켓은 모두 그렇다. 등록을 풀지 않고 소스를 닫으면 그 번호가 등록된 채로 남아, OS가 같은 번호를
+    /// 준 다음 소스의 등록이 `AlreadyExists`로 거절된다.
     ///
     /// # Errors
     ///
@@ -210,7 +240,7 @@ impl<M> Context<'_, M> {
     /// 번호는 만들어지지 않는다.
     pub fn register<S>(&mut self, source: &mut S, interest: Interest) -> io::Result<Id>
     where
-        S: Source + AsRawFd + ?Sized,
+        S: Source + AsRawSource + ?Sized,
     {
         self.register_in(Group::default(), source, interest)
     }
@@ -230,11 +260,11 @@ impl<M> Context<'_, M> {
         interest: Interest,
     ) -> io::Result<Id>
     where
-        S: Source + AsRawFd + ?Sized,
+        S: Source + AsRawSource + ?Sized,
     {
         let id = self
             .sources
-            .insert(Kind::Source, source.as_raw_fd(), group)?;
+            .insert(Kind::Source, source.raw_source(Token), group)?;
         if let Err(error) = self.registry.register(source, id.token(), interest) {
             self.sources.remove(id);
             return Err(error);
@@ -293,9 +323,9 @@ impl<M> Context<'_, M> {
     /// 아무것도 바꾸지 않는다. `mio`의 재등록이 실패하면 그 오류를 돌려준다.
     pub fn reregister<S>(&mut self, id: Id, source: &mut S, interest: Interest) -> io::Result<()>
     where
-        S: Source + AsRawFd + ?Sized,
+        S: Source + AsRawSource + ?Sized,
     {
-        self.check(id, source.as_raw_fd())?;
+        self.check(id, source.raw_source(Token))?;
         self.registry.reregister(source, id.token(), interest)
     }
 
@@ -310,9 +340,9 @@ impl<M> Context<'_, M> {
     /// 이때는 번호가 죽는다.
     pub fn deregister<S>(&mut self, id: Id, source: &mut S) -> io::Result<()>
     where
-        S: Source + AsRawFd + ?Sized,
+        S: Source + AsRawSource + ?Sized,
     {
-        self.check(id, source.as_raw_fd())?;
+        self.check(id, source.raw_source(Token))?;
         self.sources.remove(id);
         self.registry.deregister(source)
     }
@@ -413,15 +443,15 @@ impl<M> Context<'_, M> {
         self.handle
     }
 
-    // 핸들러가 등록한 살아 있는 번호이고, 그 번호로 등록한 소스의 fd가 `fd`인지 본다.
-    fn check(&self, id: Id, fd: RawFd) -> io::Result<()> {
+    // 핸들러가 등록한 살아 있는 번호이고, 그 번호로 등록한 소스의 OS 번호가 `raw`인지 본다.
+    fn check(&self, id: Id, raw: RawSource) -> io::Result<()> {
         if self.sources.get(id) != Some(Kind::Source) {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 "source id is not registered",
             ));
         }
-        if self.sources.fd(id) != Some(fd) {
+        if self.sources.raw(id) != Some(raw) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "source is not the one registered under this id",

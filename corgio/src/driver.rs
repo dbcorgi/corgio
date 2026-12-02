@@ -54,7 +54,9 @@ const SLICE: Duration = Duration::from_micros(500);
 
 // Poll에서 한 번에 기다리는 시간의 상한(약 11.6일). 맥의 kevent는 기다릴 시간이 너무 길면 EINVAL을
 // 돌려준다. Go 런타임이 kqueue에서 같은 까닭으로 같은 값(1e6초)에서 자른다(runtime/netpoll_kqueue.go).
-// 가장 가까운 기한이 이보다 먼 스레드는 이 간격마다 한 번 깨어, 울릴 것이 없음을 보고 다시 잔다.
+// 가장 가까운 기한이 이보다 먼 스레드는 이 간격마다 한 번 깨어, 울릴 것이 없음을 보고 다시 잔다. 윈도우도
+// 이 값으로 충분하다. `mio`는 IOCP에 기다릴 시간을 밀리초(u32)로 넘기고 `u32::MAX`밀리초(약 49.7일)에서
+// 자르는데, 그 값은 윈도우에서 "기한 없이"(INFINITE)라는 뜻이다. 이 상한(10억 밀리초)은 그보다 작다.
 const MAX_POLL_WAIT: Duration = Duration::from_secs(1_000_000);
 
 #[cfg(test)]
@@ -118,10 +120,10 @@ impl<M> Driver<M> {
             .sources
             .insert(
                 Kind::Listener(self.listeners.len()),
-                listener.raw_fd(),
+                listener.raw(),
                 Group::default(),
             )
-            .expect("a new listening socket has an fd of its own");
+            .expect("a new listening socket is not registered yet");
         listener.register(self.poll.registry(), id)?;
         self.listeners.push(listener);
         Ok(())
@@ -296,11 +298,11 @@ fn poll_timeout(busy: bool, next_deadline: Option<Instant>) -> Option<Duration> 
 
 /// 지금이 `now`일 때 `deadline`까지 Poll에서 기다릴 시간.
 ///
-/// 남은 시간은 올리거나 깎지 않고 그대로 넘긴다. 이미 지난 기한은 0이 된다. `mio`는 epoll에서 이 값을
-/// 밀리초로 올림하고(0은 0 그대로다), kqueue에서는 나노초까지 그대로 넘긴다. 그래서 1밀리초가 안 되는
-/// 나머지가 0으로 깎여 기한까지 헛도는 일이 없다. epoll에서는 올림한 만큼(1밀리초 미만) 늦게 깬다.
-/// 일찍 깨더라도 타이머는 지금 시각이 기한 이상일 때만 울리므로(`Timers::collect_due`) 기한 전에
-/// 울리지 않는다.
+/// 남은 시간은 올리거나 깎지 않고 그대로 넘긴다. 이미 지난 기한은 0이 된다. `mio`는 epoll과 IOCP에서
+/// 이 값을 밀리초로 올림하고(0은 0 그대로다), kqueue에서는 나노초까지 그대로 넘긴다. 그래서 1밀리초가
+/// 안 되는 나머지가 0으로 깎여 기한까지 헛도는 일이 없다. epoll에서는 올림한 만큼(1밀리초 미만) 늦게
+/// 깨고, IOCP에서는 시스템 타이머 눈금(보통 15.6밀리초)까지 늦게 깬다. 일찍 깨더라도 타이머는 지금
+/// 시각이 기한 이상일 때만 울리므로(`Timers::collect_due`) 기한 전에 울리지 않는다.
 ///
 /// 다만 [`MAX_POLL_WAIT`]보다 오래 기다리지는 않는다. 그 뒤에 깨어 기한이 아직 멀면 다시 잔다.
 fn wait_until(deadline: Instant, now: Instant) -> Duration {

@@ -32,6 +32,10 @@ struct Conn {
     buf: Vec<u8>,
     start: usize,
     end: usize,
+    // 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 방향은 그 방향의 준비 소식이 올 때까지 다시 해
+    // 보지 않는다(`Handler`의 "에지 트리거").
+    readable: bool,
+    writable: bool,
 }
 
 impl Conn {
@@ -39,16 +43,22 @@ impl Conn {
     fn pump(&mut self, mut budget: usize) -> io::Result<Turn> {
         loop {
             while self.start < self.end {
+                if !self.writable {
+                    return Ok(Turn::Wait);
+                }
                 match self.stream.write(&self.buf[self.start..self.end]) {
                     Ok(0) => return Err(ErrorKind::WriteZero.into()),
                     Ok(n) => self.start += n,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Turn::Wait),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => self.writable = false,
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(e) => return Err(e),
                 }
             }
             if budget == 0 {
                 return Ok(Turn::Yield);
+            }
+            if !self.readable {
+                return Ok(Turn::Wait);
             }
             let max = budget.min(self.buf.len());
             match self.stream.read(&mut self.buf[..max]) {
@@ -57,7 +67,7 @@ impl Conn {
                     (self.start, self.end) = (0, n);
                     budget -= n;
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Turn::Wait),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => self.readable = false,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
@@ -111,11 +121,17 @@ impl Handler for Echo {
                 buf: vec![0; TURN_BUDGET],
                 start: 0,
                 end: 0,
+                readable: true,
+                writable: true,
             },
         );
     }
 
-    fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, _ready: Ready) {
+    fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, ready: Ready) {
+        if let Some(conn) = self.conns.get_mut(&id) {
+            conn.readable |= ready.is_readable();
+            conn.writable |= ready.is_writable();
+        }
         self.pump(cx, id);
     }
 
@@ -210,17 +226,19 @@ fn half_closed_client_still_receives_the_rest() {
     let (runtime, addr, _yields) = start(1024);
     let sent = payload(LEN);
 
-    let mut reader = common::connect(addr);
-    let mut writer = reader.try_clone().unwrap();
+    // 소켓 하나를 두 스레드가 함께 쓴다. 복제(`try_clone`)해서 나눠 쓰지 않는다. 윈도우에서는 연결을 맺은
+    // 직후에 복제한 소켓이 아직 맺어지지 않은 소켓으로 다뤄져, 그 소켓으로 보내기를 닫으면
+    // 오류(WSAENOTCONN)가 나는 일이 있다.
+    let client = common::connect(addr);
     let received = thread::scope(|scope| {
         scope.spawn(|| {
-            writer.write_all(&sent).unwrap();
+            (&client).write_all(&sent).unwrap();
             // 보내기만 끝낸다. 받는 쪽은 열려 있다.
-            writer.shutdown(Shutdown::Write).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
         });
         // 서버는 받은 것을 모두 돌려보낸 뒤에야 닫으므로, 끝(EOF)까지 읽으면 보낸 것 전부여야 한다.
         let mut received = Vec::new();
-        reader.read_to_end(&mut received).unwrap();
+        (&client).read_to_end(&mut received).unwrap();
         received
     });
 

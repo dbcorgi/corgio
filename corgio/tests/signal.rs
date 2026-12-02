@@ -3,6 +3,11 @@
 //! 이 시험은 프로세스에 신호 처리기를 단다. 시험 파일마다 프로세스가 따로이므로, 다른 시험에 번지지
 //! 않도록 이 파일에는 시험을 하나만 둔다.
 
+// 유닉스에서만 한다. 윈도우에는 기다리는 스레드의 시스템 콜을 끊는 신호(EINTR)가 없다. 끊긴 poll을 다루는
+// 코드는 `src/driver.rs`의 시험(`interrupted_poll_ends_the_wait_instead_of_repeating_it`)이 OS를 가리지
+// 않고 보고, 타이머가 제때 울리는지는 `tests/timer.rs`가 윈도우에서도 본다.
+#![cfg(unix)]
+
 use corgio::{Builder, Context, Handler, Id, Ready, TimerId};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;

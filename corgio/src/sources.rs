@@ -9,12 +9,12 @@
 //! 것에 합쳐진다. 그래서 줄의 길이(번호 하나에 8바이트)는 등록된 소스의 수에, 줄 선 채로 등록이 풀려
 //! 아직 꺼내지 않은 번호의 수를 더한 것을 넘지 않는다.
 
+use crate::raw::RawSource;
 use crate::shares::{Group, Shares};
 use mio::event::Event;
 use mio::Token;
 use std::collections::HashSet;
 use std::io;
-use std::os::fd::RawFd;
 
 // 번호 = 세대(위 32비트) | 자리 번호(아래 32비트).
 const _: () = assert!(usize::BITS == 64);
@@ -122,8 +122,8 @@ pub(crate) struct Work {
 
 struct Entry {
     kind: Kind,
-    // 등록된 소스의 fd. 번호와 소스가 짝이 맞는지 보는 데 쓴다.
-    fd: RawFd,
+    // OS가 등록된 소스에 준 번호(fd, 윈도우에서는 소켓 핸들). 번호와 소스가 짝이 맞는지 보는 데 쓴다.
+    raw: RawSource,
     group: Group,
     // 전해지기를 기다리는 일. 둘 가운데 하나라도 있으면 이 번호가 그룹의 줄에 서 있다.
     turn: bool,
@@ -145,8 +145,8 @@ pub(crate) struct Sources {
     slots: Vec<Slot>,
     // 비어 있는 자리 번호.
     free: Vec<usize>,
-    // 등록돼 있는 fd. 같은 소스가 두 번 등록되는 것을 막는다.
-    fds: HashSet<RawFd>,
+    // 등록돼 있는 소스의 OS 번호. 같은 소스가 두 번 등록되는 것을 막는다.
+    registered: HashSet<RawSource>,
     /// 그룹과, 그룹마다 일이 기다리는 번호의 줄. 줄 선 뒤에 등록이 풀린 번호도 남아 있을 수 있고,
     /// 꺼낼 때 걸러진다. 줄에 넣고 꺼내는 일은 이 모듈만 한다.
     pub(crate) shares: Shares<Id>,
@@ -157,24 +157,24 @@ impl Default for Sources {
         Sources {
             slots: Vec::new(),
             free: Vec::new(),
-            fds: HashSet::new(),
+            registered: HashSet::new(),
             shares: Shares::new(),
         }
     }
 }
 
 impl Sources {
-    /// 빈 자리를 하나 채워 `group`에 넣고 그 번호를 돌려준다. 이 fd가 이미 등록돼 있으면
+    /// 빈 자리를 하나 채워 `group`에 넣고 그 번호를 돌려준다. 이 OS 번호의 소스가 이미 등록돼 있으면
     /// `AlreadyExists`, 그룹이 죽은 번호면 `NotFound`이고, 어느 쪽이든 아무것도 바꾸지 않는다.
-    pub(crate) fn insert(&mut self, kind: Kind, fd: RawFd, group: Group) -> io::Result<Id> {
-        if !self.fds.insert(fd) {
+    pub(crate) fn insert(&mut self, kind: Kind, raw: RawSource, group: Group) -> io::Result<Id> {
+        if !self.registered.insert(raw) {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "source is already registered on this thread",
             ));
         }
         if let Err(error) = self.shares.join(group) {
-            self.fds.remove(&fd);
+            self.registered.remove(&raw);
             return Err(error);
         }
         let slot = self.free.pop().unwrap_or_else(|| {
@@ -191,7 +191,7 @@ impl Sources {
         });
         self.slots[slot].entry = Some(Entry {
             kind,
-            fd,
+            raw,
             group,
             turn: false,
             ready: None,
@@ -220,9 +220,9 @@ impl Sources {
         self.entry(id).map(|entry| entry.kind)
     }
 
-    /// 번호로 등록된 소스의 fd. 죽은 번호면 `None`이다.
-    pub(crate) fn fd(&self, id: Id) -> Option<RawFd> {
-        self.entry(id).map(|entry| entry.fd)
+    /// 번호로 등록된 소스의 OS 번호. 죽은 번호면 `None`이다.
+    pub(crate) fn raw(&self, id: Id) -> Option<RawSource> {
+        self.entry(id).map(|entry| entry.raw)
     }
 
     /// 자리를 비우고 세대를 올려 이 번호가 다시는 맞지 않게 한다. 죽은 번호면 `false`를 돌려준다.
@@ -238,7 +238,7 @@ impl Sources {
         };
         slot.generation = slot.generation.wrapping_add(1);
         self.free.push(id.slot());
-        self.fds.remove(&entry.fd);
+        self.registered.remove(&entry.raw);
         self.shares.leave(entry.group);
         true
     }
@@ -303,8 +303,8 @@ mod tests {
         writable: true,
     };
 
-    fn source(sources: &mut Sources, fd: RawFd) -> Id {
-        sources.insert(Kind::Source, fd, Group::default()).unwrap()
+    fn source(sources: &mut Sources, raw: RawSource) -> Id {
+        sources.insert(Kind::Source, raw, Group::default()).unwrap()
     }
 
     // 청한 차례만 있는 일.
@@ -329,23 +329,23 @@ mod tests {
         assert_eq!(new.slot(), old.slot());
         assert_ne!(new, old);
         assert_eq!(sources.get(old), None);
-        assert_eq!(sources.fd(old), None);
+        assert_eq!(sources.raw(old), None);
         assert_eq!(sources.get(new), Some(Kind::Listener(7)));
         assert!(!sources.remove(old));
         assert_eq!(sources.get(new), Some(Kind::Listener(7)));
-        assert_eq!(sources.fd(new), Some(4));
+        assert_eq!(sources.raw(new), Some(4));
     }
 
     #[test]
-    fn fd_is_registered_at_most_once() {
+    fn source_is_registered_at_most_once() {
         let mut sources = Sources::default();
         let first = source(&mut sources, 3);
         let refused = sources.insert(Kind::Source, 3, Group::default());
         assert_eq!(refused.unwrap_err().kind(), ErrorKind::AlreadyExists);
         // 거절된 등록은 자리를 쓰지 않았고 앞의 등록을 건드리지 않았다.
-        assert_eq!(sources.fd(first), Some(3));
+        assert_eq!(sources.raw(first), Some(3));
 
-        // 등록을 풀면 같은 fd를 다시 등록할 수 있다.
+        // 등록을 풀면 같은 번호의 소스를 다시 등록할 수 있다.
         assert!(sources.remove(first));
         let second = source(&mut sources, 3);
         assert_ne!(second, first);
@@ -479,7 +479,7 @@ mod tests {
         sources.shares.remove(group).unwrap();
         assert_eq!(sources.shares.queued(), 0);
 
-        // 죽은 그룹에는 등록되지 않고, 거절된 fd는 등록된 것으로 남지 않는다.
+        // 죽은 그룹에는 등록되지 않고, 거절된 소스는 등록된 것으로 남지 않는다.
         let refused = sources.insert(Kind::Source, 4, group);
         assert_eq!(refused.unwrap_err().kind(), ErrorKind::NotFound);
         source(&mut sources, 4);

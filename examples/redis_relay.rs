@@ -7,9 +7,14 @@
 //! ```
 //!
 //! 연결 하나는 소켓 둘(클라이언트 쪽, 대상 쪽)과 방향 둘로 이뤄진다. `s`쪽 방향은 `socks[s]`에서 읽어
-//! `socks[1 - s]`에 쓴다. 두 소켓은 읽기와 쓰기 소식을 처음부터 함께 받도록 한 번만 등록한다. 소식은
-//! 상태가 바뀔 때만 오므로(에지 트리거) 쓸 것이 없을 때 쓰기 소식이 거듭 오지는 않고, 그래서 등록을
-//! 바꾸는 시스템 콜 없이 쓰기가 막힌 방향이 다시 풀리는 때를 안다.
+//! `socks[1 - s]`에 쓴다. 두 소켓은 읽기와 쓰기 소식을 처음부터 함께 받도록 한 번만 등록한다. 그래서
+//! 등록을 바꾸는 시스템 콜 없이 쓰기가 막힌 방향이 다시 풀리는 때를 안다.
+//!
+//! 소켓마다 읽기와 쓰기가 막혀 있는지를 적어 둔다. `WouldBlock`을 받은 쪽은 그 방향의 준비 소식이 올
+//! 때까지 다시 해 보지 않는다(`Handler::ready`의 문서). 리눅스와 맥에서는 소식이 상태가 바뀔 때만
+//! 오므로 이렇게 하면 헛된 시스템 콜이 없다. 윈도우에서는 꼭 이렇게 해야 한다. 윈도우에서는 소켓의 어느
+//! 연산이든 `WouldBlock`을 돌려주면 그 소켓에 등록된 방향이 모두 다시 켜져서, 한가한 소켓의 쓰기 소식에
+//! 읽어 보는 프록시는 그 `WouldBlock`이 부른 쓰기 소식을 끝없이 받는다.
 //!
 //! `-pair` 하나(대상 하나)가 스레드마다 그룹 하나다. 연결의 두 소켓은 그 연결이 들어온 `-pair`의 그룹에
 //! 등록한다. 그래서 한 스레드가 여러 대상의 연결을 맡아도, 연결이 많거나 큰 답을 옮기는 대상이 스레드를
@@ -130,6 +135,23 @@ impl Sock {
         }
     }
 
+    // TLS 핸드셰이크가 아직 끝나지 않았는가. 평문 소켓은 언제나 끝나 있다.
+    fn handshaking(&self) -> bool {
+        match self {
+            Sock::Plain(_) => false,
+            Sock::Tls(tls) => tls.connection().is_handshaking(),
+        }
+    }
+
+    // 소켓이 받지 않아 TLS 세션에 남은 암호문이 있는가. 있다면 이 소켓의 쓰기는 막혀 있다. 평문 소켓에는
+    // 남는 것이 없다.
+    fn stuck(&self) -> bool {
+        match self {
+            Sock::Plain(_) => false,
+            Sock::Tls(tls) => tls.interest().is_writable(),
+        }
+    }
+
     // 보내기를 끝낸다. 평문 소켓은 FIN을 보낸다. TLS는 close_notify를 세션에 넣고, 남은 암호문과 함께
     // 다 나간 뒤에 FIN을 보낸다. 소켓이 받지 않아 남았으면 쓰기 소식에 부르는 flush가 마저 한다.
     fn close_write(&mut self) -> io::Result<()> {
@@ -199,6 +221,10 @@ struct Conn {
     pipes: [Pipe; 2],
     // 방향별로 끝났는지.
     done: [bool; 2],
+    // 소켓별로 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 쪽은 내려 두고, 그 방향의 준비 소식이
+    // 오면 올린다. 내려 둔 쪽은 다시 해 보지 않는다.
+    readable: [bool; 2],
+    writable: [bool; 2],
     // 대상 주소. 연결이 맺어지지 못했을 때 알리는 데 쓴다.
     target: SocketAddr,
     // 대상과 TCP 연결이 맺어졌는지.
@@ -220,8 +246,8 @@ impl Conn {
     // 것인지를 붙인다. 붙인 말은 대상 주소 앞에 찍는다.
     fn establish(&mut self, backend_writable: bool) -> Result<bool, (&'static str, io::Error)> {
         // 클라이언트 쪽 핸드셰이크는 대상과 맺어지기를 기다리지 않고 진행한다.
-        let client = self.socks[CLIENT]
-            .handshake()
+        let client = self
+            .handshake(CLIENT)
             .map_err(|e| ("client TLS handshake, target", e))?;
         if !self.connected {
             // 대상과 맺어졌다는 사실은 대상 소켓의 쓰기 소식만 알려 준다. 다른 때에는 묻지 않는다.
@@ -235,10 +261,33 @@ impl Conn {
             }
         }
         // 대상 쪽 핸드셰이크는 TCP 연결이 맺어진 뒤에 시작한다. 맺어지지 않은 소켓에는 쓸 수 없다.
-        let backend = self.socks[BACKEND]
-            .handshake()
+        let backend = self
+            .handshake(BACKEND)
             .map_err(|e| ("backend TLS handshake", e))?;
         Ok(client && backend)
+    }
+
+    // s쪽 소켓의 TLS 핸드셰이크를 막히지 않는 데까지 진행한다. 끝났으면 true다. 기다리던 소식이 아직 오지
+    // 않았으면 스트림을 부르지 않는다: 보낼 것을 소켓이 받지 않았으면 쓰기 소식을, 아니면 읽기 소식을
+    // 기다린다.
+    fn handshake(&mut self, s: usize) -> io::Result<bool> {
+        let sock = &mut self.socks[s];
+        if sock.stuck() {
+            if !self.writable[s] {
+                return Ok(!sock.handshaking());
+            }
+        } else if !sock.handshaking() {
+            return Ok(true);
+        } else if !self.readable[s] {
+            return Ok(false);
+        }
+        let done = sock.handshake()?;
+        if sock.stuck() {
+            self.writable[s] = false;
+        } else if !done {
+            self.readable[s] = false;
+        }
+        Ok(done)
     }
 
     // s쪽 방향의 한 차례. 못 쓴 바이트를 먼저 내보내고, 버퍼가 비었을 때만 읽는다. 그래서 쓰기가 막힌
@@ -253,13 +302,24 @@ impl Conn {
         loop {
             // 쓴 바이트가 있으면 그것도 활동이다. 읽지는 못하고 밀린 것만 내보내는 차례도 있다.
             let unsent = pipe.end - pipe.start;
-            let flushed = pipe.flush(dst)?;
-            self.moved |= pipe.end - pipe.start < unsent;
-            if !flushed {
-                return Ok(Turn::Wait);
+            if unsent > 0 {
+                // 받지 않던 소켓에는 쓰기 소식이 올 때까지 다시 쓰지 않는다.
+                if !self.writable[1 - s] {
+                    return Ok(Turn::Wait);
+                }
+                let flushed = pipe.flush(dst)?;
+                self.moved |= pipe.end - pipe.start < unsent;
+                if !flushed {
+                    self.writable[1 - s] = false;
+                    return Ok(Turn::Wait);
+                }
             }
             if budget == 0 {
                 return Ok(Turn::Yield);
+            }
+            // 읽을 것이 없던 소켓은 읽기 소식이 올 때까지 다시 읽지 않는다.
+            if !self.readable[s] {
+                return Ok(Turn::Wait);
             }
             match pipe.fill(src, budget.min(BUF)) {
                 Ok(0) => {
@@ -273,7 +333,10 @@ impl Conn {
                     self.moved = true;
                     counters.forwards.fetch_add(1, Relaxed);
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Turn::Wait),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                    self.readable[s] = false;
+                    return Ok(Turn::Wait);
+                }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
@@ -292,6 +355,7 @@ fn connected(stream: &TcpStream) -> io::Result<bool> {
     match stream.peer_addr() {
         Ok(_) => Ok(true),
         Err(e) if e.kind() == ErrorKind::NotConnected => Ok(false),
+        #[cfg(unix)]
         Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => Ok(false),
         Err(e) => Err(e),
     }
@@ -388,6 +452,9 @@ impl Relay {
             ids: [client_id, backend_id],
             pipes: [Pipe::new(), Pipe::new()],
             done: [false; 2],
+            // 아직 막힌 적이 없다.
+            readable: [true; 2],
+            writable: [true; 2],
             target: target.addr,
             connected: false,
             established: false,
@@ -481,10 +548,16 @@ impl Relay {
         if conn.done != [true; 2] {
             return;
         }
-        // 두 소켓을 모두 내보내 본다. 오류가 난 소켓에는 더 보낼 수 없으니 남은 것으로 치지 않는다.
+        // 두 소켓을 모두 내보내 본다. 오류가 난 소켓에는 더 보낼 수 없으니 남은 것으로 치지 않는다. 받지
+        // 않던 소켓에는 쓰기 소식이 올 때까지 다시 내보내 보지 않고, 남은 것이 있는지만 본다.
         let mut pending = false;
-        for sock in &mut conn.socks {
-            pending |= matches!(sock.flush(), Ok(false));
+        for (sock, writable) in conn.socks.iter_mut().zip(&mut conn.writable) {
+            if !*writable {
+                pending |= sock.stuck();
+            } else if let Ok(false) = sock.flush() {
+                *writable = false;
+                pending = true;
+            }
         }
         if !pending {
             self.close(cx, key);
@@ -547,6 +620,9 @@ impl Relay {
         let Some(conn) = self.conns[key].as_mut() else {
             return;
         };
+        // 소식이 알려 준 방향은 다시 해 볼 만하다.
+        conn.readable[sock] |= ready.is_readable();
+        conn.writable[sock] |= ready.is_writable();
         if !conn.established {
             // 맺는 중이다. 이 소식으로 맺는 일을 한 걸음 진행한다.
             return self.establish(cx, key, sock == BACKEND && ready.is_writable());
@@ -561,8 +637,10 @@ impl Relay {
             };
             // 이 소켓의 TLS 세션에 남은 암호문을 내보낸다. 이 소켓에 쓰는 방향에 밀린 평문이 없거나
             // 그 방향이 이미 끝났어도, 세션에는 암호문(마지막 데이터, close_notify)이 남아 있을 수 있다.
-            if conn.socks[sock].flush().is_err() {
-                return self.abort(cx, key);
+            match conn.socks[sock].flush() {
+                Ok(true) => {}
+                Ok(false) => conn.writable[sock] = false,
+                Err(_) => return self.abort(cx, key),
             }
             self.drive(cx, key, 1 - sock, defer);
             self.finish(cx, key);

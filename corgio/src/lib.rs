@@ -1,6 +1,6 @@
 //! 코어마다 스레드 하나, 스레드마다 이벤트 루프 하나인 런타임. [`mio`] 위에서 돌고, 리눅스는 epoll,
-//! 맥은 kqueue를 쓴다. 유닉스이면서 포인터가 64비트인 대상만 지원하고, 그 밖의 대상에서는 컴파일되지
-//! 않는다.
+//! 맥은 kqueue, 윈도우는 IOCP를 쓴다. 지원하는 대상은 포인터가 64비트인 리눅스, 맥, 윈도우다. OS마다
+//! 다른 점은 아래 [플랫폼](#플랫폼)에 모았다.
 //!
 //! `mio`의 타입([`mio::event::Source`], [`mio::Interest`], [`mio::net::TcpStream`])은 이 크레이트의
 //! 공개 API에 들어 있다. 그래서 이 크레이트가 쓰는 `mio`의 주 버전이 바뀌면 이 크레이트에도 호환이
@@ -76,18 +76,55 @@
 //! runtime.join()
 //! # }
 //! ```
+//!
+//! # 플랫폼
+//!
+//! 리눅스, 맥, 윈도우에서 시험한다. 포인터가 64비트가 아닌 대상과, 유닉스도 윈도우도 아닌 대상에서는
+//! 컴파일되지 않는다. 그 밖의 유닉스에서는 컴파일되지만 시험하지 않는다. 아래는 OS마다 다른 점이다.
+//! 여기에 없는 것은 세 OS에서 같다.
+//!
+//! | | 리눅스 | 맥 | 윈도우 |
+//! |---|---|---|---|
+//! | `mio`가 쓰는 것 | epoll | kqueue | IOCP. 소켓의 준비 소식은 `mio`가 그 위에서 흉내 낸다 |
+//! | 준비 소식 | 상태가 바뀔 때만 온다 | 같다 | 소켓의 읽기나 쓰기가 `WouldBlock`을 돌려줄 때마다 등록된 방향이 모두 다시 켜지고, 준비돼 있는 방향의 소식이 또 온다 |
+//! | 등록할 수 있는 소스([`AsRawSource`]) | 파일 디스크립터가 있는 것 | 같다 | 소켓뿐이다 |
+//! | Poll에서 기다릴 시간 | 밀리초로 올림한다 | 그대로 쓴다 | 밀리초로 올림하고, 시스템 타이머의 눈금(보통 15.6밀리초)에 맞춰 깬다 |
+//! | 받기에 실패한 연결 | 대기열에 남는다 | OS가 버린다 | 확인하지 못했다 |
+//! | 신호가 Poll을 끊는 일 | 있다 | 있다 | 없다 |
+//!
+//! - **준비 소식.** 윈도우에서는 `WouldBlock`을 받은 방향을 그 방향의 소식이 오기 전에 다시 해 보는
+//!   핸들러가 헛돈다. 규칙과 까닭은 [`Handler::ready`]의 "막힌 쪽은 다시 해 보지 않는다"에 있다.
+//!   리눅스와 맥에서는 같은 핸들러가 헛된 시스템 콜을 할 뿐이다.
+//! - **타이머.** 어느 OS에서든 기한 전에는 울리지 않는다. 늦는 폭이 다르다. 일이 없는 스레드는 Poll에서
+//!   기한까지 자는데, 리눅스는 1밀리초 미만을 올림한 만큼, 윈도우는 시스템 타이머의 눈금만큼(보통
+//!   15.6밀리초까지) 늦게 깬다.
+//! - **쓰기가 막히는 때.** 윈도우의 논블로킹 쓰기는 소켓의 보내는 버퍼(`SO_SNDBUF`)보다 훨씬 많이 받아
+//!   줄 수 있다. 시험에서 버퍼를 4 KiB로 줄인 소켓이 읽지 않는 상대에게 40 KiB를 한 번에 받았다. 그래서
+//!   윈도우에서는 보내는 버퍼의 크기가 상대가 읽지 않을 때 커널에 쌓이는 양의 상한이 아니다.
+//! - **거절된 연결.** 듣는 곳이 없는 포트로 논블로킹 연결을 맺으면, 윈도우에서는 거절이 3초쯤 뒤에야
+//!   드러났다(CI에서 본 값이다). 연결 제한 시간이 그보다 짧은 핸들러는 윈도우에서 "거절"이 아니라
+//!   "시간 초과"로 끝난다.
+//! - **받기 오류.** 연결 하나에 그치는 것으로 보고 쉬지 않고 넘어가는 오류([`Handler::accept_error`]가
+//!   불리지 않는 오류)가 OS마다 다르다. 리눅스와 맥에서는 ECONNABORTED, ECONNRESET, ECONNREFUSED,
+//!   EPERM과 리눅스가 accept로 돌려주는 그 연결의 네트워크 오류이고, 윈도우에서는 WSAECONNRESET,
+//!   WSAECONNABORTED, WSAECONNREFUSED다.
+//! - **논블로킹 connect.** 맺어졌는지는 쓰기 소식을 받은 뒤에 `take_error`와 `peer_addr`로 확인한다
+//!   (`mio::net::TcpStream::connect`의 문서). 윈도우에서는 맺어지는 중인 소켓의 `peer_addr`가 오류 없이
+//!   주소를 돌려주므로, 쓰기 소식을 받기 전에 물으면 맺어진 것으로 잘못 본다.
+//! - **오류 번호.** `std::io::Error::raw_os_error`의 값은 OS마다 다르다. `ErrorKind`로 견준다.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-#[cfg(not(unix))]
-compile_error!("corgio supports Unix only (Linux epoll, macOS kqueue)");
+#[cfg(not(any(unix, windows)))]
+compile_error!("corgio supports Unix (epoll, kqueue) and Windows (IOCP) only");
 
 mod builder;
 mod driver;
 mod handle;
 mod handler;
 mod net;
+mod raw;
 mod runtime;
 mod shares;
 mod sources;
@@ -96,6 +133,7 @@ mod timers;
 pub use builder::Builder;
 pub use handle::{Handle, SendError};
 pub use handler::{Context, Handler};
+pub use raw::AsRawSource;
 pub use runtime::Runtime;
 pub use shares::{Group, DEFAULT_SHARE, MAX_SHARE};
 pub use sources::{Id, Ready};

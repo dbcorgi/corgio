@@ -10,6 +10,12 @@
 
 ### 있는 것
 
+- 지원 대상: 포인터가 64비트인 리눅스(epoll), 맥(kqueue), 윈도우(IOCP. `mio`가 그 위에서 소켓의 준비 소식을 흉내 낸다). OS마다 다른 점은 `corgio` 크레이트 문서의 "플랫폼"에 모았다.
+  - 등록 메서드(`register`, `register_in`, `reregister`, `deregister`)가 소스에 바라는 것이 `AsRawFd`에서 `AsRawSource`로 바뀌었다. `AsRawSource`는 직접 구현하지 않는 트레이트다. 유닉스에서는 `AsRawFd`를, 윈도우에서는 `AsRawSocket`을 구현한 타입이 저절로 갖춘다. 유닉스에서 등록할 수 있는 타입은 전과 같고, 윈도우에서 등록할 수 있는 소스는 소켓뿐이다.
+  - 핸들러의 규칙을 하나 적었다: `WouldBlock`을 받은 방향은 그 방향의 준비 소식이 올 때까지 다시 해 보지 않는다(`Handler::ready`의 "막힌 쪽은 다시 해 보지 않는다"). 리눅스와 맥에서는 어겨도 헛된 시스템 콜 하나로 끝나지만, 윈도우에서는 그 `WouldBlock`이 등록된 방향을 모두 다시 켜서 소식이 또 오고, 스레드가 헛돈다. `corgio-tls`의 규칙(6번)과 문서 예제, `redis_relay` 예제를 이 규칙대로 고쳤다. 리눅스와 맥에서 런타임과 `TlsStream`의 동작은 그대로다.
+  - 윈도우에서 받으려던 연결 하나에 그치는 것으로 보는 받기 오류는 WSAECONNRESET, WSAECONNABORTED, WSAECONNREFUSED다. 그 밖의 오류에는 리눅스, 맥과 똑같이 0.5초 쉬었다가 다시 받는다.
+  - 타이머는 어느 OS에서든 기한 전에는 울리지 않는다. 일이 없는 스레드가 기한에 깨는 것이 윈도우에서는 시스템 타이머의 눈금(보통 15.6밀리초)까지 늦을 수 있다.
+  - `corgio-tls`의 기본 암호 공급자(aws-lc-rs)는 윈도우에서 NASM 없이 빌드된다. C 컴파일러(MSVC)는 필요하다.
 - `Builder`: 스레드 수(기본값은 `std::thread::available_parallelism`), 이벤트 버퍼 크기(기본 1024), 차례 예산(기본 64 KiB), 듣는 주소.
 - `Runtime`: 스레드 N개를 시작할 때 모두 띄운다. 스레드마다 `mio::Poll` 하나와 이벤트 루프 하나가 있다. `stop`으로 멈추고 `join`으로 끝나기를 기다린다. 값을 버리면 멈추고 기다린다.
 - `Handler`: 스레드마다 하나씩 그 스레드에서 만들어지고 그 스레드에서만 불린다. 맡겨진 연결(`accepted`), 준비 소식(`ready`), 청한 차례(`turn`), 메시지(`message`), 울린 타이머(`timer`), 연결 받기 오류(`accept_error`)를 받는다.

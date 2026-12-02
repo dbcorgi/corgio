@@ -4,7 +4,7 @@
 use crate::common::{self, Pki, NAME, TIMEOUT};
 use crate::echo::{Options, Server};
 use std::io::{Read, Write};
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,13 +18,19 @@ fn handshake_answer_that_does_not_fit_the_socket_needs_writable() {
     for versions in common::versions() {
         let mut options = Options::new(pki.server_config(versions, &[]));
         options.tracked = true;
+        // 답이 큰 것만으로는 윈도우에서 쓰기가 막히지 않는다. 윈도우는 보내는 버퍼에 쌓인 것이 한도보다
+        // 적으면 논블로킹 쓰기 한 번을 크기와 상관없이 통째로 받고, rustls는 답을 한 번의 쓰기로
+        // 내보낸다. 그래서 서버가 TLS를 시작하기 전에 소켓이 더 받지 않을 때까지 평문을 써 둔다. 그러면
+        // 어느 OS에서든 답이 소켓에 들어가지 못한다.
+        options.fill_socket = true;
         let server = Server::start(options);
         let mut client = common::client(server.addr, pki.client_config(versions, &[]), NAME);
 
         // 첫 메시지만 보내고, 서버의 쓰기가 막힐 때까지 답을 읽지 않는다.
         client.conn.write_tls(&mut client.sock).unwrap();
         let deadline = Instant::now() + TIMEOUT;
-        while server.stats.handshake_writable.load(Relaxed) == 0 {
+        // 서버는 preface를 적은 뒤에 이 수를 올린다. SeqCst로 읽어 그 순서를 그대로 본다.
+        while server.stats.handshake_writable.load(SeqCst) == 0 {
             assert!(
                 Instant::now() < deadline,
                 "the server's handshake answer never filled the socket"
@@ -32,11 +38,56 @@ fn handshake_answer_that_does_not_fit_the_socket_needs_writable() {
             thread::sleep(Duration::from_millis(1));
         }
 
-        // 이제 읽는다. 서버가 쓰기 소식을 받아 나머지를 보내야 핸드셰이크가 끝난다.
+        // 이제 읽는다. 먼저 서버가 TLS 앞에 써 둔 평문을 걷어 낸다. 서버가 쓰기 소식을 받아 나머지를
+        // 보내야 핸드셰이크가 끝난다.
+        let mut preface = vec![0; server.stats.preface.load(SeqCst)];
+        client.sock.read_exact(&mut preface).unwrap();
         client.write_all(b"ping").unwrap();
         let mut reply = [0; 4];
         client.read_exact(&mut reply).unwrap();
         assert_eq!(&reply, b"ping");
+        drop(client);
+        server.stop();
+    }
+}
+
+// 한가한 연결의 핸들러는 거듭 불리지 않는다. 윈도우에서는 소켓의 읽기가 `WouldBlock`으로 끝날 때마다
+// 등록된 방향이 모두 다시 켜져서, 읽기와 쓰기 소식을 함께 등록해 둔 소켓에는 쓰기 소식이 또 온다. 그
+// 소식에 스트림을 또 읽으면 `WouldBlock`이 또 소식을 부르고, 스레드가 헛돈다. `WouldBlock`을 돌려준
+// 호출을 그 방향의 소식이 올 때까지 다시 부르지 않는 핸들러(`TlsStream`의 6번 규칙)는 헛돌지 않는다.
+#[test]
+fn idle_connection_does_not_wake_the_thread() {
+    // 연결을 한가한 채로 두는 시간과, 그동안 받아도 되는 준비 소식의 수. 까닭 없는 소식 한두 번은 약속에
+    // 어긋나지 않는다. 헛도는 핸들러는 이 시간에 수천 번 불린다.
+    const IDLE: Duration = Duration::from_millis(300);
+    const IDLE_EVENTS: usize = 4;
+    let pki = Pki::new(0);
+    let versions = common::versions()[0];
+    // 읽기와 쓰기 소식을 함께 등록해 둔 서버와, interest()를 따라 등록을 바꾸는 서버.
+    for tracked in [false, true] {
+        let mut options = Options::new(pki.server_config(versions, &[]));
+        options.tracked = tracked;
+        let server = Server::start(options);
+        let mut client = common::client(server.addr, pki.client_config(versions, &[]), NAME);
+        let mut exchange = |message: &[u8; 4]| {
+            client.write_all(message).unwrap();
+            let mut reply = [0; 4];
+            client.read_exact(&mut reply).unwrap();
+            assert_eq!(&reply, message);
+        };
+
+        exchange(b"ping");
+        // 왕복에 딸린 소식이 다 전해질 시간을 준다.
+        thread::sleep(Duration::from_millis(50));
+        let before = server.stats.events.load(Relaxed);
+        thread::sleep(IDLE);
+        let idle = server.stats.events.load(Relaxed) - before;
+        assert!(
+            idle <= IDLE_EVENTS,
+            "{idle} events while idle (tracked: {tracked})"
+        );
+        // 그 뒤에도 소식은 제대로 온다.
+        exchange(b"pong");
         drop(client);
         server.stop();
     }

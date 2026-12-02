@@ -45,6 +45,10 @@ struct Conn {
     buf: Vec<u8>,
     start: usize,
     end: usize,
+    // 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 방향은 그 방향의 준비 소식이 올 때까지 다시 해
+    // 보지 않는다(`Handler`의 "에지 트리거").
+    readable: bool,
+    writable: bool,
 }
 
 impl Conn {
@@ -52,16 +56,22 @@ impl Conn {
     fn pump(&mut self, mut budget: usize) -> io::Result<Turn> {
         loop {
             while self.start < self.end {
+                if !self.writable {
+                    return Ok(Turn::Wait);
+                }
                 match self.stream.write(&self.buf[self.start..self.end]) {
                     Ok(0) => return Err(ErrorKind::WriteZero.into()),
                     Ok(n) => self.start += n,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Turn::Wait),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => self.writable = false,
                     Err(e) if e.kind() == ErrorKind::Interrupted => {}
                     Err(e) => return Err(e),
                 }
             }
             if budget == 0 {
                 return Ok(Turn::Yield);
+            }
+            if !self.readable {
+                return Ok(Turn::Wait);
             }
             let max = budget.min(self.buf.len());
             match self.stream.read(&mut self.buf[..max]) {
@@ -70,7 +80,7 @@ impl Conn {
                     (self.start, self.end) = (0, n);
                     budget -= n;
                 }
-                Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Turn::Wait),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => self.readable = false,
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
                 Err(e) => return Err(e),
             }
@@ -129,10 +139,16 @@ impl Handler for Echo {
             buf: vec![0; TURN_BUDGET],
             start: 0,
             end: 0,
+            readable: true,
+            writable: true,
         });
     }
 
-    fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, _ready: Ready) {
+    fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, ready: Ready) {
+        if let Some(conn) = self.conns[id.slot()].as_mut() {
+            conn.readable |= ready.is_readable();
+            conn.writable |= ready.is_writable();
+        }
         self.pump(cx, id);
     }
 

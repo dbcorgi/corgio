@@ -9,11 +9,13 @@
 //!
 //! 핸들러가 지킬 것은 [`TlsStream`]에 적혀 있다. 줄이면 이렇다.
 //!
-//! - 만든 뒤 바로, 그리고 소식이 올 때마다 [`TlsStream::handshake`]를 불러 `true`가 될 때까지
+//! - 만든 뒤 바로, 그리고 기다리던 소식이 올 때마다 [`TlsStream::handshake`]를 불러 `true`가 될 때까지
 //!   핸드셰이크를 끝낸다. 제한 시간은 핸들러가 타이머로 건다.
 //! - `true`가 되면 그 자리에서 읽기와 쓰기를 한 번씩 해 본다.
 //! - 읽기 소식에는 `WouldBlock`까지 읽거나 차례를 청한다(소켓과 같은 규칙이다).
 //! - 쓰기 소식에는 [`flush`](std::io::Write::flush)를 부른다.
+//! - `WouldBlock`을 돌려준 호출은 그 방향의 소식이 올 때까지 다시 부르지 않는다. 윈도우에서는 이것을
+//!   어기면 스레드가 헛돈다.
 //! - 보내기를 끝낼 때는 [`TlsStream::close_write`]를 부른다.
 //!
 //! 아래는 TLS로 받은 바이트를 세고 버리는 서버다. 인증서를 읽어 [`rustls::ServerConfig`]를 만드는 일은
@@ -34,6 +36,10 @@
 //!     tls: TlsStream,
 //!     established: bool,
 //!     received: usize,
+//!     // 소켓의 읽기와 쓰기를 해 볼 만한가. `WouldBlock`을 받은 쪽은 내려 두고, 그 방향의 소식이 오면
+//!     // 올린다.
+//!     readable: bool,
+//!     writable: bool,
 //! }
 //!
 //! // 한 차례가 어떻게 끝났는지.
@@ -47,29 +53,50 @@
 //! }
 //!
 //! impl Conn {
+//!     // 쓰기 소식의 몫: 소켓이 받지 않아 세션에 남은 암호문을 내보낸다.
+//!     fn flush(&mut self) -> io::Result<()> {
+//!         match self.tls.flush() {
+//!             // 아직 다 받지 않는다. 다음 쓰기 소식을 기다린다.
+//!             Err(e) if e.kind() == ErrorKind::WouldBlock => self.writable = false,
+//!             result => result?,
+//!         }
+//!         Ok(())
+//!     }
+//!
 //!     fn pump(&mut self, mut budget: usize) -> io::Result<Turn> {
 //!         if !self.established {
+//!             // 답을 소켓이 받지 않았으면 쓰기 소식이, 아니면 읽기 소식이 와야 핸드셰이크가 나아간다.
+//!             // 기다리던 소식이 오기 전에는 다시 부르지 않는다.
+//!             let waits_for_write = self.tls.interest().is_writable();
+//!             if (waits_for_write && !self.writable) || (!waits_for_write && !self.readable) {
+//!                 return Ok(Turn::Wait);
+//!             }
 //!             if !self.tls.handshake()? {
+//!                 if self.tls.interest().is_writable() {
+//!                     self.writable = false;
+//!                 } else {
+//!                     self.readable = false;
+//!                 }
 //!                 return Ok(Turn::Wait);
 //!             }
 //!             // 돌아가지 않고 아래에서 바로 읽어 본다. 핸드셰이크와 함께 온 평문에는 소식이 다시
 //!             // 오지 않는다.
 //!             self.established = true;
 //!         }
-//!         // 쓰기 소식의 몫: 세션에 남은 암호문을 내보낸다.
-//!         match self.tls.flush() {
-//!             Err(e) if e.kind() != ErrorKind::WouldBlock => return Err(e),
-//!             _ => {}
-//!         }
 //!         let mut buf = [0; 4096];
 //!         loop {
 //!             if budget == 0 {
 //!                 return Ok(Turn::Yield);
 //!             }
+//!             // 읽을 것이 없었다면 읽기 소식이 오기 전에는 다시 읽지 않는다.
+//!             if !self.readable {
+//!                 return Ok(Turn::Wait);
+//!             }
 //!             let max = budget.min(buf.len());
 //!             match self.tls.read(&mut buf[..max]) {
-//!                 // 상대가 close_notify로 보내기를 끝냈다. 이쪽도 끝낸다. 암호문이 남았으면
-//!                 // 쓰기 소식을 기다린다. 다시 불려 와도 읽기는 0을 돌려주므로 이리로 온다.
+//!                 // 상대가 close_notify로 보내기를 끝냈다. 이쪽도 끝낸다. 암호문이 남았으면 쓰기
+//!                 // 소식에 부르는 flush가 FIN까지 내보낸다. 그 뒤에 읽기는 다시 0을 돌려주므로
+//!                 // 이리로 와서 끝난다.
 //!                 Ok(0) => {
 //!                     return match self.tls.close_write() {
 //!                         Ok(()) => Ok(Turn::Closed),
@@ -81,7 +108,10 @@
 //!                     self.received += n;
 //!                     budget -= n;
 //!                 }
-//!                 Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Turn::Wait),
+//!                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
+//!                     self.readable = false;
+//!                     return Ok(Turn::Wait);
+//!                 }
 //!                 Err(e) => return Err(e),
 //!             }
 //!         }
@@ -95,9 +125,11 @@
 //! }
 //!
 //! impl Discard {
-//!     fn pump(&mut self, cx: &mut Context<'_, ()>, id: Id) {
+//!     // `flush`면 일하기 전에 세션에 남은 암호문을 내보낸다.
+//!     fn pump(&mut self, cx: &mut Context<'_, ()>, id: Id, flush: bool) {
 //!         let Some(conn) = self.conns.get_mut(&id) else { return };
-//!         match conn.pump(cx.turn_budget()) {
+//!         let flushed = if flush { conn.flush() } else { Ok(()) };
+//!         match flushed.and_then(|()| conn.pump(cx.turn_budget())) {
 //!             Ok(Turn::Wait) => {}
 //!             Ok(Turn::Yield) => cx.request_turn(id),
 //!             // 끝났거나 오류가 났다. 등록을 풀고 나서 스트림을 버린다.
@@ -124,24 +156,37 @@
 //!         let Ok(mut tls) = TlsStream::server(stream, Arc::clone(&self.config), &[]) else {
 //!             return;
 //!         };
-//!         // 읽기와 쓰기 소식을 함께 받는다. 소식은 상태가 바뀔 때만 온다.
+//!         // 읽기와 쓰기 소식을 함께 받는다.
 //!         let both = Interest::READABLE | Interest::WRITABLE;
 //!         if let Ok(id) = cx.register(tls.socket_mut(), both) {
-//!             let conn = Conn { tls, established: false, received: 0 };
+//!             let conn = Conn {
+//!                 tls,
+//!                 established: false,
+//!                 received: 0,
+//!                 // 아직 막힌 적이 없다.
+//!                 readable: true,
+//!                 writable: true,
+//!             };
 //!             self.conns.insert(id, conn);
 //!             // 소식을 기다리지 않고 핸드셰이크를 한 번 해 본다.
-//!             self.pump(cx, id);
+//!             self.pump(cx, id, false);
 //!         }
 //!     }
 //!
 //!     // 이 예제는 그룹을 만들지 않으므로 같은 번호의 차례와 소식이 붙어 오지 않는다. 그룹을 만든
 //!     // 스레드에서는 붙어 올 수 있고, 그때 예산을 두 번 쓰지 않는 법은 `Handler::ready`에 적혀 있다.
-//!     fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, _ready: Ready) {
-//!         self.pump(cx, id);
+//!     fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, ready: Ready) {
+//!         // 소식이 알려 준 방향은 다시 해 볼 만하다.
+//!         if let Some(conn) = self.conns.get_mut(&id) {
+//!             conn.readable |= ready.is_readable();
+//!             conn.writable |= ready.is_writable();
+//!         }
+//!         // 쓰기 소식에는 flush부터 한다.
+//!         self.pump(cx, id, ready.is_writable());
 //!     }
 //!
 //!     fn turn(&mut self, cx: &mut Context<'_, ()>, id: Id) {
-//!         self.pump(cx, id);
+//!         self.pump(cx, id, false);
 //!     }
 //! }
 //!
@@ -163,7 +208,9 @@
 //!
 //! 기능은 `rustls`의 것을 그대로 잇는다.
 //!
-//! - `aws-lc-rs`(기본): 암호 공급자로 aws-lc-rs를 쓴다. 빌드에 C 컴파일러가 필요하다.
+//! - `aws-lc-rs`(기본): 암호 공급자로 aws-lc-rs를 쓴다. 빌드에 C 컴파일러가 필요하다. 윈도우(x86-64)에서
+//!   aws-lc-rs는 어셈블러 NASM도 쓰는데, 없어도 빌드된다. `rustls`의 이 기능이 aws-lc-rs의
+//!   `prebuilt-nasm`을 켜 두어서, NASM이 없으면 크레이트에 든 미리 어셈블한 목적 파일을 쓴다.
 //! - `ring`: 암호 공급자로 ring을 쓴다. 빌드에 C 컴파일러가 필요하다.
 //! - `tls12`(기본): TLS 1.2를 쓸 수 있게 한다. 끄면 TLS 1.3만 남는다.
 //! - `logging`(기본): `rustls`가 `log` 크레이트로 기록을 남긴다.
