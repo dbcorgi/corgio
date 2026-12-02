@@ -134,6 +134,8 @@
 //!         }
 //!     }
 //!
+//!     // 이 예제는 그룹을 만들지 않으므로 같은 번호의 차례와 소식이 붙어 오지 않는다. 그룹을 만든
+//!     // 스레드에서는 붙어 올 수 있고, 그때 예산을 두 번 쓰지 않는 법은 `Handler::ready`에 적혀 있다.
 //!     fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, _ready: Ready) {
 //!         self.pump(cx, id);
 //!     }

@@ -2,7 +2,7 @@
 //! 양쪽으로 옮긴다. `dbcorgi-pool`과 `dbcorgi-pool-tls`의 공개 API만으로 만들었다.
 //!
 //! ```sh
-//! redis_relay -pair LISTEN=TARGET [-pair ...] -threads N [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats]
+//! redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats]
 //!             [-tls-cert FILE -tls-key FILE] [-backend-tls -backend-ca FILE [-backend-name NAME]]
 //! ```
 //!
@@ -10,6 +10,17 @@
 //! `socks[1 - s]`에 쓴다. 두 소켓은 읽기와 쓰기 소식을 처음부터 함께 받도록 한 번만 등록한다. 소식은
 //! 상태가 바뀔 때만 오므로(에지 트리거) 쓸 것이 없을 때 쓰기 소식이 거듭 오지는 않고, 그래서 등록을
 //! 바꾸는 시스템 콜 없이 쓰기가 막힌 방향이 다시 풀리는 때를 안다.
+//!
+//! `-pair` 하나(대상 하나)가 스레드마다 그룹 하나다. 연결의 두 소켓은 그 연결이 들어온 `-pair`의 그룹에
+//! 등록한다. 그래서 한 스레드가 여러 대상의 연결을 맡아도, 연결이 많거나 큰 답을 옮기는 대상이 스레드를
+//! 차지하지 못하고 스레드의 시간이 `@SHARE`로 준 몫(1~`MAX_SHARE`, 주지 않으면 `DEFAULT_SHARE`)에 비례해
+//! 나뉜다.
+//! `-stats`를 켜면 핸들러가 준비 소식과 차례마다 걸린 시간을 직접 재서 `-pair`별로 모으고, 1초마다 모든
+//! 스레드의 합을 찍는다. 런타임이 몫을 나눌 때 셈한 값을 읽어 오는 것이 아니다.
+//!
+//! 그룹을 만든 스레드에서는 한 소켓의 차례와 준비 소식이 잇달아 올 수 있다(`Handler::ready`의 문서).
+//! 그때 소식 쪽에서 차례 예산만큼을 또 옮기면 그 연결이 한 번에 예산의 두 배를 쓰므로, 바로 앞의 호출이
+//! 같은 소켓의 차례였던 소식에서는 옮기지 않고 차례를 청해 다음 차례로 미룬다.
 //!
 //! TLS는 쪽마다 따로 켠다. `-tls-cert`와 `-tls-key`를 주면 클라이언트의 TLS를 여기서 받고,
 //! `-backend-tls`를 주면 대상에 TLS로 붙는다. 켜지 않은 쪽은 평문 그대로다. TLS인 쪽의 소켓은
@@ -28,7 +39,9 @@
 
 use dbcorgi_pool::mio::net::TcpStream;
 use dbcorgi_pool::mio::Interest;
-use dbcorgi_pool::{Builder, Context, Handler, Id, Ready, TimerId};
+use dbcorgi_pool::{
+    Builder, Context, Group, Handler, Id, Ready, TimerId, DEFAULT_SHARE, MAX_SHARE,
+};
 use dbcorgi_pool_tls::rustls::pki_types::pem::PemObject;
 use dbcorgi_pool_tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use dbcorgi_pool_tls::rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -46,13 +59,25 @@ const CLIENT: usize = 0;
 const BACKEND: usize = 1;
 
 // 스레드별 집계. 다른 스레드의 것과 캐시 줄을 나눠 쓰지 않도록 128바이트 경계에 맞춘다.
-#[derive(Default)]
 #[repr(align(128))]
 struct Counters {
     // 지금 열려 있는 연결 수.
     conns: AtomicUsize,
     // 읽어서 반대쪽으로 넘긴 횟수. 통계 스레드가 읽고 0으로 되돌린다.
     forwards: AtomicU64,
+    // `-pair`별로, 이 스레드가 그 그룹의 연결을 돌리는 데 쓴 시간(나노초). `-stats`를 켰을 때만 잰다.
+    // 통계 스레드가 읽고 0으로 되돌린다.
+    group_nanos: Box<[AtomicU64]>,
+}
+
+impl Counters {
+    fn new(pairs: usize) -> Counters {
+        Counters {
+            conns: AtomicUsize::new(0),
+            forwards: AtomicU64::new(0),
+            group_nanos: (0..pairs).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
 }
 
 // 연결의 한쪽 소켓. 평문이거나 TLS다. 방향을 돌리는 코드는 둘을 가리지 않고 읽고 쓴다. TLS 스트림은
@@ -169,6 +194,8 @@ enum Turn {
 }
 
 struct Conn {
+    // 이 연결이 들어온 듣기 소켓(`-pair`)의 번호.
+    pair: usize,
     socks: [Sock; 2],
     ids: [Id; 2],
     pipes: [Pipe; 2],
@@ -275,6 +302,8 @@ fn connected(stream: &TcpStream) -> io::Result<bool> {
 // 듣기 소켓 하나의 대상.
 struct Target {
     addr: SocketAddr,
+    // 이 대상의 그룹이 스레드마다 갖는 몫.
+    share: u32,
     // 대상에 TLS로 붙을 때 쓰는 설정과, 대상의 인증서에서 확인할 이름. 없으면 평문으로 붙는다.
     tls: Option<(Arc<ClientConfig>, ServerName<'static>)>,
 }
@@ -283,6 +312,8 @@ struct Target {
 struct Relay {
     // 듣기 소켓 번호별 대상.
     targets: Arc<[Target]>,
+    // 듣기 소켓 번호별로, 그 대상의 연결을 넣는 이 스레드의 그룹.
+    groups: Vec<Group>,
     // 클라이언트의 TLS를 받을 때 쓰는 설정. 없으면 클라이언트 쪽은 평문이다.
     client_tls: Option<Arc<ServerConfig>>,
     // 스레드별 집계. 이 스레드는 자기 번호의 것만 쓴다.
@@ -295,6 +326,12 @@ struct Relay {
     connect_timeout: Duration,
     // 어느 방향으로도 바이트가 오가지 않으면 연결을 닫기까지의 시간. 없으면 닫지 않는다.
     idle_timeout: Option<Duration>,
+    // 그룹별로 쓴 시간을 재는가(`-stats`).
+    stats: bool,
+    // 바로 앞의 핸들러 호출이 차례였으면 그 소켓의 번호. 이어서 온 같은 소켓의 소식에서는 바이트를
+    // 옮기지 않고 다음 차례로 미룬다. 사이에 스레드가 다른 일을 했더라도(다음 바퀴의 소식) 미루는 것은
+    // 차례를 한 번 더 거칠 뿐이라 해가 없다.
+    turned: Option<Id>,
 }
 
 // v[at]에 값을 둔다. 모자라면 늘린다.
@@ -306,9 +343,9 @@ fn put<T: Default>(v: &mut Vec<T>, at: usize, value: T) {
 }
 
 impl Relay {
-    // 받은 클라이언트의 대상에 연결을 걸고, 두 소켓을 등록해 연결로 묶는다. connect는 논블로킹이라
-    // 여기서 기다리지 않는다. 맺어졌다는 사실은 대상 소켓의 쓰기 소식으로 안다. TLS를 켠 쪽은 소켓을
-    // TlsStream에 싼다. 싸는 일은 소켓을 읽거나 쓰지 않는다.
+    // 받은 클라이언트의 대상에 연결을 걸고, 두 소켓을 그 대상의 그룹에 등록해 연결로 묶는다. connect는
+    // 논블로킹이라 여기서 기다리지 않는다. 맺어졌다는 사실은 대상 소켓의 쓰기 소식으로 안다. TLS를 켠
+    // 쪽은 소켓을 TlsStream에 싼다. 싸는 일은 소켓을 읽거나 쓰지 않는다.
     fn open(
         &mut self,
         cx: &mut Context<'_, ()>,
@@ -334,9 +371,10 @@ impl Relay {
             }
             None => Sock::Plain(backend),
         };
+        let group = self.groups[listener];
         let both = Interest::READABLE | Interest::WRITABLE;
-        let backend_id = cx.register(backend.socket_mut(), both)?;
-        let client_id = match cx.register(client.socket_mut(), both) {
+        let backend_id = cx.register_in(group, backend.socket_mut(), both)?;
+        let client_id = match cx.register_in(group, client.socket_mut(), both) {
             Ok(id) => id,
             Err(e) => {
                 let _ = cx.deregister(backend_id, backend.socket_mut());
@@ -347,6 +385,7 @@ impl Relay {
         put(&mut self.routes, client_id.slot(), (key, CLIENT));
         put(&mut self.routes, backend_id.slot(), (key, BACKEND));
         let conn = Conn {
+            pair: listener,
             socks: [client, backend],
             ids: [client_id, backend_id],
             pipes: [Pipe::new(), Pipe::new()],
@@ -465,6 +504,74 @@ impl Relay {
         }
     }
 
+    // 연결 하나의 일(준비 소식이나 차례)을 한다. `-stats`를 켰으면 걸린 시간을 그 연결의 그룹에 더한다.
+    fn timed(
+        &mut self,
+        cx: &mut Context<'_, ()>,
+        key: usize,
+        work: impl FnOnce(&mut Relay, &mut Context<'_, ()>),
+    ) {
+        // 일을 하다가 연결이 닫힐 수 있으므로 어느 그룹의 연결인지 먼저 알아 둔다.
+        let Some(conn) = self.conns[key].as_ref() else {
+            return;
+        };
+        let pair = conn.pair;
+        let started = self.stats.then(Instant::now);
+        work(self, cx);
+        if let Some(started) = started {
+            let nanos = started.elapsed().as_nanos() as u64;
+            self.counters[cx.thread()].group_nanos[pair].fetch_add(nanos, Relaxed);
+        }
+    }
+
+    // s쪽 방향을 돌린다. `defer`면 지금 돌리지 않고 그 방향의 차례를 청해 미룬다. 방향 s는 `socks[s]`에서
+    // 읽으므로 그 소켓의 번호로 청한 차례가 그 방향을 돌린다.
+    fn drive(&mut self, cx: &mut Context<'_, ()>, key: usize, s: usize, defer: bool) {
+        if !defer {
+            return self.pump(cx, key, s);
+        }
+        if let Some(conn) = self.conns[key].as_ref() {
+            cx.request_turn(conn.ids[s]);
+        }
+    }
+
+    // 연결 `key`의 sock쪽 소켓에 소식이 왔다. 읽을 수 있다는 소식은 그 소켓에서 읽는 sock쪽 방향에,
+    // 쓸 수 있다는 소식은 그 소켓에 쓰는 반대쪽 방향에 전한다. `defer`면 두 방향을 지금 돌리지 않고
+    // 다음 차례로 미룬다. 맺는 일과 TLS 세션에 남은 암호문을 내보내는 일은 미루지 않는다.
+    fn on_ready(
+        &mut self,
+        cx: &mut Context<'_, ()>,
+        key: usize,
+        sock: usize,
+        ready: Ready,
+        defer: bool,
+    ) {
+        let Some(conn) = self.conns[key].as_mut() else {
+            return;
+        };
+        if !conn.established {
+            // 맺는 중이다. 이 소식으로 맺는 일을 한 걸음 진행한다.
+            return self.establish(cx, key, sock == BACKEND && ready.is_writable());
+        }
+        if ready.is_readable() {
+            self.drive(cx, key, sock, defer);
+        }
+        if ready.is_writable() {
+            // 앞의 방향이 연결을 닫았을 수 있다.
+            let Some(conn) = self.conns[key].as_mut() else {
+                return;
+            };
+            // 이 소켓의 TLS 세션에 남은 암호문을 내보낸다. 이 소켓에 쓰는 방향에 밀린 평문이 없거나
+            // 그 방향이 이미 끝났어도, 세션에는 암호문(마지막 데이터, close_notify)이 남아 있을 수 있다.
+            if conn.socks[sock].flush().is_err() {
+                return self.abort(cx, key);
+            }
+            self.drive(cx, key, 1 - sock, defer);
+            self.finish(cx, key);
+        }
+        self.touch(key);
+    }
+
     // 두 소켓의 등록을 풀고 연결을 버린다. 소켓은 버려지면서 닫힌다.
     fn close(&mut self, cx: &mut Context<'_, ()>, key: usize) {
         let Some(mut conn) = self.conns[key].take() else {
@@ -499,41 +606,23 @@ impl Handler for Relay {
         eprintln!("accept on listener {listener}: {error}");
     }
 
-    // sock쪽 소켓에 소식이 왔다. 읽을 수 있다는 소식은 그 소켓에서 읽는 sock쪽 방향에,
-    // 쓸 수 있다는 소식은 그 소켓에 쓰는 반대쪽 방향에 전한다.
     fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, ready: Ready) {
         let (key, sock) = self.routes[id.slot()];
-        let Some(conn) = self.conns[key].as_mut() else {
-            return;
-        };
-        if !conn.established {
-            // 맺는 중이다. 이 소식으로 맺는 일을 한 걸음 진행한다.
-            return self.establish(cx, key, sock == BACKEND && ready.is_writable());
-        }
-        if ready.is_readable() {
-            self.pump(cx, key, sock);
-        }
-        if ready.is_writable() {
-            // 앞의 방향이 연결을 닫았을 수 있다.
-            let Some(conn) = self.conns[key].as_mut() else {
-                return;
-            };
-            // 이 소켓의 TLS 세션에 남은 암호문을 내보낸다. 이 소켓에 쓰는 방향에 밀린 평문이 없거나
-            // 그 방향이 이미 끝났어도, 세션에는 암호문(마지막 데이터, close_notify)이 남아 있을 수 있다.
-            if conn.socks[sock].flush().is_err() {
-                return self.abort(cx, key);
-            }
-            self.pump(cx, key, 1 - sock);
-            self.finish(cx, key);
-        }
-        self.touch(key);
+        // 이 소켓의 차례에 곧바로 이어서 온 소식인가. 그 차례가 이미 예산만큼 옮겼다.
+        let defer = self.turned.take() == Some(id);
+        self.timed(cx, key, |relay, cx| {
+            relay.on_ready(cx, key, sock, ready, defer)
+        });
     }
 
-    // 차례 예산을 다 써서 물러났던 방향의 다음 차례.
+    // 차례 예산을 다 써서 물러났던 방향, 또는 소식에서 미뤄 둔 방향의 다음 차례.
     fn turn(&mut self, cx: &mut Context<'_, ()>, id: Id) {
         let (key, s) = self.routes[id.slot()];
-        self.pump(cx, key, s);
-        self.touch(key);
+        self.timed(cx, key, |relay, cx| {
+            relay.pump(cx, key, s);
+            relay.touch(key);
+        });
+        self.turned = Some(id);
     }
 
     // 연결의 타이머가 울렸다. `key`는 타이머를 걸 때 실은 연결 열쇠다.
@@ -573,8 +662,14 @@ impl Handler for Relay {
     }
 }
 
-// 1초마다 스레드 수, 스레드별 연결 수, 그 1초 동안의 전달 횟수를 찍는다.
+// 1초마다 스레드 수, 스레드별 연결 수, 그 1초 동안의 전달 횟수와 `-pair`별로 쓴 시간을 찍는다.
+// `handler_ms`는 그 1초 동안 모든 스레드가 그 `-pair`의 연결을 돌리는 데 쓴 시간(밀리초)의 합이고,
+// `handler_pct`는 그 합에서 각 `-pair`가 차지한 비율이다. 둘 다 `-pair`를 준 순서다.
+//
+// 핸들러가 자기 호출을 직접 잰 값이고, 런타임이 몫을 나눌 때 셈한 값이 아니다. 몫은 스레드마다 따로
+// 나뉘므로, 스레드마다 연결의 구성이 다르면 모든 스레드를 합친 이 비율은 몫의 비율과 같지 않다.
 fn stats(counters: &[Counters]) -> ! {
+    let pairs = counters[0].group_nanos.len();
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let conns: Vec<String> = counters
@@ -582,18 +677,37 @@ fn stats(counters: &[Counters]) -> ! {
             .map(|c| c.conns.load(Relaxed).to_string())
             .collect();
         let forwards: u64 = counters.iter().map(|c| c.forwards.swap(0, Relaxed)).sum();
+        let spent: Vec<u64> = (0..pairs)
+            .map(|pair| {
+                let nanos = counters
+                    .iter()
+                    .map(|c| c.group_nanos[pair].swap(0, Relaxed));
+                nanos.sum()
+            })
+            .collect();
+        let total = spent.iter().sum::<u64>().max(1) as f64;
+        let millis: Vec<String> = spent
+            .iter()
+            .map(|&nanos| format!("{:.1}", nanos as f64 / 1e6))
+            .collect();
+        let percent: Vec<String> = spent
+            .iter()
+            .map(|&nanos| format!("{:.1}", nanos as f64 * 100.0 / total))
+            .collect();
         eprintln!(
-            "stats threads={} conns={} forwards={}",
+            "stats threads={} conns={} forwards={} handler_ms={} handler_pct={}",
             counters.len(),
             conns.join(","),
-            forwards
+            forwards,
+            millis.join(","),
+            percent.join(",")
         );
     }
 }
 
 struct Args {
-    // (듣는 주소, 대상 주소)
-    pairs: Vec<(String, String)>,
+    // (듣는 주소, 대상 주소, 몫)
+    pairs: Vec<(String, String, u32)>,
     threads: usize,
     connect_timeout: Duration,
     idle_timeout: Option<Duration>,
@@ -607,9 +721,13 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: redis_relay -pair LISTEN=TARGET [-pair ...] -threads N \
+        "usage: redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N \
          [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats] \
-         [-tls-cert FILE -tls-key FILE] [-backend-tls -backend-ca FILE [-backend-name NAME]]"
+         [-tls-cert FILE -tls-key FILE] [-backend-tls -backend-ca FILE [-backend-name NAME]]\n\
+         SHARE: share of the pair's group on every thread, 1..={MAX_SHARE} (default {DEFAULT_SHARE})\n\
+         -stats: every second, per -pair in the order given, handler_ms = time the handler spent on \
+         that pair's connections summed over all threads, handler_pct = its part of the total; \
+         measured by the example itself, not the runtime's share accounting"
     );
     std::process::exit(2)
 }
@@ -635,12 +753,24 @@ fn parse() -> Args {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "-pair" => match args.next().as_deref().and_then(|s| s.split_once('=')) {
-                Some((listen, target)) if !listen.is_empty() && !target.is_empty() => {
-                    pairs.push((listen.to_string(), target.to_string()));
+            "-pair" => {
+                let value = args.next().unwrap_or_else(|| usage());
+                // 몫은 라이브러리가 받는 범위여야 한다. 주지 않으면 기본 그룹의 처음 몫과 같다.
+                let (pair, share) = match value.rsplit_once('@') {
+                    Some((pair, share)) => (pair, share.parse().ok()),
+                    None => (value.as_str(), Some(DEFAULT_SHARE)),
+                };
+                match (pair.split_once('='), share) {
+                    (Some((listen, target)), Some(share))
+                        if !listen.is_empty()
+                            && !target.is_empty()
+                            && (1..=MAX_SHARE).contains(&share) =>
+                    {
+                        pairs.push((listen.to_string(), target.to_string(), share));
+                    }
+                    _ => usage(),
                 }
-                _ => usage(),
-            },
+            }
             "-threads" => threads = args.next().and_then(|s| s.parse().ok()).filter(|&n| n >= 1),
             "-connect-timeout-ms" => connect_timeout_ms = number(args.next()),
             "-idle-timeout-s" => idle_timeout_s = number(args.next()),
@@ -751,22 +881,31 @@ fn main() -> io::Result<()> {
     };
     let mut builder = Builder::new().threads(args.threads);
     let mut targets = Vec::with_capacity(args.pairs.len());
-    for (listen, target) in &args.pairs {
+    for (listen, target, share) in &args.pairs {
         builder = builder.listen(resolve(listen)?);
         let tls = match &backend_tls {
             Some((config, name)) => Some((Arc::clone(config), backend_name(target, *name)?)),
             None => None,
         };
         let addr = resolve(target)?;
-        targets.push(Target { addr, tls });
+        let share = *share;
+        targets.push(Target { addr, share, tls });
     }
     let targets: Arc<[Target]> = targets.into();
-    let counters: Arc<[Counters]> = (0..args.threads).map(|_| Counters::default()).collect();
+    let counters: Arc<[Counters]> = (0..args.threads)
+        .map(|_| Counters::new(targets.len()))
+        .collect();
 
     let runtime = {
         let (targets, counters) = (Arc::clone(&targets), Arc::clone(&counters));
         let (connect_timeout, idle_timeout) = (args.connect_timeout, args.idle_timeout);
-        builder.start(move |_cx| Relay {
+        let stats = args.stats;
+        builder.start(move |cx| Relay {
+            // 대상마다 이 스레드의 그룹을 하나씩 만든다. 몫은 인자를 읽을 때 범위를 확인했다.
+            groups: targets
+                .iter()
+                .map(|target| cx.create_group(target.share).expect("share in range"))
+                .collect(),
             targets: Arc::clone(&targets),
             client_tls: client_tls.clone(),
             counters: Arc::clone(&counters),
@@ -774,14 +913,17 @@ fn main() -> io::Result<()> {
             routes: Vec::new(),
             connect_timeout,
             idle_timeout,
+            stats,
+            turned: None,
         })?
     };
     for (addr, target) in runtime.local_addrs().iter().zip(targets.iter()) {
         eprintln!(
-            "redis_relay threads={} listen={addr} target={} connect_timeout={:?} idle_timeout={:?} \
-             client_tls={} backend_tls={}",
+            "redis_relay threads={} listen={addr} target={} share={} connect_timeout={:?} \
+             idle_timeout={:?} client_tls={} backend_tls={}",
             args.threads,
             target.addr,
+            target.share,
             args.connect_timeout,
             args.idle_timeout,
             args.tls.is_some(),

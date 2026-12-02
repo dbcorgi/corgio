@@ -1,9 +1,10 @@
 //! 쓰는 쪽이 구현하는 [`Handler`]와, 호출마다 빌려주는 [`Context`].
 
 use crate::handle::Handle;
-use crate::sources::{Id, Kind, Sources};
+use crate::shares::Group;
+use crate::sources::{Id, Kind, Ready, Sources};
 use crate::timers::{Owner, TimerId, Timers};
-use mio::event::{Event, Source};
+use mio::event::Source;
 use mio::net::TcpStream;
 use mio::{Interest, Registry};
 use std::fmt;
@@ -33,9 +34,50 @@ use std::time::{Duration, Instant};
 /// # 차례 예산
 ///
 /// 한 연결이 스레드를 오래 붙들지 않도록, 한 번의 호출에서는 [`Context::turn_budget`] 바이트까지만
-/// 처리하고 [`Context::request_turn`]으로 물러난다. 청한 차례는 같은 스레드의 다른 일이 돌 기회를 가진
-/// 뒤에 [`turn`](Handler::turn)으로 꼭 한 번 돌아온다. 차례들 사이의 순서는 약속하지 않는다.
-/// 예산을 지키는 일은 핸들러의 몫이다.
+/// 처리하고 [`Context::request_turn`]으로 물러난다. 청한 차례는 그 호출이 돌아간 뒤에
+/// [`turn`](Handler::turn)으로 꼭 한 번 돌아온다. 같은 그룹에서 먼저 줄 선 소스의 일이 그보다 먼저
+/// 돌고, 다른 그룹의 일과는 몫에 따라 번갈아 돈다. 예산을 지키는 일은 핸들러의 몫이다.
+///
+/// # 그룹과 몫
+///
+/// 소스는 그룹([`Group`])에 넣을 수 있다([`Context::register_in`]). 그룹을 만든 스레드에서는 준비
+/// 소식과 청한 차례가 곧바로 전해지지 않고 그 소스의 그룹에 줄 섰다가 전해지며, 여러 그룹에 일이 줄 서
+/// 있으면 스레드가 [`ready`](Handler::ready)와 [`turn`](Handler::turn)에 쓰는 시간이 그룹의 몫에
+/// 비례해 나뉜다. 몫에 대해 무엇을 약속하는지는 [`Group`]에 적혀 있다.
+///
+/// 그룹을 만든 스레드는 줄 선 일을 한 번에 0.5밀리초까지만, 그리고 시작할 때 줄 서 있던 수만큼만 돌린
+/// 뒤 Poll로 돌아가 새 소식을 줄 세우고 기한이 된 타이머, 메시지, 멈춤 표시를 살핀다. 시간은 일 하나가
+/// 끝날 때마다 재므로, 돌고 있던 일 하나(같은 소스의 `turn`과 `ready`가 붙어 있으면 두 호출)는
+/// 0.5밀리초를 넘겨서도 끝까지 돈다. 첫 그룹을 만든 호출이 돌아간 뒤에 도는 일부터 이렇게 한다.
+///
+/// 그룹을 만들지 않은 스레드(그룹이 기본 그룹 하나뿐인 스레드)에서는 나눌 것이 없다. 준비 소식은
+/// Poll에서 받은 자리에서 전해지고, 청한 차례는 한 바퀴에 한 번씩 줄 선 순서대로 돈다. 시간은 재지
+/// 않는다.
+///
+/// # 전달에 대한 약속
+///
+/// 위의 두 가지 스레드는 소식과 차례를 다르게 전한다. 스레드는 그룹을 만들면 앞의 방식으로, 만든 그룹을
+/// 모두 없애면 뒤의 방식으로 바뀐다. 어느 쪽에서든, 그리고 바뀌는 도중에도 지켜지는 약속은 셋이다.
+///
+/// - 살아 있는 등록에 온 준비 소식은 그 번호의 [`ready`](Handler::ready)로 전해진다. 따로 전해지거나,
+///   같은 번호에 나중에 전해지는 소식에 합쳐진다. 등록을 푼 번호로는 전해지지 않고, 그 번호에 와 있던
+///   소식은 버려진다.
+/// - 청한 차례는 그 등록이 살아 있는 동안 [`turn`](Handler::turn)으로 꼭 한 번 전해진다.
+/// - 기한이 된 타이머, 메시지, 멈춤([`Handle::stop`])은 소식과 차례가 아무리 밀려 있어도 굶지 않는다.
+///
+/// 런타임이 멈추면 아직 전하지 않은 것은 버려진다([`Handle::stop`]).
+///
+/// 그 밖의 것은 약속이 아니다. 두 가지 스레드에서 서로 다르고 앞으로 바뀔 수 있으니, 여기에 기대는
+/// 핸들러를 쓰면 안 된다.
+///
+/// - 준비 소식이 Poll에서 받은 그 바퀴에 전해지는지. 그룹을 만든 스레드에서는 그룹의 몫과 줄 순서에
+///   따라 뒤의 바퀴로 밀릴 수 있다.
+/// - 한 소스의 읽기 소식과 쓰기 소식이 한 번에 오는지 따로 오는지. 그룹을 만든 스레드에서는 줄 서 있는
+///   동안 온 소식이 하나로 합쳐진다.
+/// - 같은 번호의 `turn`과 `ready`가 잇달아 불리는지. 그룹을 만든 스레드에서는 차례가 줄 서 있는 동안
+///   소식이 오면 런타임이 `turn`을 부르고 곧바로 `ready`를 부른다. 그룹을 만들지 않은 스레드에서는 둘이
+///   따로, 대개 `ready`가 먼저 불린다.
+/// - 청한 차례가 오기 전에 스레드가 Poll을 거치는지([`Context::request_turn`]).
 ///
 /// # 오류와 패닉
 ///
@@ -95,9 +137,23 @@ pub trait Handler {
     ///
     /// 에지 트리거이므로 [트레이트 설명](Handler#에지-트리거)의 의무를 지켜야 한다. 소식은 까닭 없이
     /// 올 수도 있으니, 해 본 읽기나 쓰기가 `WouldBlock`이면 오류로 보지 말고 다음 소식을 기다린다.
+    ///
+    /// # 차례에 이어서 올 때
+    ///
+    /// 그룹을 만든 스레드에서, 이 소스에 청한 차례가 줄 서 있는 동안 소식이 왔으면 런타임은 그 소스의
+    /// [`turn`](Handler::turn)을 부르고 곧바로 이어서 이 메서드를 부른다. 두 메서드가 똑같이 차례
+    /// 예산만큼 읽고 쓰는 핸들러라면 그 소스는 이때 예산의 두 배까지 일한다. 그러지 않으려면 바로 앞의
+    /// 호출이 같은 번호의 `turn`이었을 때는 여기서 읽고 쓰지 말고 [`Context::request_turn`]으로 미룬다.
+    /// 미룬 일은 다음 차례에 하므로 소식을 잃지 않는다. `examples/redis_relay.rs`가 그렇게 한다.
+    ///
+    /// 둘이 붙어 오는지는 약속이 아니다([트레이트 설명](Handler#전달에-대한-약속)). 그룹을 만들지 않은
+    /// 스레드에서는 붙어 오지 않으므로, 그런 스레드만 쓰는 핸들러는 이 일을 하지 않아도 된다.
     fn ready(&mut self, cx: &mut Context<'_, Self::Message>, id: Id, ready: Ready);
 
     /// [`Context::request_turn`]으로 청한 차례가 돌아왔다.
+    ///
+    /// 그룹을 만든 스레드에서는 이 호출에 곧바로 이어서 같은 번호의 [`ready`](Handler::ready)가 불릴 수
+    /// 있다(그 메서드의 "차례에 이어서 올 때").
     ///
     /// 기본 구현은 아무 일도 하지 않는다.
     fn turn(&mut self, cx: &mut Context<'_, Self::Message>, id: Id) {
@@ -117,8 +173,8 @@ pub trait Handler {
     /// 불릴 때 `timer`는 이미 죽은 번호다. 다시 울리게 하려면 새로 건다.
     ///
     /// 지금 런타임은 이벤트 루프 한 바퀴에서 기한이 된 타이머, 준비 소식, 메시지, 청한 차례의 순서로
-    /// 일한다. 이 순서는 약속이 아니다. 약속하는 것은 기한이 된 타이머가 다른 일에 밀려 굶지 않는다는
-    /// 것뿐이다.
+    /// 일한다. 그룹을 만든 스레드에서는 준비 소식이 청한 차례와 함께 맨 뒤에 돈다. 이 순서는 약속이
+    /// 아니다. 약속하는 것은 기한이 된 타이머가 다른 일에 밀려 굶지 않는다는 것뿐이다.
     ///
     /// 기본 구현은 아무 일도 하지 않는다.
     fn timer(&mut self, cx: &mut Context<'_, Self::Message>, timer: TimerId, data: usize) {
@@ -126,39 +182,8 @@ pub trait Handler {
     }
 }
 
-/// 소스에 온 준비 소식.
-///
-/// 닫힘과 오류는 OS에 따라 어느 표시로 올지 정해져 있지 않다. 그래서 따로 알리지 않고, 읽는 쪽이
-/// 닫힌 것은 읽기 소식에, 쓰는 쪽이 닫힌 것은 쓰기 소식에, 오류는 양쪽 소식에 넣는다. 핸들러는 읽거나
-/// 써 보고 그 결과(0바이트, 오류)로 닫힘과 오류를 안다.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ready {
-    readable: bool,
-    writable: bool,
-}
-
-impl Ready {
-    pub(crate) fn from_event(event: &Event) -> Ready {
-        let failed = event.is_error();
-        Ready {
-            readable: event.is_readable() || event.is_read_closed() || failed,
-            writable: event.is_writable() || event.is_write_closed() || failed,
-        }
-    }
-
-    /// 읽어 볼 차례다: 읽을 데이터가 왔거나, 상대가 보내기를 끝냈거나, 오류가 났다.
-    pub fn is_readable(self) -> bool {
-        self.readable
-    }
-
-    /// 써 볼 차례다: 쓸 자리가 났거나(논블로킹 연결이 맺어진 것도 여기에 든다), 쓰는 쪽이 닫혔거나,
-    /// 오류가 났다.
-    pub fn is_writable(self) -> bool {
-        self.writable
-    }
-}
-
-/// 핸들러 호출마다 빌려주는 그 스레드의 창구: 소스 등록, 차례 청하기, 타이머, 스레드 정보, 메시지 손잡이.
+/// 핸들러 호출마다 빌려주는 그 스레드의 창구: 소스 등록, 그룹과 몫, 차례 청하기, 타이머, 스레드 정보,
+/// 메시지 손잡이.
 pub struct Context<'a, M> {
     pub(crate) registry: &'a Registry,
     pub(crate) sources: &'a mut Sources,
@@ -169,8 +194,8 @@ pub struct Context<'a, M> {
 }
 
 impl<M> Context<'_, M> {
-    /// 소스를 이 스레드의 Poll에 등록하고 그 번호를 돌려준다. 이 뒤로 `interest`에 든 준비 소식이
-    /// 그 번호와 함께 [`Handler::ready`]로 온다.
+    /// 소스를 이 스레드의 Poll에 등록해 기본 그룹([`Group::default`])에 넣고 그 번호를 돌려준다.
+    /// 이 뒤로 `interest`에 든 준비 소식이 그 번호와 함께 [`Handler::ready`]로 온다.
     ///
     /// 소스는 등록을 풀 때까지 살아 있어야 하고, 이 스레드를 떠나면 안 된다.
     ///
@@ -187,17 +212,76 @@ impl<M> Context<'_, M> {
     where
         S: Source + AsRawFd + ?Sized,
     {
-        let Some(id) = self.sources.insert(Kind::Source, source.as_raw_fd()) else {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "source is already registered on this thread",
-            ));
-        };
+        self.register_in(Group::default(), source, interest)
+    }
+
+    /// 소스를 이 스레드의 Poll에 등록해 `group`에 넣는다. 그 밖에는 [`register`](Context::register)와
+    /// 같다. 이 소스의 준비 소식과 청한 차례는 그 그룹의 몫 안에서 전해진다. 소스의 그룹은 등록을 풀
+    /// 때까지 바뀌지 않는다.
+    ///
+    /// # Errors
+    ///
+    /// [`register`](Context::register)의 오류에 더해, `group`이 죽은 번호면
+    /// [`NotFound`](io::ErrorKind::NotFound)를 돌려준다. 이때도 번호는 만들어지지 않는다.
+    pub fn register_in<S>(
+        &mut self,
+        group: Group,
+        source: &mut S,
+        interest: Interest,
+    ) -> io::Result<Id>
+    where
+        S: Source + AsRawFd + ?Sized,
+    {
+        let id = self
+            .sources
+            .insert(Kind::Source, source.as_raw_fd(), group)?;
         if let Err(error) = self.registry.register(source, id.token(), interest) {
             self.sources.remove(id);
             return Err(error);
         }
         Ok(id)
+    }
+
+    /// 몫이 `share`인 그룹을 이 스레드에 만든다. 몫은 1부터 [`MAX_SHARE`](crate::MAX_SHARE)(10000)까지의
+    /// 정수이고, 다른 그룹의 몫과 견준 비율만 뜻이 있다. 기본 그룹의 처음 몫은
+    /// [`DEFAULT_SHARE`](crate::DEFAULT_SHARE)(100)다. 무엇을 어떻게 나누는지는 [`Group`]에 적혀 있다.
+    ///
+    /// 그룹이 기본 그룹 말고도 있는 동안, 스레드는 준비 소식을 줄 세우고 줄에서 일을 하나 꺼내 전할
+    /// 때마다 시계를 한 번 읽는다. 이 호출이 돌아간 뒤에 도는 일부터 그렇게 한다. 그 스레드의 모든
+    /// 소스가, 기본 그룹에 남은 소스도 이때부터 달리 전해진다
+    /// ([`Handler`](Handler#전달에-대한-약속)). 다음에 일할 그룹을 고르는 데 드는 일은 일이 줄 서 있는
+    /// 그룹 수의 로그에 비례한다.
+    ///
+    /// # Errors
+    ///
+    /// 몫이 범위 밖이면 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려주고 그룹을 만들지 않는다.
+    pub fn create_group(&mut self, share: u32) -> io::Result<Group> {
+        self.sources.shares.create(share)
+    }
+
+    /// 그룹의 몫을 바꾼다. 시간은 일이 끝날 때 그때의 몫으로 셈하므로, 지금 돌고 있는 일(이 호출을 한
+    /// 핸들러 호출)이 그 그룹의 것이면 그 일부터 새 몫으로 셈한다. 이미 셈한 시간은 다시 셈하지 않는다.
+    /// 기본 그룹의 몫도 바꿀 수 있다.
+    ///
+    /// # Errors
+    ///
+    /// `group`이 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)를, 몫이 범위
+    /// (1~[`MAX_SHARE`](crate::MAX_SHARE)) 밖이면 [`InvalidInput`](io::ErrorKind::InvalidInput)을
+    /// 돌려주고 아무것도 바꾸지 않는다.
+    pub fn set_share(&mut self, group: Group, share: u32) -> io::Result<()> {
+        self.sources.shares.set_share(group, share)
+    }
+
+    /// 그룹을 없앤다. 이 호출이 돌아오면 `group`은 죽은 번호다. 그 그룹에 등록한 소스의 등록을 모두 푼
+    /// 뒤에 불러야 한다.
+    ///
+    /// # Errors
+    ///
+    /// `group`이 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)를, 기본 그룹이면
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput)을, 그 그룹에 등록된 소스가 남아 있으면
+    /// [`ResourceBusy`](io::ErrorKind::ResourceBusy)를 돌려주고 아무것도 바꾸지 않는다.
+    pub fn remove_group(&mut self, group: Group) -> io::Result<()> {
+        self.sources.shares.remove(group)
     }
 
     /// 등록한 소스가 받을 준비 소식의 종류를 바꾼다. 번호는 그대로다. `interest`는 앞의 것을 대신한다.
@@ -233,9 +317,21 @@ impl<M> Context<'_, M> {
         self.registry.deregister(source)
     }
 
-    /// `id`의 다음 차례를 청한다. 이 호출이 돌아간 뒤, 이 스레드의 다른 일이 돌 기회를 가진 다음에
-    /// [`Handler::turn`]이 그 번호로 꼭 한 번 불린다. 차례가 오기 전에 또 청해도 한 번만 불린다.
-    /// 청한 차례들 사이의 순서는 약속하지 않는다.
+    /// `id`의 다음 차례를 청한다. 지금 도는 핸들러 호출이 돌아간 뒤에 [`Handler::turn`]이 그 번호로
+    /// 꼭 한 번 불린다. 차례가 오기 전에 또 청해도 한 번만 불린다. 그 전에 등록을 풀면 불리지 않는다.
+    ///
+    /// 차례는 그 소스의 그룹에 줄 선다. 같은 그룹에서 먼저 줄 선 소스들의 일이 먼저 돈다. 다른 그룹의
+    /// 일과 어느 쪽이 먼저인지는 몫이 정한다([`Group`]). 그래서 그룹에 줄 선 소스가 이것뿐이면 다른
+    /// 그룹의 일을 사이에 두지 않고 잇달아 올 수도 있다.
+    ///
+    /// 차례가 오기 전에 스레드가 Poll을 거치는지는 약속하지 않는다. 지금은 이렇다. 그룹을 만들지 않은
+    /// 스레드에서 [`Handler::turn`] 안에서 청한 차례는 Poll을 한 번 거친 뒤에 온다. 그 밖의 호출 안에서
+    /// 청한 차례는 같은 바퀴의 끝에 올 수 있다. 그룹을 만든 스레드에서는 어디서 청했든 같은 바퀴에 올 수
+    /// 있다. 어느 때든 스레드의 나머지 일(타이머, 메시지, 새 준비 소식을 받는 일)은 굶지 않는다
+    /// ([트레이트 설명](Handler#그룹과-몫)).
+    ///
+    /// 그룹을 만든 스레드에서, 차례가 줄 서 있는 동안 같은 소스에 준비 소식이 오면 둘은 한 번에
+    /// 전해진다. 런타임이 `turn`을 부르고 곧바로 `ready`를 부른다([`Handler::ready`]).
     ///
     /// 차례 예산을 다 써서 물러날 때 쓴다. 죽은 번호면 아무 일도 하지 않는다.
     pub fn request_turn(&mut self, id: Id) {
@@ -254,7 +350,9 @@ impl<M> Context<'_, M> {
     /// - 많아야 한 번 울린다. 울리거나 취소되면 번호는 죽는다.
     /// - 기한 전에는 울리지 않는다. 얼마나 늦게 울리는지는 약속하지 않는다. 다만 스레드는 이벤트 루프를
     ///   한 바퀴 돌 때마다 기한이 된 타이머를 살피므로, 소식이나 청한 차례로 바쁜 스레드에서도 타이머가
-    ///   굶지 않는다. 늦어지는 폭은 그 스레드가 한 바퀴에 하는 일만큼이다.
+    ///   굶지 않는다. 늦어지는 폭은 그 스레드가 한 바퀴에 하는 일만큼이다. 그룹을 만든 스레드에서는
+    ///   한 바퀴가 기한이 된 다른 타이머, 메시지 한 묶음(256개까지), 줄 선 일 0.5밀리초어치(돌고 있던
+    ///   일 하나는 끝까지 돈다)를 넘지 않는다.
     /// - [`cancel_timer`](Context::cancel_timer)가 `true`를 돌려준 타이머는 울리지 않는다.
     /// - 핸들러의 어느 메서드 안에서 걸거나 옮겨도 지켜진다. [`Handler::timer`] 안에서도 그렇다. 이미
     ///   지난 기한으로 건 타이머는 스레드의 다른 일이 돌 기회를 가진 뒤에 울린다.

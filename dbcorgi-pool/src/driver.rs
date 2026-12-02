@@ -1,22 +1,38 @@
 //! 스레드 하나의 이벤트 루프. 스레드는 자기 Poll 하나를 혼자 쓴다.
 //!
-//! 한 바퀴는 Poll에서 이벤트 묶음을 받고, 기한이 된 타이머를 울리고, 그 묶음의 소식을 전하고,
-//! 우편함에서 상한까지 꺼내고, 그때 청해져 있는 차례를 돌린다. 차례를 돌리는 동안 새로 청해진 차례는
-//! 다음 바퀴로 넘어간다. 그래서 청한 차례는 그 스레드의 다른 일이 돌 기회를 가진 뒤에 꼭 한 번
-//! 전해진다. 차례들 사이의 순서는 약속이 아니다.
+//! 한 바퀴는 Poll에서 이벤트 묶음을 받고, 기한이 된 타이머를 울리고, 그 묶음의 소식을 전하거나 줄
+//! 세우고, 우편함에서 상한까지 꺼내고, 줄 선 일을 한 조각 돌린다.
+//!
+//! 그룹이 기본 그룹 하나뿐인 스레드에서는 나눌 것이 없다. 소식은 받은 자리에서 바로 전하고, 줄에 서는
+//! 것은 청한 차례뿐이다(마지막 그룹을 없애기 전에 줄 선 소식이 있었다면 그것도 줄에서 전해진다). 한
+//! 조각은 조각을 시작할 때 줄 서 있던 일을 한 번씩 돌리는 것이고, 도는 동안 청해진 차례는 다음 바퀴로
+//! 넘어간다. 시계는 읽지 않는다.
+//!
+//! 그룹을 만든 스레드에서는 소식도 그 소스의 그룹에 줄 선다. 조각 안에서는 일을 하나 돌릴 때마다
+//! 걸린 시간을 그 그룹에 매기고 다음에 일할 그룹을 몫에 따라 다시 고른다(`shares`). 한 조각은 조각을
+//! 시작할 때 줄 서 있던 수까지, 그리고 [`SLICE`] 시간까지다. 조각이 끝나면 줄에 일이 남아 있어도 Poll로
+//! 돌아간다. 그래서 줄 선 일이 아무리 많아도, 타이머와 우편과 멈춤 표시를 살피는 일과 새 소식을 줄
+//! 세우는 일은 한 조각과 돌고 있던 일 하나보다 오래 밀리지 않는다. 줄 선 소식이 언제 전해지는지는 그
+//! 그룹의 몫과 줄 순서에 달렸다.
+//!
+//! 어느 쪽인지는 일을 하나 전할 때마다 그룹 수를 보고 정한다. 그래서 첫 그룹은 한 바퀴의 어디에서
+//! 생기든(타이머, 받은 자리에서 전하는 소식, 우편, 조각 안의 일) 그 호출이 돌아간 뒤의 일부터 위의
+//! 방식이 된다. 같은 묶음의 남은 소식은 줄에 서고, 조각의 남은 일에는 시간이 매겨지고 시간의 상한이
+//! 걸린다. 그 호출 자체는 시간을 재기 전에 시작했으므로 어느 그룹에도 매겨지지 않는다.
 //!
 //! 타이머는 바퀴마다 살핀다. 소식이나 차례로 바쁜 스레드도 바퀴를 돌 때마다 기한이 된 타이머를 울리고,
 //! 일이 없는 스레드는 가장 가까운 기한까지만 잔다.
 //!
-//! 한 바퀴 안의 순서(기한이 된 타이머, 준비 소식, 우편, 청한 차례)는 지금 구현이 그렇다는 것이지
-//! 약속이 아니다. 약속하는 것은 기한이 된 타이머가 다른 일에 밀려 굶지 않는다는 것뿐이다.
+//! 한 바퀴 안의 순서(기한이 된 타이머, 받은 자리에서 전하는 소식, 우편, 줄 선 일)는 지금 구현이 그렇다는
+//! 것이지 약속이 아니다. 약속하는 것은 기한이 된 타이머가 다른 일에 밀려 굶지 않는다는 것뿐이다.
 //!
 //! 멈춤 표시는 Poll에서 돌아온 직후에만 본다. 한 바퀴를 돌던 스레드는 그 바퀴를 마저 돌고 끝난다.
 
 use crate::handle::{Handle, Mail, Remote};
-use crate::handler::{Context, Handler, Ready};
+use crate::handler::{Context, Handler};
 use crate::net::{self, Listener};
-use crate::sources::{Id, Kind, Sources};
+use crate::shares::Group;
+use crate::sources::{Id, Kind, Ready, Sources, Work};
 use crate::timers::{Owner, Timers};
 use mio::{Events, Poll, Token, Waker};
 use std::io::{self, ErrorKind};
@@ -28,6 +44,13 @@ const WAKER: Token = Token(usize::MAX);
 
 // 한 바퀴에 우편함에서 꺼내는 우편 수의 상한. 우편이 몰려와도 같은 스레드의 다른 일이 굶지 않게 한다.
 const INBOX_BATCH: usize = 256;
+
+// 그룹을 만든 스레드가 한 바퀴에 줄 선 일을 돌리는 시간의 상한. 이 시간이 지나면 줄에 일이 남아 있어도
+// Poll로 돌아가 새 소식과 타이머, 우편을 살핀다. 방금 준비된 소스는 Poll을 거쳐야 줄에 서므로, 일이 드문
+// 그룹의 소식이 일이 몰린 그룹 뒤에서 기다리는 시간도 이 값에 묶인다. 짧을수록 빨리 살피지만 Poll을
+// 부르는 횟수가 는다. Seastar가 Poll 사이에 태스크를 돌리는 시간의 기본값(`reactor_options::task_quota_ms`,
+// "Max time (ms) between polls", 0.5)과 같은 값이다.
+const SLICE: Duration = Duration::from_micros(500);
 
 // Poll에서 한 번에 기다리는 시간의 상한(약 11.6일). 맥의 kevent는 기다릴 시간이 너무 길면 EINVAL을
 // 돌려준다. Go 런타임이 kqueue에서 같은 까닭으로 같은 값(1e6초)에서 자른다(runtime/netpoll_kqueue.go).
@@ -93,7 +116,11 @@ impl<M> Driver<M> {
     pub(crate) fn listen(&mut self, mut listener: Listener) -> io::Result<()> {
         let id = self
             .sources
-            .insert(Kind::Listener(self.listeners.len()), listener.raw_fd())
+            .insert(
+                Kind::Listener(self.listeners.len()),
+                listener.raw_fd(),
+                Group::default(),
+            )
             .expect("a new listening socket has an fd of its own");
         listener.register(self.poll.registry(), id)?;
         self.listeners.push(listener);
@@ -130,7 +157,7 @@ impl<M> Driver<M> {
         // 우편함에 아직 꺼내지 않은 우편이 있을 수 있는가.
         let mut mail_pending = false;
         loop {
-            let busy = sources.queued_turns() > 0 || mail_pending;
+            let busy = sources.shares.queued() > 0 || mail_pending;
             let timeout = poll_timeout(busy, timers.next_deadline());
             wait(&mut poll, &mut events, timeout)?;
             #[cfg(test)]
@@ -154,23 +181,33 @@ impl<M> Driver<M> {
                 while let Some((timer, owner)) = cx.timers.next_due() {
                     match owner {
                         Owner::Handler(data) => handler.timer(&mut cx, timer, data),
-                        // 아래의 차례 돌리기에서 이번 바퀴에 돈다.
+                        // 아래에서 줄 선 일을 돌릴 때 돈다.
                         Owner::Turn(id) => cx.sources.request_turn(id),
                     }
                 }
             }
 
+            // 그룹이 기본 그룹 하나뿐이면 소식을 받은 자리에서 전한다. 그룹을 만든 스레드에서는 그
+            // 소스의 그룹에 줄 세운다. 소식을 전하다가 첫 그룹이 생기면 이 묶음의 남은 소식부터 줄
+            // 세운다. 어느 쪽이든 같은 묶음의 앞선 일을 처리하다가 등록이 풀린 소스의 소식은 전해지지
+            // 않는다.
             for event in events.iter() {
                 if event.token() == WAKER {
                     mail_pending = true;
                     continue;
                 }
                 let id = Id::from_token(event.token());
-                match cx.sources.get(id) {
-                    Some(Kind::Source) => handler.ready(&mut cx, id, Ready::from_event(event)),
-                    Some(Kind::Listener(at)) => listeners[at].turn(id, &mut handler, &mut cx),
-                    // 같은 묶음의 앞선 소식을 처리하다가 등록이 풀린 소스의 소식이다.
-                    None => {}
+                let ready = Ready::from_event(event);
+                if cx.sources.shares.groups() > 1 {
+                    cx.sources.ready(id, ready);
+                } else if let Some(kind) = cx.sources.get(id) {
+                    let work = Work {
+                        id,
+                        kind,
+                        turn: false,
+                        ready: Some(ready),
+                    };
+                    dispatch(work, &mut handler, &mut cx, &mut listeners);
                 }
             }
 
@@ -178,16 +215,73 @@ impl<M> Driver<M> {
                 mail_pending = open_mail(&inbox, &mut handler, &mut cx);
             }
 
-            // 지금 큐에 있는 만큼만 돌린다. 도는 동안 청해진 차례는 다음 바퀴의 몫이다.
-            for _ in 0..cx.sources.queued_turns() {
-                match cx.sources.next_turn() {
-                    Some((id, Kind::Source)) => handler.turn(&mut cx, id),
-                    Some((id, Kind::Listener(at))) => listeners[at].turn(id, &mut handler, &mut cx),
-                    // 차례를 청한 뒤에 등록이 풀렸다.
-                    None => {}
+            run_slice(&mut handler, &mut cx, &mut listeners);
+        }
+    }
+}
+
+/// 줄 선 일을 한 조각 돌린다: 지금 줄 서 있는 수까지. 그래서 도는 동안 줄 선 것은 그룹이 하나뿐이면
+/// 다음 바퀴로 넘어간다.
+///
+/// 그룹을 만든 스레드에서는 일을 하나 돌릴 때마다 거기에 걸린 시간을 그 일의 그룹에 매기고, [`SLICE`]
+/// 시간이 지나면 줄에 일이 남아 있어도 조각을 끝낸다. 시계는 조각에서 한 번, 일이 끝날 때마다 한 번
+/// 읽는다. 앞의 일이 끝난 시각이 다음 일이 시작한 시각이다. 조각을 도는 중에 첫 그룹이 생기면 그
+/// 뒤의 일부터 그렇게 한다.
+fn run_slice<H: Handler>(
+    handler: &mut H,
+    cx: &mut Context<'_, H::Message>,
+    listeners: &mut [Listener],
+) {
+    let mut left = cx.sources.shares.queued();
+    // 지금 도는 일이 시작한 시각과 조각이 끝나는 시각. 그룹을 만든 스레드에서만 잰다.
+    let mut clock: Option<(Instant, Instant)> = None;
+    while left > 0 {
+        left -= 1;
+        if clock.is_none() && cx.sources.shares.groups() > 1 {
+            let start = Instant::now();
+            clock = Some((start, start + SLICE));
+        }
+        // 줄 선 뒤에 등록이 풀린 번호는 건너뛴다.
+        let Some(work) = cx.sources.pop() else {
+            continue;
+        };
+        dispatch(work, handler, cx, listeners);
+        if let Some((start, end)) = &mut clock {
+            let done = Instant::now();
+            let spent = done.duration_since(*start).as_nanos();
+            cx.sources
+                .shares
+                .charge(u64::try_from(spent).unwrap_or(u64::MAX));
+            if done >= *end {
+                return;
+            }
+            *start = done;
+        }
+    }
+}
+
+/// 소스 하나에 기다리던 일을 전한다. 청한 차례와 준비 소식이 함께 있으면 차례를 먼저 전하고 곧바로
+/// 소식을 전한다. 이 순서는 `Handler::ready`의 문서에 적혀 있고, 핸들러가 거기에 맞춰 예산을 아낀다.
+fn dispatch<H: Handler>(
+    work: Work,
+    handler: &mut H,
+    cx: &mut Context<'_, H::Message>,
+    listeners: &mut [Listener],
+) {
+    match work.kind {
+        Kind::Source => {
+            if work.turn {
+                handler.turn(cx, work.id);
+            }
+            if let Some(ready) = work.ready {
+                // 앞의 차례에서 등록이 풀렸으면 소식은 전하지 않는다.
+                if !work.turn || cx.sources.get(work.id).is_some() {
+                    handler.ready(cx, work.id, ready);
                 }
             }
         }
+        // 듣기 소켓은 소식이든 차례든 연결을 받는다.
+        Kind::Listener(at) => listeners[at].turn(work.id, handler, cx),
     }
 }
 
