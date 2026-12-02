@@ -793,17 +793,21 @@ struct Args {
     // 대상에 TLS로 붙을 때 믿을 인증 기관의 PEM 파일과, 대상의 인증서에서 확인할 이름. 이름이 없으면
     // 대상 주소의 호스트 부분을 쓴다.
     backend_tls: Option<(String, Option<String>)>,
+    // i번 스레드를 고정할 CPU 번호들. 주지 않으면 고정하지 않는다.
+    cpus: Option<Vec<usize>>,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N \
          [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats] \
-         [-tls-cert FILE -tls-key FILE] [-backend-tls -backend-ca FILE [-backend-name NAME]]\n\
+         [-tls-cert FILE -tls-key FILE] [-backend-tls -backend-ca FILE [-backend-name NAME]] \
+         [-cpus LIST]\n\
          SHARE: share of the pair's group on every thread, 1..={MAX_SHARE} (default {DEFAULT_SHARE})\n\
          -stats: every second, per -pair in the order given, handler_ms = time the handler spent on \
          that pair's connections summed over all threads, handler_pct = its part of the total; \
-         measured by the example itself, not the runtime's share accounting"
+         measured by the example itself, not the runtime's share accounting\n\
+         -cpus: comma-separated CPU numbers (e.g. 0,1,2,3); thread i is pinned to the i-th CPU"
     );
     std::process::exit(2)
 }
@@ -819,6 +823,13 @@ fn parse() -> Args {
     fn text(value: Option<String>) -> Option<String> {
         Some(value.unwrap_or_else(|| usage()))
     }
+    // 쉼표로 나눈 CPU 번호 목록을 읽는다.
+    fn cpu_list(value: Option<String>) -> Option<Vec<usize>> {
+        value
+            .and_then(|s| s.split(',').map(|n| n.parse().ok()).collect())
+            .map(Some)
+            .unwrap_or_else(|| usage())
+    }
     let mut pairs = Vec::new();
     let mut threads = None;
     let mut connect_timeout_ms = 5000;
@@ -826,6 +837,7 @@ fn parse() -> Args {
     let mut stats = false;
     let (mut tls_cert, mut tls_key) = (None, None);
     let (mut backend_tls, mut backend_ca, mut backend_name) = (false, None, None);
+    let mut cpus = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -856,6 +868,7 @@ fn parse() -> Args {
             "-backend-tls" => backend_tls = true,
             "-backend-ca" => backend_ca = text(args.next()),
             "-backend-name" => backend_name = text(args.next()),
+            "-cpus" => cpus = cpu_list(args.next()),
             _ => usage(),
         }
     }
@@ -881,6 +894,7 @@ fn parse() -> Args {
             stats,
             tls,
             backend_tls,
+            cpus,
         },
         _ => usage(),
     }
@@ -956,6 +970,9 @@ fn main() -> io::Result<()> {
         None => None,
     };
     let mut builder = Builder::new().threads(args.threads);
+    if let Some(cpus) = &args.cpus {
+        builder = builder.placement(corgio::Placement::Cpus(cpus.clone()));
+    }
     let mut targets = Vec::with_capacity(args.pairs.len());
     for (listen, target, share) in &args.pairs {
         builder = builder.listen(resolve(listen)?);
@@ -996,14 +1013,19 @@ fn main() -> io::Result<()> {
     for (addr, target) in runtime.local_addrs().iter().zip(targets.iter()) {
         eprintln!(
             "redis_relay threads={} listen={addr} target={} share={} connect_timeout={:?} \
-             idle_timeout={:?} client_tls={} backend_tls={}",
+             idle_timeout={:?} client_tls={} backend_tls={} cpus={}",
             args.threads,
             target.addr,
             target.share,
             args.connect_timeout,
             args.idle_timeout,
             args.tls.is_some(),
-            target.tls.is_some()
+            target.tls.is_some(),
+            args.cpus.as_ref().map_or("none".to_string(), |cpus| cpus
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")),
         );
     }
     if args.stats {

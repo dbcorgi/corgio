@@ -137,8 +137,30 @@ mod linux {
 #[cfg(windows)]
 #[test]
 fn a_thread_is_pinned_to_cpu_zero() {
-    let runtime = start(Builder::new().placement(Placement::Cpus(vec![0]))).unwrap();
+    use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadGroupAffinity};
+
+    // 핸들러를 만드는 함수 안에서 운영체제가 이 스레드에 준 친화도(그룹과 CPU 마스크)를 읽는다.
+    // 고정이 그 전에 끝났어야 한다.
+    let (seen_tx, seen_rx) = mpsc::channel();
+    let (tx, _rx) = mpsc::channel();
+    let runtime = Builder::new()
+        .placement(Placement::Cpus(vec![0]))
+        .start(move |_cx| {
+            let mut affinity = GROUP_AFFINITY::default();
+            // SAFETY: GetCurrentThread는 인자가 없고 늘 이 스레드를 가리키는 가짜 핸들을 돌려준다.
+            let thread = unsafe { GetCurrentThread() };
+            // SAFETY: thread는 지금 스레드의 핸들이고, affinity는 이 호출 동안 살아 있는 쓸 수 있는
+            // GROUP_AFFINITY다.
+            let ok = unsafe { GetThreadGroupAffinity(thread, &mut affinity) };
+            seen_tx
+                .send((ok != 0, affinity.Group, affinity.Mask))
+                .unwrap();
+            Reply(tx.clone())
+        })
+        .unwrap();
     assert_eq!(runtime.cpus(), [Some(0)]);
+    assert_eq!(seen_rx.recv().unwrap(), (true, 0, 1));
     runtime.stop();
     runtime.join().unwrap();
 }

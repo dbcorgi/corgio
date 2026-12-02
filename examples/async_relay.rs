@@ -285,17 +285,21 @@ struct Args {
     stats: bool,
     // 런타임의 차례 예산. 주지 않으면 런타임의 기본값이다.
     turn_budget: Option<usize>,
+    // i번 스레드를 고정할 CPU 번호들. 주지 않으면 고정하지 않는다.
+    cpus: Option<Vec<usize>>,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: async_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N \
-         [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats] [-turn-budget BYTES]\n\
+         [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats] [-turn-budget BYTES] \
+         [-cpus LIST]\n\
          SHARE: share of the pair's group on every thread, 1..={MAX_SHARE} (default {DEFAULT_SHARE})\n\
          -stats: every second, per -pair in the order given, handler_ms = time the tasks of that \
          pair's connections ran summed over all threads, handler_pct = its part of the total; \
          measured by the example itself, not the runtime's share accounting\n\
-         -turn-budget: bytes one task may read and write in one poll (default: the runtime's, 65536)"
+         -turn-budget: bytes one task may read and write in one poll (default: the runtime's, 65536)\n\
+         -cpus: comma-separated CPU numbers (e.g. 0,1,2,3); thread i is pinned to the i-th CPU"
     );
     std::process::exit(2)
 }
@@ -307,12 +311,20 @@ fn parse() -> Args {
             .and_then(|s| s.parse().ok())
             .unwrap_or_else(|| usage())
     }
+    // 쉼표로 나눈 CPU 번호 목록을 읽는다.
+    fn cpu_list(value: Option<String>) -> Option<Vec<usize>> {
+        value
+            .and_then(|s| s.split(',').map(|n| n.parse().ok()).collect())
+            .map(Some)
+            .unwrap_or_else(|| usage())
+    }
     let mut pairs = Vec::new();
     let mut threads = None;
     let mut connect_timeout_ms = 5000;
     let mut idle_timeout_s = 0;
     let mut stats = false;
     let mut turn_budget = None;
+    let mut cpus = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -342,6 +354,7 @@ fn parse() -> Args {
                 Ok(bytes) if bytes >= 1 => turn_budget = Some(bytes),
                 _ => usage(),
             },
+            "-cpus" => cpus = cpu_list(args.next()),
             _ => usage(),
         }
     }
@@ -354,6 +367,7 @@ fn parse() -> Args {
             idle_timeout: (idle_timeout_s > 0).then(|| Duration::from_secs(idle_timeout_s)),
             stats,
             turn_budget,
+            cpus,
         },
         _ => usage(),
     }
@@ -374,6 +388,9 @@ fn main() -> io::Result<()> {
     let mut builder = Builder::new().threads(args.threads);
     if let Some(bytes) = args.turn_budget {
         builder = builder.turn_budget(bytes);
+    }
+    if let Some(cpus) = &args.cpus {
+        builder = builder.placement(corgio::Placement::Cpus(cpus.clone()));
     }
     let mut targets = Vec::with_capacity(args.pairs.len());
     for (listen, target, share) in &args.pairs {
@@ -413,7 +430,7 @@ fn main() -> io::Result<()> {
     for (addr, target) in runtime.local_addrs().iter().zip(targets.iter()) {
         eprintln!(
             "async_relay threads={} listen={addr} target={} share={} connect_timeout={:?} \
-             idle_timeout={:?} turn_budget={}",
+             idle_timeout={:?} turn_budget={} cpus={}",
             args.threads,
             target.addr,
             target.share,
@@ -421,6 +438,11 @@ fn main() -> io::Result<()> {
             args.idle_timeout,
             args.turn_budget
                 .map_or("default".to_string(), |bytes| bytes.to_string()),
+            args.cpus.as_ref().map_or("none".to_string(), |cpus| cpus
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")),
         );
     }
     if args.stats {
