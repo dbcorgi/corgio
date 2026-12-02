@@ -69,6 +69,8 @@ pub const DEFAULT_SHARE: u32 = 100;
 /// 시간이 매겨지는 것은 줄에서 꺼내 전한 일뿐이다.
 ///
 /// - 핸들러가 등록한 소스의 `ready`와 `turn`은 그 소스의 그룹에 매겨진다.
+/// - 소스 없이 만든 자리([`Context::create_token`](crate::Context::create_token))의 `turn`은 그 자리를
+///   넣은 그룹에 매겨진다.
 /// - 런타임의 듣기 소켓이 연결을 받는 일은 기본 그룹에 매겨진다. 받은 연결을 그 스레드가 맡으면
 ///   [`Handler::accepted`](crate::Handler::accepted)가 그 자리에서 불리므로, 거기에 걸린 시간도 기본
 ///   그룹의 것이다. 핸들러가 그 연결을 어느 그룹에 등록하든 그렇다.

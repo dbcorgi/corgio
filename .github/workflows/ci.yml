@@ -40,7 +40,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test --workspace --locked
+      # TEMPORARY DIAGNOSTICS
+      - run: cargo test -p corgio --locked --test probe --test echo --test idle -- --nocapture --test-threads=1
+        continue-on-error: true
+      - run: cargo test --workspace --locked --no-fail-fast
 
   # 기본이 아닌 암호 공급자(ring)로 TLS 크레이트를 빌드하고 시험한다.
   test-ring:

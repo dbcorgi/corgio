@@ -1,3 +1,3 @@
 [workspace]
-members = ["corgio", "corgio-tls", "examples"]
+members = ["corgio", "corgio-async", "corgio-tls", "examples"]
 resolver = "2"

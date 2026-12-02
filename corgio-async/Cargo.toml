@@ -1,0 +1,12 @@
+[package]
+name = "corgio-async"
+version = "0.1.0"
+edition = "2021"
+description = "Optional async/await layer for corgio: tasks, TCP streams and timers on its thread-per-core event loops"
+repository = "https://github.com/dbcorgi/corgio"
+readme = "../README.md"
+keywords = ["async", "thread-per-core", "executor", "mio", "runtime"]
+categories = ["asynchronous", "network-programming"]
+
+[dependencies]
+corgio = { path = "../corgio", version = "0.1.0" }

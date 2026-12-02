@@ -282,6 +282,8 @@ fn dispatch<H: Handler>(
                 }
             }
         }
+        // 소스가 없는 자리에는 차례만 온다.
+        Kind::Token => handler.turn(cx, work.id),
         // 듣기 소켓은 소식이든 차례든 연결을 받는다.
         Kind::Listener(at) => listeners[at].turn(work.id, handler, cx),
     }

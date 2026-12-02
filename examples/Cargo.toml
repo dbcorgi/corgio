@@ -6,6 +6,7 @@ publish = false
 
 [dev-dependencies]
 corgio = { path = "../corgio" }
+corgio-async = { path = "../corgio-async" }
 corgio-tls = { path = "../corgio-tls" }
 
 [target.'cfg(unix)'.dev-dependencies]
@@ -15,3 +16,11 @@ libc = "0.2"
 [[example]]
 name = "redis_relay"
 path = "redis_relay.rs"
+
+[[example]]
+name = "async_echo"
+path = "async_echo.rs"
+
+[[example]]
+name = "async_relay"
+path = "async_relay.rs"

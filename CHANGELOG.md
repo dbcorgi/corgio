@@ -27,6 +27,15 @@
   - 두 가지 스레드 모두에서 약속하는 것은 셋이다: 살아 있는 등록에 온 준비 소식은 전해지고(따로, 또는 같은 번호의 나중 소식에 합쳐져) 등록을 푼 번호로는 전해지지 않는다. 청한 차례는 꼭 한 번 전해진다. 타이머, 메시지, 멈춤은 굶지 않는다. 소식이 받은 그 바퀴에 전해지는지, 읽기와 쓰기 소식이 합쳐지는지, 같은 번호의 `turn`과 `ready`가 잇달아 불리는지는 약속이 아니다.
 - 타이머: 스레드마다 따로 있는, 한 번 울리는 타이머. `Context::set_timer`·`set_timer_after`로 걸고, `cancel_timer`로 취소하고, `reset_timer`로 기한을 옮긴다. 걸 때 준 값(`usize`)이 울릴 때 `Handler::timer`로 그대로 돌아온다. 번호(`TimerId`)는 울리거나 취소되면 다시 맞지 않는다. 기한 전에는 울리지 않고, 신호가 poll을 끊어도 밀리지 않는다. 일이 없는 스레드는 가장 가까운 기한까지만 자되 한 번에 100만 초보다 오래 자지는 않는다.
 - `Id`: 등록 번호. 자리 번호와 세대로 이뤄져 등록을 푼 뒤에는 다시 맞지 않는다.
+- 소스 없는 자리: `Context::create_token`으로 소스 없이 차례만 받는 번호를 그룹에 만들고 `remove_token`으로 없앤다. `request_turn`으로 요청한 차례가 그 번호의 `Handler::turn`으로 오고, 걸린 시간은 그 그룹의 몫으로 셈한다. OS 자원을 쓰지 않으며, 만들지 않으면 드는 비용이 없다.
+- async 크레이트 `corgio-async`(선택): `corgio` 위에서 async/await로 쓰는 층. 쓰지 않으면 `corgio`는 그대로이고, 이 크레이트가 기대는 것은 `corgio` 하나다. `unsafe` 코드가 없다.
+  - `start`·`start_with`가 스레드마다 실행기(`corgio::Handler` 하나)를 두고, 스레드마다 불리는 시작 함수가 돌려준 future를 그 스레드의 첫 태스크로 돌린다.
+  - 태스크: `spawn`·`spawn_in`으로 만들고 `JoinHandle`로 결과를 받는다. 태스크는 만든 스레드에서만 돌아 future가 `Send`가 아니어도 된다. 손잡이를 버려도 태스크는 계속 돌고, `abort`로 중단한다. 태스크가 패닉하면 그 태스크만 끝나고 패닉은 손잡이에 `JoinError::Panic`으로 전해진다. `PanicPolicy::Stop`을 주면 태스크의 패닉이 런타임을 멈춘다.
+  - TCP: `accept(listener)`가 그 스레드에 맡겨진 연결을 받고, `TcpStream`이 `connect`·`read`·`write`·`write_all`·`shutdown`·`peer_addr`를 준다. 준비 상태는 방향마다 라이브러리가 갖고, `WouldBlock`을 받은 방향만 기다린다. 한 방향을 기다리는 태스크는 하나다.
+  - 차례 예산: 태스크는 한 번의 poll에서 `Builder::turn_budget`만큼의 바이트(읽은 것과 쓴 것의 합)만 옮기고 다른 태스크에 차례를 넘긴다.
+  - 시간: `sleep`·`sleep_until`·`timeout`.
+  - 그룹: `create_group`으로 스레드마다 그룹을 만들어 `spawn_in`으로 태스크를 넣으면, 태스크가 도는 시간이 그룹의 몫대로 나뉜다. 그룹을 만든 스레드에서는 한 번의 차례에 태스크를 0.5밀리초까지만 돌린다.
+  - 예제 `async_echo`와 `async_relay`(`redis_relay`와 같은 인자를 받는 평문 TCP 프록시).
 - `Handle`: 어느 스레드에서든 런타임의 스레드에 메시지를 보내고 런타임을 멈춘다. 소켓을 다른 스레드로 넘길 때도 이 길을 쓴다.
 - 듣기 소켓: 받은 연결을 받은 순서대로 스레드에 돌아가며 맡긴다(`n % 스레드 수`). 파일 디스크립터 부족처럼 연결 하나에 그치지 않는 오류로 받지 못하면 0.5초 쉬었다가 다시 받는다. 새 연결이 더 오지 않아도 대기열의 연결이 받아진다. 받으려던 연결 하나에 그치는 오류(ECONNABORTED, ECONNRESET, ECONNREFUSED, EPERM, 리눅스가 accept로 돌려주는 그 연결의 네트워크 오류)는 건너뛰고 쉬지 않고 계속 받는다.
 - TLS 크레이트 `dbcorgi-pool-tls`: 핸들러가 가진 논블로킹 소켓 위의 TLS 스트림 `TlsStream`. rustls의 준비 소식 기반 API 위에 얹었고, 런타임 크레이트 `dbcorgi-pool`이 기대는 것은 여전히 mio 하나다.

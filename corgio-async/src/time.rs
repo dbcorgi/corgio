@@ -1,0 +1,189 @@
+//! 시간: [`sleep`], [`sleep_until`], [`timeout`].
+//!
+//! 타이머는 `corgio`의 스레드별 타이머([`corgio::Context::set_timer`])에 건다. 그래서 건 스레드에서만
+//! 울리고, 기한 전에는 울리지 않으며, 일이 없는 스레드는 가장 가까운 기한까지 잔다.
+
+use crate::executor::{self, Op};
+use crate::slab::Key;
+use crate::task::park;
+use corgio::TimerId;
+use std::cell::Cell;
+use std::error::Error;
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
+
+/// [`Sleep`] 하나와 실행기가 함께 쓰는 타이머의 상태.
+pub(crate) struct Timer {
+    fired: Cell<bool>,
+    waiter: Cell<Option<Waker>>,
+    // 실행기의 타이머 표에서의 번호와 `corgio`가 준 타이머 번호. 걸려 있는 동안에만 있다.
+    armed: Cell<Option<(Key, TimerId)>>,
+}
+
+impl Timer {
+    /// 실행기가 `corgio`에 타이머를 걸었다.
+    pub(crate) fn arm(&self, key: Key, id: TimerId) {
+        self.armed.set(Some((key, id)));
+    }
+
+    /// 걸려 있던 번호를 내준다. 취소할 때 쓴다.
+    pub(crate) fn disarm(&self) -> Option<(Key, TimerId)> {
+        self.armed.take()
+    }
+
+    /// 타이머가 울렸다. 기다리던 태스크를 깨운다.
+    pub(crate) fn fire(&self) {
+        self.armed.set(None);
+        self.fired.set(true);
+        if let Some(waiter) = self.waiter.take() {
+            waiter.wake();
+        }
+    }
+}
+
+/// [`sleep`]과 [`sleep_until`]이 돌려주는 future. 기한이 되면 끝난다.
+///
+/// 타이머는 처음 poll할 때 건다. 끝나기 전에 버리면 타이머를 취소한다.
+#[must_use = "futures do nothing unless awaited"]
+pub struct Sleep {
+    // 나타낼 수 없을 만큼 먼 기한이면 `None`이고, 끝나지 않는다.
+    deadline: Option<Instant>,
+    timer: Option<Rc<Timer>>,
+}
+
+impl Future for Sleep {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if let Some(timer) = &self.timer {
+            if timer.fired.get() {
+                return Poll::Ready(());
+            }
+            park(&timer.waiter, cx.waker());
+            return Poll::Pending;
+        }
+        let Some(deadline) = self.deadline else {
+            return Poll::Pending;
+        };
+        // 이미 지난 기한에는 타이머를 걸지 않는다.
+        if deadline <= Instant::now() {
+            return Poll::Ready(());
+        }
+        let timer = Rc::new(Timer {
+            fired: Cell::new(false),
+            waiter: Cell::new(Some(cx.waker().clone())),
+            armed: Cell::new(None),
+        });
+        executor::current().defer(Op::SetTimer(Rc::clone(&timer), deadline));
+        self.timer = Some(timer);
+        Poll::Pending
+    }
+}
+
+impl Drop for Sleep {
+    fn drop(&mut self) {
+        let Some(timer) = self.timer.take() else {
+            return;
+        };
+        if timer.fired.get() {
+            return;
+        }
+        // 실행기가 이미 끝났으면 타이머도 함께 사라졌다.
+        if let Some(shared) = executor::try_current() {
+            shared.defer(Op::CancelTimer(timer));
+        }
+    }
+}
+
+impl fmt::Debug for Sleep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sleep")
+            .field("deadline", &self.deadline)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `duration`이 지나면 끝나는 future를 만든다. 기한은 이 함수를 부른 때부터 잰다.
+///
+/// 기한 전에는 끝나지 않는다. 얼마나 늦게 끝나는지는 약속하지 않는다
+/// ([`corgio::Context::set_timer`]). 지금 시각에 `duration`을 더한 값을 나타낼 수 없으면
+/// (`Duration::MAX` 등) 끝나지 않는 future가 된다.
+///
+/// `duration`이 0이어도 다른 태스크에 차례를 넘기지 않는다. 이미 지난 기한의 future는 처음 poll에서
+/// 바로 끝난다.
+pub fn sleep(duration: Duration) -> Sleep {
+    Sleep {
+        deadline: Instant::now().checked_add(duration),
+        timer: None,
+    }
+}
+
+/// `deadline`이 되면 끝나는 future를 만든다. 그 밖에는 [`sleep`]과 같다.
+pub fn sleep_until(deadline: Instant) -> Sleep {
+    Sleep {
+        deadline: Some(deadline),
+        timer: None,
+    }
+}
+
+/// [`timeout`]에 준 시간이 다 지나도록 future가 끝나지 않았다.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Elapsed;
+
+impl fmt::Display for Elapsed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("deadline has elapsed")
+    }
+}
+
+impl Error for Elapsed {}
+
+/// [`timeout`]이 돌려주는 future. 감싼 future가 기한 안에 끝나면 그 값을 `Ok`로, 끝나지 않으면
+/// [`Elapsed`]를 낸다.
+#[must_use = "futures do nothing unless awaited"]
+pub struct Timeout<F> {
+    // 이 크레이트에는 unsafe 코드가 없어서, 자리를 옮기면 안 되는 future를 힙에 고정해 둔다.
+    future: Pin<Box<F>>,
+    sleep: Sleep,
+}
+
+impl<F: Future> Future for Timeout<F> {
+    type Output = Result<F::Output, Elapsed>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        if let Poll::Ready(value) = this.future.as_mut().poll(cx) {
+            return Poll::Ready(Ok(value));
+        }
+        Pin::new(&mut this.sleep).poll(cx).map(|()| Err(Elapsed))
+    }
+}
+
+impl<F> fmt::Debug for Timeout<F> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Timeout")
+            .field("sleep", &self.sleep)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `future`를 `duration` 안에 끝내게 한다. 그 안에 끝나면 그 값을 `Ok`로, 끝나지 않으면
+/// [`Elapsed`]를 돌려주고 `future`를 버린다. 기한은 [`sleep`]과 마찬가지로 이 함수를 부른 때부터 잰다.
+///
+/// `future`를 먼저 poll하므로, 기한이 지난 뒤에 poll되더라도 그때 끝난 `future`의 값은 잃지 않는다.
+/// `future`가 처음 poll에서 끝나면 타이머는 걸리지 않는다.
+///
+/// `future`는 힙에 둔다(부를 때마다 할당 한 번).
+///
+/// 버려진 `future`가 하던 일이 어디까지 됐는지는 그 future에 달렸다(취소 안전성). 이 크레이트의
+/// 연산별 취소 안전성은 [`TcpStream`](crate::TcpStream)에 적혀 있다.
+pub fn timeout<F: Future>(duration: Duration, future: F) -> Timeout<F> {
+    Timeout {
+        future: Box::pin(future),
+        sleep: sleep(duration),
+    }
+}

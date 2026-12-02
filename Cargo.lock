@@ -117,10 +117,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "corgio-async"
+version = "0.1.0"
+dependencies = [
+ "corgio",
+]
+
+[[package]]
 name = "corgio-examples"
 version = "0.0.0"
 dependencies = [
  "corgio",
+ "corgio-async",
  "corgio-tls",
  "libc",
 ]

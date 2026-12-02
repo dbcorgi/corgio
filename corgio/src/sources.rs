@@ -27,6 +27,9 @@ const _: () = assert!(usize::BITS == 64);
 ///
 /// 등록을 풀면 번호는 죽는다. 같은 자리가 다시 쓰여도 새 번호는 세대가 달라 옛 번호와 같지 않으므로,
 /// 죽은 번호를 들고 있다가 써도 새 등록을 건드리지 못한다.
+///
+/// 소스 없이 차례만 받는 자리([`Context::create_token`](crate::Context::create_token))도 같은 번호를
+/// 쓴다. 그 번호에는 준비 이벤트가 오지 않고 요청한 차례만 온다.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Id(usize);
 
@@ -107,6 +110,9 @@ pub(crate) enum Kind {
     Source,
     /// 런타임의 듣기 소켓. 담긴 값은 그 스레드의 듣기 소켓 목록에서의 위치다.
     Listener(usize),
+    /// 소스 없이 차례만 받는 자리([`Context::create_token`](crate::Context::create_token)). Poll에
+    /// 등록되지 않으므로 준비 이벤트는 오지 않는다.
+    Token,
 }
 
 /// 줄에서 꺼낸, 소스 하나에 전할 일. 준비 소식과 청한 차례 가운데 적어도 하나가 있다.
@@ -123,7 +129,8 @@ pub(crate) struct Work {
 struct Entry {
     kind: Kind,
     // OS가 등록된 소스에 준 번호(fd, 윈도우에서는 소켓 핸들). 번호와 소스가 짝이 맞는지 보는 데 쓴다.
-    raw: RawSource,
+    // 소스가 없는 자리(`Kind::Token`)에는 없다.
+    raw: Option<RawSource>,
     group: Group,
     // 전해지기를 기다리는 일. 둘 가운데 하나라도 있으면 이 번호가 그룹의 줄에 서 있다.
     turn: bool,
@@ -173,10 +180,22 @@ impl Sources {
                 "source is already registered on this thread",
             ));
         }
-        if let Err(error) = self.shares.join(group) {
+        let placed = self.place(kind, Some(raw), group);
+        if placed.is_err() {
             self.registered.remove(&raw);
-            return Err(error);
         }
+        placed
+    }
+
+    /// 소스 없이 차례만 받는 자리를 하나 채워 `group`에 넣고 그 번호를 돌려준다. 그룹이 죽은 번호면
+    /// `NotFound`이고 아무것도 바꾸지 않는다.
+    pub(crate) fn insert_token(&mut self, group: Group) -> io::Result<Id> {
+        self.place(Kind::Token, None, group)
+    }
+
+    // 빈 자리를 하나 채워 `group`에 넣는다.
+    fn place(&mut self, kind: Kind, raw: Option<RawSource>, group: Group) -> io::Result<Id> {
+        self.shares.join(group)?;
         let slot = self.free.pop().unwrap_or_else(|| {
             // 자리 번호 u32::MAX는 깨우기 토큰(usize::MAX)의 자리라서 쓰지 않는다.
             assert!(
@@ -220,9 +239,9 @@ impl Sources {
         self.entry(id).map(|entry| entry.kind)
     }
 
-    /// 번호로 등록된 소스의 OS 번호. 죽은 번호면 `None`이다.
+    /// 번호로 등록된 소스의 OS 번호. 죽은 번호이거나 소스가 없는 자리면 `None`이다.
     pub(crate) fn raw(&self, id: Id) -> Option<RawSource> {
-        self.entry(id).map(|entry| entry.raw)
+        self.entry(id).and_then(|entry| entry.raw)
     }
 
     /// 자리를 비우고 세대를 올려 이 번호가 다시는 맞지 않게 한다. 죽은 번호면 `false`를 돌려준다.
@@ -238,7 +257,9 @@ impl Sources {
         };
         slot.generation = slot.generation.wrapping_add(1);
         self.free.push(id.slot());
-        self.registered.remove(&entry.raw);
+        if let Some(raw) = entry.raw {
+            self.registered.remove(&raw);
+        }
         self.shares.leave(entry.group);
         true
     }
@@ -483,6 +504,39 @@ mod tests {
         let refused = sources.insert(Kind::Source, 4, group);
         assert_eq!(refused.unwrap_err().kind(), ErrorKind::NotFound);
         source(&mut sources, 4);
+    }
+
+    #[test]
+    fn token_takes_a_slot_and_a_place_in_its_group_without_a_source() {
+        let mut sources = Sources::default();
+        let group = sources.shares.create(100).unwrap();
+        let plain = source(&mut sources, 3);
+        let token = sources.insert_token(group).unwrap();
+        assert_ne!(token.slot(), plain.slot());
+        assert_eq!(sources.get(token), Some(Kind::Token));
+        assert_eq!(sources.raw(token), None);
+
+        // 차례는 소스의 차례와 똑같이 그 그룹의 줄에 한 번 선다.
+        sources.request_turn(token);
+        sources.request_turn(token);
+        assert_eq!(sources.shares.queued(), 1);
+        let work = sources.pop().unwrap();
+        assert_eq!((work.id, work.kind, work.turn), (token, Kind::Token, true));
+        assert_eq!(work.ready, None);
+
+        // 자리가 남아 있는 그룹은 없앨 수 없다. 자리를 없애면 번호가 죽고 그룹도 없앨 수 있다.
+        let refused = sources.shares.remove(group).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::ResourceBusy);
+        sources.request_turn(token);
+        assert!(sources.remove(token));
+        assert_eq!(sources.get(token), None);
+        assert_eq!(sources.pop(), None);
+        sources.shares.remove(group).unwrap();
+
+        // 죽은 그룹에는 만들어지지 않고, 소스의 등록은 그대로다.
+        let refused = sources.insert_token(group).unwrap_err();
+        assert_eq!(refused.kind(), ErrorKind::NotFound);
+        assert_eq!(sources.raw(plain), Some(3));
     }
 
     #[test]

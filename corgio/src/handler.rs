@@ -308,7 +308,8 @@ impl<M> Context<'_, M> {
     /// # Errors
     ///
     /// `group`이 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)를, 기본 그룹이면
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput)을, 그 그룹에 등록된 소스가 남아 있으면
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput)을, 그 그룹에 등록된 소스나
+    /// [`create_token`](Context::create_token)으로 만든 자리가 남아 있으면
     /// [`ResourceBusy`](io::ErrorKind::ResourceBusy)를 돌려주고 아무것도 바꾸지 않는다.
     pub fn remove_group(&mut self, group: Group) -> io::Result<()> {
         self.sources.shares.remove(group)
@@ -347,6 +348,45 @@ impl<M> Context<'_, M> {
         self.registry.deregister(source)
     }
 
+    /// 소스 없이 차례만 받는 자리를 `group`에 만들고 그 번호를 돌려준다. 기본 그룹에 두려면
+    /// [`Group::default`]를 준다.
+    ///
+    /// 이 번호는 Poll에 등록되지 않으므로 준비 이벤트를 받지 않는다. 받는 것은
+    /// [`request_turn`](Context::request_turn)으로 요청한 차례뿐이고, 그 차례는 소스의 차례와 똑같이
+    /// `group`의 줄에 섰다가 [`Handler::turn`]으로 전해진다. 그룹을 만든 스레드에서는 그 호출에 걸린
+    /// 시간이 `group`에 매겨진다([`Group`]). 소켓에 묶이지 않은 일(자기 실행 줄을 가진 층이 태스크를
+    /// 돌리는 일 등)을 그룹의 몫 안에서 돌릴 때 쓴다.
+    ///
+    /// 파일 디스크립터나 소켓 핸들 같은 OS 자원을 쓰지 않는다. 자리 번호([`Id::slot`])는 소스의
+    /// 번호와 같은 표에서 나오므로, 살아 있는 번호끼리는 소스든 이 자리든 자리 번호가 겹치지 않는다.
+    /// 이 자리가 남아 있는 그룹은 소스가 남아 있는 그룹과 마찬가지로 없앨 수 없다
+    /// ([`remove_group`](Context::remove_group)).
+    ///
+    /// # Errors
+    ///
+    /// `group`이 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)를 돌려주고 번호를 만들지 않는다.
+    pub fn create_token(&mut self, group: Group) -> io::Result<Id> {
+        self.sources.insert_token(group)
+    }
+
+    /// [`create_token`](Context::create_token)으로 만든 자리를 없앤다. 이 호출이 돌아오면 `id`는 죽은
+    /// 번호이고, 요청해 둔 차례가 있어도 전해지지 않는다.
+    ///
+    /// # Errors
+    ///
+    /// `id`가 죽은 번호이거나 소스를 등록해 받은 번호면 [`NotFound`](io::ErrorKind::NotFound)를
+    /// 돌려주고 아무것도 바꾸지 않는다.
+    pub fn remove_token(&mut self, id: Id) -> io::Result<()> {
+        if self.sources.get(id) != Some(Kind::Token) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "token id is not live",
+            ));
+        }
+        self.sources.remove(id);
+        Ok(())
+    }
+
     /// `id`의 다음 차례를 청한다. 지금 도는 핸들러 호출이 돌아간 뒤에 [`Handler::turn`]이 그 번호로
     /// 꼭 한 번 불린다. 차례가 오기 전에 또 청해도 한 번만 불린다. 그 전에 등록을 풀면 불리지 않는다.
     ///
@@ -364,6 +404,7 @@ impl<M> Context<'_, M> {
     /// 전해진다. 런타임이 `turn`을 부르고 곧바로 `ready`를 부른다([`Handler::ready`]).
     ///
     /// 차례 예산을 다 써서 물러날 때 쓴다. 죽은 번호면 아무 일도 하지 않는다.
+    /// [`create_token`](Context::create_token)으로 만든 번호에도 똑같이 쓴다.
     pub fn request_turn(&mut self, id: Id) {
         self.sources.request_turn(id);
     }
