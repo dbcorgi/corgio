@@ -13,15 +13,14 @@
 //! 차례 요청)은 [`Op`]로 적어 두고, 실행기가 콜백마다 끝에서 적힌 순서대로 처리한다([`Executor::flush`]).
 //! 스레드의 코드가 모두 콜백 안에서 돌므로, 적힌 작업은 스레드가 Poll로 돌아가기 전에 반드시 처리된다.
 
+use crate::net::TcpStream;
 use crate::rt::group::Group;
 use crate::rt::net::{AcceptQueue, Io};
 use crate::rt::slab::{Key, Slab};
 use crate::rt::task::{Entry, JoinError, Outcome, Task, TaskFuture, TaskWaker};
 use crate::rt::time::Timer;
 use crate::rt::{budget, PanicPolicy};
-use crate::{Context, Handle, Handler, Id, Ready, TimerId, MAX_SHARE};
-use mio::net::TcpStream;
-use mio::Interest;
+use crate::{Context, Handle, Handler, Id, Interest, Ready, TimerId, MAX_SHARE};
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};

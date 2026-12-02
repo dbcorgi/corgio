@@ -1,9 +1,8 @@
 //! 번호와 소스의 짝. 같은 소스를 두 번 등록하거나 번호와 맞지 않는 소스를 주면 오류가 나고,
 //! 이미 있는 등록은 그대로다.
 
-use corgio::mio::net::UdpSocket;
-use corgio::mio::Interest;
-use corgio::{Builder, Context, Handler, Id, Ready};
+use corgio::net::UdpSocket;
+use corgio::{Builder, Context, Handler, Id, Interest, Ready};
 use std::io::ErrorKind;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -104,4 +103,70 @@ fn deregistering_with_another_source_is_rejected() {
         let mixed = cx.deregister(id_a, b).map_err(|e| e.kind());
         assert_eq!(mixed, Err(ErrorKind::InvalidInput));
     });
+}
+
+// `corgio::net`의 소켓이 아닌 파일 디스크립터(유닉스 도메인 소켓)를 등록해 이벤트를 받고, 등록을 해제하는
+// 핸들러. 받은 바이트를 해제의 결과와 함께 돌려보낸다.
+#[cfg(unix)]
+struct Unix {
+    id: Id,
+    stream: std::os::unix::net::UnixStream,
+    report: mpsc::Sender<(Vec<u8>, std::io::Result<()>)>,
+}
+
+#[cfg(unix)]
+impl Handler for Unix {
+    type Message = ();
+
+    fn ready(&mut self, cx: &mut Context<'_, ()>, id: Id, ready: Ready) {
+        use std::io::Read;
+
+        assert_eq!(id, self.id);
+        assert!(ready.is_readable());
+        let mut received = Vec::new();
+        let mut buf = [0; 16];
+        loop {
+            match self.stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => received.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => panic!("read: {e}"),
+            }
+        }
+        let deregistered = cx.deregister(self.id, &mut self.stream);
+        self.report.send((received, deregistered)).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_unix_stream_registers_by_its_file_descriptor() {
+    use std::io::Write;
+    use std::os::unix::net::UnixStream;
+
+    let (report, reports) = mpsc::channel();
+    let (peer_out, peers) = mpsc::channel();
+    let runtime = Builder::new()
+        .threads(1)
+        .start(move |cx| {
+            let (mut stream, peer) = UnixStream::pair().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            let id = cx.register(&mut stream, Interest::READABLE).unwrap();
+            peer_out.send(peer).unwrap();
+            Unix {
+                id,
+                stream,
+                report: report.clone(),
+            }
+        })
+        .unwrap();
+
+    let mut peer = peers.recv_timeout(TIMEOUT).unwrap();
+    peer.write_all(b"ping").unwrap();
+    let (received, deregistered) = reports.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(received, b"ping");
+    deregistered.unwrap();
+
+    runtime.stop();
+    runtime.join().unwrap();
 }

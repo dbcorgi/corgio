@@ -13,12 +13,12 @@
 
 // 유닉스에서만 한다. Windows에는 프로세스가 스스로 낮출 수 있는 소켓 핸들 한도가 없어, 수락이 자원 부족으로
 // 실패하는 상황을 테스트에서 만들 수 없다. 쉬었다가 다시 수락하는 길(재시도 타이머와 차례)은 OS를 가리지 않는
-// 코드라 Linux와 macOS의 이 테스트가 보고, Windows에서 어느 오류가 쉬는 쪽인지는 `src/net.rs`의 테스트가 본다.
+// 코드라 Linux와 macOS의 이 테스트가 보고, Windows에서 어느 오류가 쉬는 쪽인지는 `src/listen.rs`의 테스트가 본다.
 #![cfg(unix)]
 
 mod common;
 
-use corgio::mio::net::TcpStream;
+use corgio::net::TcpStream;
 use corgio::{Builder, Context, Handler, Id, Ready};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read, Write};

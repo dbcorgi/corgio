@@ -7,10 +7,10 @@
 
 mod common;
 
-use corgio::mio::net::{TcpStream, UdpSocket};
-use corgio::mio::Interest;
+use corgio::net::{TcpStream, UdpSocket};
 use corgio::{
-    Builder, Context, Group, Handler, Id, Ready, Runtime, TimerId, DEFAULT_SHARE, MAX_SHARE,
+    Builder, Context, Group, Handler, Id, Interest, Ready, Runtime, TimerId, DEFAULT_SHARE,
+    MAX_SHARE,
 };
 use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;

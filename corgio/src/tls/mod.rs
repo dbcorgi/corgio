@@ -23,9 +23,8 @@
 //! 사용자의 몫이다(`examples/redis_relay.rs`에 PEM 파일을 읽는 예가 있다).
 //!
 //! ```
-//! use corgio::mio::net::TcpStream;
-//! use corgio::mio::Interest;
-//! use corgio::{Builder, Context, Handler, Id, Ready, Runtime};
+//! use corgio::net::TcpStream;
+//! use corgio::{Builder, Context, Handler, Id, Interest, Ready, Runtime};
 //! use corgio::tls::rustls::ServerConfig;
 //! use corgio::tls::TlsStream;
 //! use std::collections::HashMap;

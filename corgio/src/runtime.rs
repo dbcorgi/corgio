@@ -5,7 +5,7 @@ use crate::builder::Balance;
 use crate::driver::{self, Driver};
 use crate::handle::Handle;
 use crate::handler::{Context, Handler};
-use crate::net::{self, Listener};
+use crate::listen::{self, Listener};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -80,7 +80,7 @@ impl<M: Send + 'static> Runtime<M> {
         for (index, addr) in config.listen.into_iter().enumerate() {
             let listener = Listener::bind(index, addr)?;
             local_addrs.push(listener.local_addr()?);
-            drivers[net::home(index, config.threads)].listen(listener)?;
+            drivers[listen::home(index, config.threads)].listen(listener)?;
         }
 
         let factory = Arc::new(factory);

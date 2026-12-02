@@ -2,9 +2,8 @@
 
 mod common;
 
-use corgio::mio::net::TcpStream;
-use corgio::mio::Interest;
-use corgio::{Builder, Context, Handler, Id, Ready};
+use corgio::net::TcpStream;
+use corgio::{Builder, Context, Handler, Id, Interest, Ready};
 use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
 

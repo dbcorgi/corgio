@@ -19,12 +19,28 @@
   | `corgio-async`, `tls-ring` | `rt`, `ring`, `tls12`, `logging` |
 
   `aws-lc-rs`와 `ring`은 TLS 모듈(`tls` 기능)을 함께 켜고, `tls12`와 `logging`은 TLS 모듈이 켜져 있을 때만 `rustls`의 같은 기능을 켠다. 백엔드 없이 TLS 모듈만 켜는 `tls` 기능도 있다(이때는 프로그램이 `rustls`의 기본 백엔드를 정해 둔다). 패닉 글의 머리도 `corgio-async:`에서 `corgio::rt:`로 바뀌었다.
+- 공개 API에서 `mio`를 걷어 냈다. `corgio::mio`(다시 내보내던 `mio` 크레이트)는 없어졌고, 공개 API의 `mio` 타입은 corgio의 타입으로 바뀌었다. 그래서 corgio가 쓰는 `mio`의 주 버전이 바뀌어도 공개 API는 그대로다. 옛 경로와 이름은 남기지 않았다. 이벤트 전달, 그룹, 타이머 같은 동작은 그대로이고, 바뀐 것은 아래 타입과 시그니처다.
+
+  | 옛것 | 새것 |
+  |---|---|
+  | `corgio::mio::net::TcpStream` | `corgio::net::TcpStream` |
+  | `corgio::mio::net::UdpSocket` | `corgio::net::UdpSocket` |
+  | `corgio::mio::Interest` | `corgio::Interest` (`READABLE`, `WRITABLE`, `\|`로 합치기, `is_readable`, `is_writable`) |
+  | `corgio::AsRawSource` | `corgio::Source` |
+  | `Context::register`·`register_in`·`reregister`·`deregister`의 `S: mio::event::Source + AsRawSource` | `S: Source` |
+  | `Handler::accepted`의 `stream: mio::net::TcpStream` | `stream: corgio::net::TcpStream` |
+  | `tls::TlsStream::server`·`client`·`socket`·`socket_mut`·`into_parts`, `tls::StartError::into_socket`·`into_parts`의 `mio::net::TcpStream` | `corgio::net::TcpStream` |
+  | `tls::TlsStream::interest`가 돌려주는 `mio::Interest` | `corgio::Interest` |
+
+  - `corgio::net::TcpStream`과 `UdpSocket`은 `mio` 소켓을 감싼 타입이고, 메서드는 이 저장소가 쓰던 것만 있다. `TcpStream`: `connect`, `from_std`, `peer_addr`, `local_addr`, `shutdown`, `set_nodelay`, `take_error`, `peek`, `Read`·`Write`(`&TcpStream`에도), `From<TcpStream> for std::net::TcpStream`. `UdpSocket`: `bind`, `from_std`, `local_addr`, `send_to`, `recv_from`, `recv`. 둘 다 유닉스에서 `AsRawFd`·`AsFd`, Windows에서 `AsRawSocket`·`AsSocket`을 구현한다. 소켓 옵션은 `socket2::SockRef`처럼 이 트레이트를 받는 크레이트로 다룬다. `mio`의 `TcpListener`에 해당하는 공개 타입은 없다(리슨은 `Builder::listen`이 맡는다).
+  - 유닉스(Linux, macOS)에서는 `AsRawFd`를 구현한 것이면 모두 등록할 수 있다. 전에는 `mio`의 `event::Source`이기도 해야 했다. 이제 `std::os::unix::net::UnixStream`, `std::net::TcpListener`, 다른 크레이트가 내주는 파일 디스크립터를 감싸지 않고 등록한다(논블로킹으로 바꿔 두는 것은 등록하는 쪽의 몫이다). 이때 `mio` 소켓이 디버그 빌드에서 하던 검사(한 소켓을 다른 스레드의 Poll에 또 등록하면 오류)는 없다. 다른 스레드로 넘길 때는 등록을 해제한 뒤 넘겨야 한다는 규칙은 그대로이고, 유닉스에서는 어겨도 디버그 빌드에서 잡히지 않는다.
+  - Windows에서 등록할 수 있는 것은 `corgio::net::TcpStream`과 `corgio::net::UdpSocket`뿐이다. 표준 라이브러리의 소켓은 `from_std`로 감싸서 등록한다. **잃은 것이 있다**: 전에는 `mio::net::TcpListener`를 등록해 리슨 소켓을 직접 다룰 수 있었는데, 이제 Windows에서는 리슨 소켓을 직접 등록하는 길이 없다. 리슨은 `Builder::listen`으로만 한다. 유닉스에서는 `std::net::TcpListener`를 그대로 등록하면 된다.
 
 ### 있는 것
 
 - 라이선스는 MIT다(`LICENSE`). 최소 지원 Rust 버전은 1.88이고 세 크레이트의 `rust-version`에 적었다.
 - 지원 대상: 포인터가 64비트인 Linux(epoll), macOS(kqueue), Windows(IOCP. `mio`가 그 위에서 소켓의 준비 이벤트를 흉내 낸다). OS마다 다른 점은 `corgio` 크레이트 문서의 "플랫폼"에 모았다.
-  - 등록 메서드(`register`, `register_in`, `reregister`, `deregister`)가 소스에 바라는 것이 `AsRawFd`에서 `AsRawSource`로 바뀌었다. `AsRawSource`는 직접 구현하지 않는 트레이트다. 유닉스에서는 `AsRawFd`를, Windows에서는 `AsRawSocket`을 구현한 타입이 저절로 갖춘다. 유닉스에서 등록할 수 있는 타입은 전과 같고, Windows에서 등록할 수 있는 소스는 소켓뿐이다.
+  - 등록 메서드(`register`, `register_in`, `reregister`, `deregister`)가 받는 소스는 `Source`다. `Source`는 직접 구현하지 않는 트레이트다. 유닉스에서는 `AsRawFd`를 구현한 타입이 저절로 갖추고, Windows에서는 `corgio::net`의 소켓만 갖춘다.
   - 핸들러의 규칙을 하나 적었다: `WouldBlock`을 받은 방향은 그 방향의 준비 이벤트가 올 때까지 다시 해 보지 않는다(`Handler::ready`의 "막힌 쪽은 다시 해 보지 않는다"). Linux와 macOS에서는 어겨도 헛된 시스템 콜 하나로 끝나지만, Windows에서는 그 `WouldBlock`이 등록된 방향을 모두 다시 켜서 이벤트가 또 오고, 스레드가 헛돈다. `corgio-tls`의 규칙(6번)과 문서 예제, `redis_relay` 예제를 이 규칙대로 고쳤다. Linux와 macOS에서 런타임과 `TlsStream`의 동작은 그대로다.
   - Windows에서 수락하려던 연결 하나에 그치는 것으로 보는 수락 오류는 WSAECONNRESET, WSAECONNABORTED, WSAECONNREFUSED다. 그 밖의 오류에는 Linux, macOS와 똑같이 0.5초 쉬었다가 다시 수락한다.
   - 타이머는 어느 OS에서든 기한 전에는 울리지 않는다. 일이 없는 스레드가 기한에 깨는 것이 Windows에서는 시스템 타이머의 눈금(보통 15.6밀리초)까지 늦을 수 있다.

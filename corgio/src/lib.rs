@@ -1,10 +1,10 @@
-//! 코어마다 스레드 하나, 스레드마다 이벤트 루프 하나인 런타임. [`mio`] 위에서 돌고, Linux는 epoll,
+//! 코어마다 스레드 하나, 스레드마다 이벤트 루프 하나인 런타임. `mio` 위에서 돌고, Linux는 epoll,
 //! macOS는 kqueue, Windows는 IOCP를 쓴다. 지원하는 대상은 포인터가 64비트인 Linux, macOS, Windows다. OS마다
 //! 다른 점은 아래 [플랫폼](#플랫폼)에 모았다.
 //!
-//! `mio`의 타입([`mio::event::Source`], [`mio::Interest`], [`mio::net::TcpStream`])은 이 크레이트의
-//! 공개 API에 들어 있다. 그래서 이 크레이트가 쓰는 `mio`의 주 버전이 바뀌면 이 크레이트에도 호환이
-//! 깨지는 변경이다.
+//! 공개 API에는 `mio`의 타입이 없다. 소켓은 [`net`], 이벤트의 종류는 [`Interest`], 등록할 수 있는 것은
+//! [`Source`]로 이 크레이트가 따로 둔다. 그래서 이 크레이트가 쓰는 `mio`의 주 버전이 바뀌어도 공개 API는
+//! 그대로다.
 //!
 //! # 기능
 //!
@@ -97,7 +97,7 @@
 //! |---|---|---|---|
 //! | `mio`가 쓰는 것 | epoll | kqueue | IOCP. 소켓의 준비 이벤트는 `mio`가 그 위에서 흉내 낸다 |
 //! | 준비 이벤트 | 상태가 바뀔 때만 온다 | 같다 | 소켓의 읽기나 쓰기가 `WouldBlock`을 돌려줄 때마다 등록된 방향이 모두 다시 켜지고, 준비돼 있는 방향의 이벤트가 또 온다 |
-//! | 등록할 수 있는 소스([`AsRawSource`]) | 파일 디스크립터가 있는 것 | 같다 | 소켓뿐이다 |
+//! | 등록할 수 있는 소스([`Source`]) | 파일 디스크립터가 있는 것(`AsRawFd`) | 같다 | [`net`]의 소켓뿐이다. 리슨 소켓은 직접 등록할 수 없다 |
 //! | Poll에서 기다릴 시간 | 밀리초로 올림한다 | 그대로 쓴다 | 밀리초로 올림하고, 시스템 타이머의 눈금(보통 15.6밀리초)에 맞춰 깬다 |
 //! | 수락에 실패한 연결 | 대기열에 남는다 | OS가 버린다 | 확인하지 못했다 |
 //! | 신호가 Poll을 끊는 일 | 있다 | 있다 | 없다 |
@@ -119,7 +119,7 @@
 //!   EPERM과 Linux가 accept로 돌려주는 그 연결의 네트워크 오류이고, Windows에서는 WSAECONNRESET,
 //!   WSAECONNABORTED, WSAECONNREFUSED다.
 //! - **논블로킹 connect.** 맺어졌는지는 쓰기 이벤트를 받은 뒤에 `take_error`와 `peer_addr`로 확인한다
-//!   (`mio::net::TcpStream::connect`의 문서). Windows에서는 맺어지는 중인 소켓의 `peer_addr`가 오류 없이
+//!   ([`net::TcpStream::connect`]). Windows에서는 맺어지는 중인 소켓의 `peer_addr`가 오류 없이
 //!   주소를 돌려주므로, 쓰기 이벤트를 받기 전에 물으면 맺어진 것으로 잘못 본다.
 //! - **오류 번호.** `std::io::Error::raw_os_error`의 값은 OS마다 다르다. `ErrorKind`로 견준다.
 //! - **CPU 고정.** [`Placement::Cpus`]와 [`Placement::Auto`]로 스레드를 CPU에 고정하는 것은 Linux와
@@ -139,7 +139,9 @@ mod builder;
 mod driver;
 mod handle;
 mod handler;
-mod net;
+mod interest;
+mod listen;
+pub mod net;
 mod raw;
 #[cfg(feature = "rt")]
 pub mod rt;
@@ -154,16 +156,12 @@ mod topology;
 pub use builder::{Balance, Builder, Numa, Placement};
 pub use handle::{Handle, SendError};
 pub use handler::{Context, Handler};
-pub use raw::AsRawSource;
+pub use interest::Interest;
+pub use raw::Source;
 pub use runtime::Runtime;
 pub use shares::{Group, DEFAULT_SHARE, MAX_SHARE};
 pub use sources::{Id, Ready};
 pub use timers::TimerId;
-
-/// 이 크레이트가 쓰는 `mio`. 소스([`mio::event::Source`], [`mio::net::TcpStream`])와
-/// [`mio::Interest`]는 이 버전의 것을 써야 한다. 이 타입들은 공개 API의 일부라서, `mio`의 주 버전이
-/// 바뀌면 이 크레이트에도 호환이 깨지는 변경이다.
-pub use mio;
 
 // README의 예제를 문서 테스트로 컴파일하고 실행해, 코드와 어긋나지 않게 한다.
 #[cfg(doctest)]

@@ -251,7 +251,7 @@ CPU 고정(스레드를 정해 둔 코어에서만 돌게 하는 것)의 효과�
 | **아키텍처** | 포인터가 64비트인 대상만 지원합니다. 그 밖의 대상에서는 컴파일되지 않습니다 |
 | **Rust** | 1.88 이상. CI가 이 버전으로 세 OS에서 컴파일해 봅니다 |
 | **io_uring** | 쓰지 않습니다. 컨테이너의 기본 보안 설정이 막고, 재 보았을 때 이득도 없었습니다 |
-| **mio** | 공개 API에 mio 타입(`Source`, `Interest`, `TcpStream`)이 들어 있고, 이를 `corgio::mio`로 re-export합니다. 그래서 mio의 메이저 버전이 바뀌면 corgio도 호환성이 깨집니다 |
+| **mio** | 공개 API에 mio 타입이 없습니다. 소켓(`corgio::net`), 이벤트의 종류(`corgio::Interest`), 등록할 수 있는 것(`corgio::Source`)을 corgio가 따로 둡니다. 그래서 mio의 메이저 버전이 바뀌어도 corgio의 공개 API는 그대로입니다 |
 | **CI** | 코드 포맷 검사, 정적 검사(clippy), Linux·macOS·Windows 테스트, 두 암호화 백엔드(crypto provider: aws-lc-rs, ring)로 돌리는 TLS 테스트 |
 
 운영체제마다 다른 동작의 전체 목록은 `corgio` 크레이트 문서의 「플랫폼」에 있습니다.
@@ -259,7 +259,7 @@ CPU 고정(스레드를 정해 둔 코어에서만 돌게 하는 것)의 효과�
 | | Linux | macOS | Windows |
 |---|---|---|---|
 | **준비 이벤트** | 상태가 바뀔 때만 옵니다 | Linux와 같습니다 | 읽기나 쓰기가 `WouldBlock`을 돌려줄 때마다, 준비돼 있는 방향의 이벤트가 다시 옵니다 |
-| **등록할 수 있는 소스** | 파일 디스크립터가 있는 것 | Linux와 같음 | 소켓만 |
+| **등록할 수 있는 소스** | 파일 디스크립터가 있는 것(`AsRawFd`) | Linux와 같음 | `corgio::net`의 소켓(`TcpStream`, `UdpSocket`)만. 직접 만든 소켓은 `from_std`로 감싸서 등록합니다. 리슨 소켓은 직접 등록할 수 없습니다(리슨은 `Builder::listen`이 맡습니다) |
 | **타이머가 늦는 폭** | 1 ms 미만 | 거의 없음 | 시스템 타이머 간격(보통 15.6 ms)까지 |
 | **스레드의 CPU 고정** (`Placement::Cpus`, `Placement::Auto`) | 됩니다 | 안 됩니다. 고정 없이 돌고, 시작할 때 경고를 한 줄 찍습니다 | 됩니다 |
 | **수락하지 못한 연결** | 커널의 백로그 큐에 남습니다 | 버려집니다 | 확인하지 못했습니다 |
@@ -295,9 +295,8 @@ examples/        공개 API만으로 만든 예제 (redis_relay, async_relay: Re
 받은 바이트를 세고 버리는 서버 예제입니다. 이 문서의 Rust 코드는 모두 `cargo test`가 문서 테스트(doctest)로 컴파일하고 실행합니다.
 
 ```rust
-use corgio::mio::net::TcpStream;
-use corgio::mio::Interest;
-use corgio::{Builder, Context, Handler, Id, Ready};
+use corgio::net::TcpStream;
+use corgio::{Builder, Context, Handler, Id, Interest, Ready};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;
@@ -516,9 +515,8 @@ fn main() -> std::io::Result<()> {
 그룹을 만든 스레드에서 `turn` 바로 뒤에 같은 번호의 `ready`가 불릴 때, 두 메서드가 똑같이 차례 예산만큼 읽고 쓰면 그 소스는 한 번에 예산의 두 배까지 일하게 됩니다. 이를 막으려면, 바로 앞 호출이 같은 번호의 `turn`이었던 `ready`에서는 읽고 쓰지 말고 `request_turn`으로 다음 차례에 미루면 됩니다(`examples/redis_relay.rs`가 이렇게 합니다). 이 문서의 다른 예제와 `corgio::tls`의 문서 예제는 그룹을 만들지 않아 두 호출이 붙어 오지 않으므로, 이 처리를 하지 않습니다.
 
 ```rust
-use corgio::mio::net::TcpStream;
-use corgio::mio::Interest;
-use corgio::{Builder, Context, Group, Handler, Id, Ready, DEFAULT_SHARE};
+use corgio::net::TcpStream;
+use corgio::{Builder, Context, Group, Handler, Id, Interest, Ready, DEFAULT_SHARE};
 use std::net::SocketAddr;
 
 /// 리슨 소켓마다 그룹을 하나씩 두고, 받은 연결을 그 그룹에 넣는 핸들러.

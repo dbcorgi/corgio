@@ -3,11 +3,10 @@
 //! `SOCKET_BUFFER`로 줄여 쓰기가 쉽게 막히게 한다.
 
 use crate::common::{Running, SOCKET_BUFFER, TIMEOUT};
-use corgio::mio::net::TcpStream;
-use corgio::mio::Interest;
+use corgio::net::TcpStream;
 use corgio::tls::rustls::{Connection, ProtocolVersion, ServerConfig};
 use corgio::tls::TlsStream;
-use corgio::{Builder, Context, Handler, Id, Ready, TimerId};
+use corgio::{Builder, Context, Handler, Id, Interest, Ready, TimerId};
 use socket2::SockRef;
 use std::collections::HashMap;
 use std::io::{self, ErrorKind, Read, Write};

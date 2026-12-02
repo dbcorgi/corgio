@@ -28,6 +28,11 @@ logging = ["rustls?/logging"]
 mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std"], optional = true }
 
+# 유닉스에서는 사용자의 파일 디스크립터를 그대로 등록한다(mio::unix::SourceFd, src/raw.rs). 유닉스에서
+# os-ext는 새 크레이트를 끌어오지 않는다.
+[target.'cfg(unix)'.dependencies]
+mio = { version = "1.2.5", default-features = false, features = ["os-ext"] }
+
 # 아래 두 크레이트는 src/affinity.rs가 스레드를 CPU에 고정하고 src/topology.rs가 CPU 배치를 읽는 OS 호출에
 # 쓴다. 둘 다 mio가 이미 쓰는 것과 같은 버전이라 의존성 그래프에 새로 드는 크레이트는 없다. windows-sys의
 # Win32_Foundation은 GetCurrentThread가 돌려주는 HANDLE 타입과 ERROR_INSUFFICIENT_BUFFER 때문에 둔다.
@@ -45,13 +50,13 @@ rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"
 socket2 = "0.6"
 
 [target.'cfg(unix)'.dev-dependencies]
-# src/net.rs의 시험이 손으로 적은 errno를 견주고, tests/accept_retry.rs가 파일 디스크립터 한도를
+# src/listen.rs의 시험이 손으로 적은 errno를 견주고, tests/accept_retry.rs가 파일 디스크립터 한도를
 # 낮추고, tests/signal.rs가 스레드에 신호를 보내고, tests/tls가 논블로킹 connect가 끝났는지 보는 데
 # 쓴다(EINPROGRESS).
 libc = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]
-# src/net.rs의 테스트가 손으로 적은 WSA 오류 번호를 견주고, tests/placement.rs가 스레드의 CPU 고정을
+# src/listen.rs의 테스트가 손으로 적은 WSA 오류 번호를 견주고, tests/placement.rs가 스레드의 CPU 고정을
 # GetThreadGroupAffinity로 확인하는 데 쓴다. mio가 쓰는 것과 같은 버전이다.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 

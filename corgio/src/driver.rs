@@ -30,7 +30,7 @@
 
 use crate::handle::{Handle, Mail, Remote};
 use crate::handler::{Context, Handler};
-use crate::net::{self, Listener};
+use crate::listen::{self, Listener};
 use crate::shares::Group;
 use crate::sources::{Id, Kind, Ready, Sources, Work};
 use crate::timers::{Owner, Timers};
@@ -355,7 +355,7 @@ fn open_mail<H: Handler>(
                 if cx.count_sources {
                     cx.handle.remove_source(cx.thread);
                 }
-                net::deliver(handler, cx, listener, stream, peer)
+                listen::deliver(handler, cx, listener, stream, peer)
             }
             Ok(Mail::Message(message)) => handler.message(cx, message),
             // 비었다. 보내는 쪽 끝은 이 스레드의 손잡이도 갖고 있으므로 끊기는 일은 없다.

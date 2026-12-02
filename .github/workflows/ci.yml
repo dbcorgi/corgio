@@ -84,3 +84,18 @@ jobs:
       - run: cargo check -p corgio --all-targets --locked
       - run: cargo check -p corgio --all-targets --locked --features rt
       - run: cargo check -p corgio --all-targets --locked --features rt,aws-lc-rs,tls12,logging
+
+  # 공개 API에 mio의 타입이 없는지 본다. --no-deps로 만든 문서는 시그니처의 외부 타입을 링크 없이 그려
+  # 잡히지 않으므로, 의존성까지 문서를 만들고 corgio의 문서에서 mio의 문서로 가는 링크가 없는지 본다.
+  no-mio-in-api:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo doc -p corgio --locked --features rt,aws-lc-rs,tls12,logging
+      - run: |
+          if grep -rlE 'href="[^"]*\.\./mio/' target/doc/corgio; then
+            echo "the public API of corgio links to mio (files above)"
+            exit 1
+          fi

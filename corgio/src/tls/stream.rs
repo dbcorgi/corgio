@@ -1,9 +1,8 @@
 //! 소켓 하나와 TLS 세션 하나를 묶은 [`TlsStream`].
 
+use crate::net::TcpStream;
 use crate::tls::error::StartError;
-use crate::Ready;
-use mio::net::TcpStream;
-use mio::Interest;
+use crate::{Interest, Ready};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, Connection, ServerConfig, ServerConnection};
 use std::io::{self, ErrorKind, Read, Write};

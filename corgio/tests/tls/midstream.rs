@@ -6,11 +6,10 @@
 //! 읽는다.
 
 use crate::common::{self, Pki, Running, NAME, TIMEOUT};
-use corgio::mio::net::TcpStream;
-use corgio::mio::Interest;
+use corgio::net::TcpStream;
 use corgio::tls::rustls::{ClientConnection, ServerConfig, StreamOwned};
 use corgio::tls::TlsStream;
-use corgio::{Builder, Context, Handler, Id, Ready};
+use corgio::{Builder, Context, Handler, Id, Interest, Ready};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::SocketAddr;

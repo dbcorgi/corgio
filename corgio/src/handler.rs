@@ -1,14 +1,14 @@
 //! 사용자가 구현하는 [`Handler`]와, 호출마다 빌려주는 [`Context`].
 
 use crate::handle::Handle;
+use crate::interest::Interest;
+use crate::net::TcpStream;
 use crate::raw::sealed::Token;
-use crate::raw::{AsRawSource, RawSource};
+use crate::raw::{RawSource, Source};
 use crate::shares::Group;
 use crate::sources::{Id, Kind, Ready, Sources};
 use crate::timers::{Owner, TimerId, Timers};
-use mio::event::Source;
-use mio::net::TcpStream;
-use mio::{Interest, Registry};
+use mio::Registry;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -93,7 +93,7 @@ use std::time::{Duration, Instant};
 pub trait Handler {
     /// 다른 스레드나 런타임 밖에서 이 핸들러로 보내는 메시지. [`Handle::send`]로 보낸다.
     ///
-    /// 소켓을 다른 스레드로 넘길 때도 이 길을 쓴다. 한 번 등록했던 `mio` 소켓은 그 Poll에 묶인 것으로
+    /// 소켓을 다른 스레드로 넘길 때도 이 길을 쓴다. 한 번 등록했던 소켓은 그 Poll에 묶인 것으로
     /// 봐야 하므로, 등록을 해제하고 [`std::net::TcpStream`]으로 바꿔 메시지에 싣고, 받은 스레드에서
     /// [`TcpStream::from_std`]로 다시 감싸 등록한다. `from_std`는 소켓의 모드를 바꾸지 않으므로,
     /// 런타임 밖에서 만든 소켓을 실어 보낼 때는 먼저 논블로킹으로 바꿔 둔다.
@@ -229,21 +229,26 @@ impl<M> Context<'_, M> {
     /// 소스를 이 스레드의 Poll에 등록해 기본 그룹([`Group::default`])에 넣고 그 번호를 돌려준다.
     /// 이 뒤로 `interest`에 든 준비 이벤트가 그 번호와 함께 [`Handler::ready`]로 온다.
     ///
-    /// 소스는 등록을 해제할 때까지 살아 있어야 하고, 이 스레드를 떠나면 안 된다.
+    /// 소스는 등록을 해제할 때까지 살아 있어야 하고, 이 스레드를 떠나면 안 된다. 다른 스레드로 넘길 때는
+    /// 등록을 해제한 뒤 넘기고, 받은 스레드에서 다시 등록한다([`Handler::Message`]). 유닉스에서는 이것을
+    /// 어기고 다른 스레드에 또 등록해도 디버그 빌드에서 잡히지 않는다. 런타임의 검사는 스레드마다 따로라
+    /// 다른 스레드의 등록을 보지 못하고, 파일 디스크립터를 그대로 등록하므로 `mio` 소켓이 디버그 빌드에서
+    /// 하던 검사(다른 Poll에 다시 등록하면 오류)도 없다.
     ///
-    /// 런타임은 OS가 등록된 소스에 준 번호(유닉스의 파일 디스크립터, Windows의 소켓 핸들)를 적어 두고,
-    /// 번호와 소스가 짝이 맞는지를 그것으로 본다. 그래서 소스는 [`AsRawSource`]여야 한다. `mio`의
-    /// 소켓은 모두 그렇다. 등록을 해제하지 않고 소스를 닫으면 그 번호가 등록된 채로 남아, OS가 같은 번호를
-    /// 준 다음 소스의 등록이 `AlreadyExists`로 거절된다.
+    /// 등록할 수 있는 것은 [`Source`]에 적혀 있다. 유닉스에서는 파일 디스크립터가 있는 것이면 되고,
+    /// Windows에서는 [`net`](crate::net)의 소켓뿐이다. 런타임은 OS가 등록된 소스에 준 번호(유닉스의 파일
+    /// 디스크립터, Windows의 소켓 핸들)를 적어 두고, 번호와 소스가 짝이 맞는지를 그것으로 본다. 등록을
+    /// 해제하지 않고 소스를 닫으면 그 번호가 등록된 채로 남아, OS가 같은 번호를 준 다음 소스의 등록이
+    /// `AlreadyExists`로 거절된다.
     ///
     /// # Errors
     ///
     /// 이 소스가 이 스레드에 이미 등록돼 있으면 [`AlreadyExists`](io::ErrorKind::AlreadyExists)를
-    /// 돌려주고 앞의 등록은 건드리지 않는다. `mio`의 등록이 실패하면 그 오류를 돌려준다. 어느 쪽이든
+    /// 돌려주고 앞의 등록은 건드리지 않는다. Poll의 등록이 실패하면 그 오류를 돌려준다. 어느 쪽이든
     /// 번호는 만들어지지 않는다.
     pub fn register<S>(&mut self, source: &mut S, interest: Interest) -> io::Result<Id>
     where
-        S: Source + AsRawSource + ?Sized,
+        S: Source + ?Sized,
     {
         self.register_in(Group::default(), source, interest)
     }
@@ -263,12 +268,12 @@ impl<M> Context<'_, M> {
         interest: Interest,
     ) -> io::Result<Id>
     where
-        S: Source + AsRawSource + ?Sized,
+        S: Source + ?Sized,
     {
         let id = self
             .sources
             .insert(Kind::Source, source.raw_source(Token), group)?;
-        if let Err(error) = self.registry.register(source, id.token(), interest) {
+        if let Err(error) = source.register(self.registry, id.token(), interest.to_mio(), Token) {
             self.sources.remove(id);
             return Err(error);
         }
@@ -327,13 +332,13 @@ impl<M> Context<'_, M> {
     ///
     /// `id`가 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)를 돌려주고 소스는 건드리지 않는다.
     /// `source`가 `id`로 등록한 소스가 아니면 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려주고
-    /// 아무것도 바꾸지 않는다. `mio`의 재등록이 실패하면 그 오류를 돌려준다.
+    /// 아무것도 바꾸지 않는다. Poll의 재등록이 실패하면 그 오류를 돌려준다.
     pub fn reregister<S>(&mut self, id: Id, source: &mut S, interest: Interest) -> io::Result<()>
     where
-        S: Source + AsRawSource + ?Sized,
+        S: Source + ?Sized,
     {
         self.check(id, source.raw_source(Token))?;
-        self.registry.reregister(source, id.token(), interest)
+        source.reregister(self.registry, id.token(), interest.to_mio(), Token)
     }
 
     /// 소스의 등록을 해제한다. 이 호출이 돌아오면 `id`는 죽은 번호이고, 그 번호의 이벤트와 차례는 이미
@@ -343,19 +348,19 @@ impl<M> Context<'_, M> {
     ///
     /// `id`가 이미 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)를 돌려주고 소스는 건드리지 않는다.
     /// `source`가 `id`로 등록한 소스가 아니면 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려주고
-    /// 아무것도 바꾸지 않는다(번호는 살아 있다). `mio`의 등록 해제가 실패하면 그 오류를 돌려준다.
+    /// 아무것도 바꾸지 않는다(번호는 살아 있다). Poll의 등록 해제가 실패하면 그 오류를 돌려준다.
     /// 이때는 번호가 죽는다.
     pub fn deregister<S>(&mut self, id: Id, source: &mut S) -> io::Result<()>
     where
-        S: Source + AsRawSource + ?Sized,
+        S: Source + ?Sized,
     {
         self.check(id, source.raw_source(Token))?;
         self.sources.remove(id);
-        // `mio`의 해제가 실패해도 번호는 죽으므로, 셈에서는 여기서 뺀다.
+        // Poll의 해제가 실패해도 번호는 죽으므로, 셈에서는 여기서 뺀다.
         if self.count_sources {
             self.handle.remove_source(self.thread);
         }
-        self.registry.deregister(source)
+        source.deregister(self.registry, Token)
     }
 
     /// 소스 없이 차례만 받는 자리를 `group`에 만들고 그 번호를 돌려준다. 기본 그룹에 두려면

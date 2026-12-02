@@ -1,6 +1,6 @@
 //! 스레드 밖에서 스레드로 들어가는 길: 스레드마다 하나인 메시지 큐와 waker, 그리고 멈춤 표시.
 
-use mio::net::TcpStream;
+use crate::net::TcpStream;
 use mio::Waker;
 use std::error::Error;
 use std::fmt;

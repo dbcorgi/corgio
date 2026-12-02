@@ -7,9 +7,8 @@
 
 mod common;
 
-use corgio::mio::net::{TcpStream, UdpSocket};
-use corgio::mio::Interest;
-use corgio::{Builder, Context, Group, Handler, Id, Ready, Runtime};
+use corgio::net::{TcpStream, UdpSocket};
+use corgio::{Builder, Context, Group, Handler, Id, Interest, Ready, Runtime};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};

@@ -63,7 +63,7 @@ impl Direction {
 
 /// 소켓을 쥔 것: 소켓 그대로이거나, 소켓을 품은 TLS 스트림(`tls` 모듈).
 pub(crate) enum Transport {
-    Tcp(mio::net::TcpStream),
+    Tcp(crate::net::TcpStream),
     #[cfg(feature = "tls")]
     Tls(Box<crate::tls::TlsStream>),
     /// 소켓을 TLS 스트림으로 옮기는 동안 잠깐 비어 있다. 옮기는 함수(`Io::start_tls`) 밖에서는 보이지
@@ -73,7 +73,7 @@ pub(crate) enum Transport {
 }
 
 impl Transport {
-    fn socket(&self) -> &mio::net::TcpStream {
+    fn socket(&self) -> &crate::net::TcpStream {
         match self {
             Transport::Tcp(socket) => socket,
             #[cfg(feature = "tls")]
@@ -83,7 +83,7 @@ impl Transport {
         }
     }
 
-    fn socket_mut(&mut self) -> &mut mio::net::TcpStream {
+    fn socket_mut(&mut self) -> &mut crate::net::TcpStream {
         match self {
             Transport::Tcp(socket) => socket,
             #[cfg(feature = "tls")]
@@ -106,12 +106,12 @@ pub(crate) struct Io {
 
 impl Io {
     /// 실행기가 등록하거나 등록을 해제할 때 쓰는 소켓.
-    pub(crate) fn socket(&self) -> RefMut<'_, mio::net::TcpStream> {
+    pub(crate) fn socket(&self) -> RefMut<'_, crate::net::TcpStream> {
         RefMut::map(self.socket.borrow_mut(), Transport::socket_mut)
     }
 
     // 읽고 쓰는 데 쓰는 소켓.
-    fn tcp(&self) -> Ref<'_, mio::net::TcpStream> {
+    fn tcp(&self) -> Ref<'_, crate::net::TcpStream> {
         Ref::map(self.socket.borrow(), Transport::socket)
     }
 
@@ -233,7 +233,7 @@ impl Io {
         cx: &mut Context<'_>,
         direction: &Direction,
         len: usize,
-        mut op: impl FnMut(&mio::net::TcpStream, usize) -> io::Result<usize>,
+        mut op: impl FnMut(&crate::net::TcpStream, usize) -> io::Result<usize>,
     ) -> Poll<io::Result<usize>> {
         loop {
             if !direction.ready.get() {
@@ -283,7 +283,9 @@ impl Io {
     /// 끝나더라도 이벤트를 받고 있어야 한다. 등록에 실패하면 다음에 기다리는 연산이 그 오류를 받는다.
     pub(crate) fn start_tls(
         self: &Rc<Self>,
-        start: impl FnOnce(mio::net::TcpStream) -> Result<crate::tls::TlsStream, crate::tls::StartError>,
+        start: impl FnOnce(
+            crate::net::TcpStream,
+        ) -> Result<crate::tls::TlsStream, crate::tls::StartError>,
     ) -> io::Result<()> {
         let mut transport = self.socket.borrow_mut();
         let Transport::Tcp(socket) = std::mem::replace(&mut *transport, Transport::Moving) else {
@@ -370,7 +372,7 @@ pub struct TcpStream {
 }
 
 impl TcpStream {
-    fn new(socket: mio::net::TcpStream, ready: bool) -> TcpStream {
+    fn new(socket: crate::net::TcpStream, ready: bool) -> TcpStream {
         TcpStream {
             io: Rc::new(Io {
                 socket: RefCell::new(Transport::Tcp(socket)),
@@ -396,13 +398,13 @@ impl TcpStream {
     ///
     /// 런타임의 태스크 밖에서 기다리면 패닉한다.
     pub async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
-        let socket = mio::net::TcpStream::connect(addr)?;
+        let socket = crate::net::TcpStream::connect(addr)?;
         // 연결이 맺어졌다는 사실은 쓰기 이벤트가 알려 준다. 그 전에는 읽지도 쓰지도 않는다.
         let stream = TcpStream::new(socket, false);
         let io = &stream.io;
         loop {
             poll_fn(|cx| io.poll_ready(cx, &io.write)).await?;
-            // 이벤트가 왔으면 맺어졌거나 실패한 것이다(`mio::net::TcpStream::connect`의 문서).
+            // 이벤트가 왔으면 맺어졌거나 실패한 것이다(`crate::net::TcpStream::connect`의 문서).
             // 이유 없이 온 이벤트면 상대 주소가 아직 없으므로, 쓰기 이벤트를 다시 받게 해 두고 한 번
             // 더 기다린다.
             let connected = {
@@ -529,7 +531,7 @@ const ACCEPT_BACKLOG: usize = 1024;
 /// 이 스레드에 맡겨졌지만 아직 태스크가 수락하지 않은, 리슨 소켓 하나의 연결들.
 #[derive(Default)]
 pub(crate) struct AcceptQueue {
-    queue: VecDeque<io::Result<(mio::net::TcpStream, SocketAddr)>>,
+    queue: VecDeque<io::Result<(crate::net::TcpStream, SocketAddr)>>,
     waiter: Option<Waker>,
 }
 
@@ -538,7 +540,7 @@ impl AcceptQueue {
     /// 넣지 않고 버린다(연결이면 닫힌다).
     pub(crate) fn push(
         &mut self,
-        accepted: io::Result<(mio::net::TcpStream, SocketAddr)>,
+        accepted: io::Result<(crate::net::TcpStream, SocketAddr)>,
     ) -> Option<Waker> {
         if self.queue.len() < ACCEPT_BACKLOG {
             self.queue.push_back(accepted);
@@ -550,7 +552,7 @@ impl AcceptQueue {
     pub(crate) fn poll_pop(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<io::Result<(mio::net::TcpStream, SocketAddr)>> {
+    ) -> Poll<io::Result<(crate::net::TcpStream, SocketAddr)>> {
         match self.queue.pop_front() {
             Some(accepted) => Poll::Ready(accepted),
             None => {

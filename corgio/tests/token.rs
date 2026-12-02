@@ -1,9 +1,8 @@
 //! 소스 없이 차례만 받는 자리(`Context::create_token`): 요청한 차례가 그 번호로 전해지고, 그 시간이
 //! 그룹의 몫으로 셈해지고, 없앤 번호는 죽는다. 소켓을 하나도 쓰지 않으므로 세 OS에서 똑같이 돈다.
 
-use corgio::mio::net::UdpSocket;
-use corgio::mio::Interest;
-use corgio::{Builder, Context, Group, Handler, Id, Ready, Runtime};
+use corgio::net::UdpSocket;
+use corgio::{Builder, Context, Group, Handler, Id, Interest, Ready, Runtime};
 use std::io::ErrorKind;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc;

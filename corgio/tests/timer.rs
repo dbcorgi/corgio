@@ -3,9 +3,8 @@
 //! 일이 없는 스레드가 타이머 때문에 헛돌거나 주기적으로 깨지 않는다는 것은 루프가 깬 횟수를 세어야 볼
 //! 수 있어서, 라이브러리 안의 단위 테스트(`driver::tests`)가 본다.
 
-use corgio::mio::net::UdpSocket;
-use corgio::mio::Interest;
-use corgio::{Builder, Context, Handler, Id, Ready, Runtime, TimerId};
+use corgio::net::UdpSocket;
+use corgio::{Builder, Context, Handler, Id, Interest, Ready, Runtime, TimerId};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::sync::Arc;

@@ -7,7 +7,7 @@ use corgio::tls::rustls::{
     self, ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection,
     StreamOwned, SupportedProtocolVersion,
 };
-use corgio::{mio, Runtime};
+use corgio::Runtime;
 use rcgen::{BasicConstraints, CertificateParams, CustomExtension, DnType, IsCa, Issuer, KeyPair};
 use socket2::{Domain, SockRef, Socket, Type};
 use std::io::{self, ErrorKind, Read, Write};
@@ -337,9 +337,9 @@ pub fn echo_until_closed(server: &mut BlockingServer) -> io::Result<usize> {
     Ok(echoed)
 }
 
-/// 논블로킹 connect가 끝났는지 본다(`mio::net::TcpStream::connect` 문서의 절차). 맺어졌으면 `true`,
+/// 논블로킹 connect가 끝났는지 본다(`corgio::net::TcpStream::connect` 문서의 절차). 맺어졌으면 `true`,
 /// 아직이면 `false`다.
-pub fn connected(stream: &mio::net::TcpStream) -> io::Result<bool> {
+pub fn connected(stream: &corgio::net::TcpStream) -> io::Result<bool> {
     if let Some(e) = stream.take_error()? {
         return Err(e);
     }

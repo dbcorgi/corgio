@@ -42,15 +42,14 @@
 //! 있으면 마지막 활동 시각만 적어 둔다. 타이머가 울렸을 때 그 시각에서 제한 시간이 아직 지나지 않았으면
 //! 남은 만큼 다시 걸고, 지났으면 닫는다. 그래서 전달하는 명령마다 드는 타이머 연산은 없다.
 
-use corgio::mio::net::TcpStream;
-use corgio::mio::Interest;
+use corgio::net::TcpStream;
 use corgio::tls::rustls::pki_types::pem::PemObject;
 use corgio::tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use corgio::tls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use corgio::tls::TlsStream;
 use corgio::{
-    Balance, Builder, Context, Group, Handler, Id, Numa, Placement, Ready, TimerId, DEFAULT_SHARE,
-    MAX_SHARE,
+    Balance, Builder, Context, Group, Handler, Id, Interest, Numa, Placement, Ready, TimerId,
+    DEFAULT_SHARE, MAX_SHARE,
 };
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, ToSocketAddrs};
@@ -355,7 +354,7 @@ impl Conn {
     }
 }
 
-// 논블로킹 connect가 끝났는지 본다(mio::net::TcpStream::connect 문서의 4·5단계). 맺어졌으면 true,
+// 논블로킹 connect가 끝났는지 본다(corgio::net::TcpStream::connect 문서의 절차). 맺어졌으면 true,
 // 아직이면 false다. 아직 맺어지지 않은 소켓의 상대 주소를 물으면 OS에 따라 NotConnected나
 // EINPROGRESS가 온다. EINPROGRESS에 해당하는 ErrorKind::InProgress는 아직 안정 버전에 없어
 // OS 오류 번호로 견준다.

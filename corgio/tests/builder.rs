@@ -1,8 +1,7 @@
 //! 설정: 기본값, 잘못된 값, 핸들러를 만드는 함수가 불리는 방식.
 
-use corgio::mio::net::UdpSocket;
-use corgio::mio::Interest;
-use corgio::{Builder, Context, Handler, Id, Ready};
+use corgio::net::UdpSocket;
+use corgio::{Builder, Context, Handler, Id, Interest, Ready};
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::sync::mpsc;

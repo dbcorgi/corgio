@@ -3,7 +3,7 @@
 //! 이벤트를 흉내 내어 `ready`에 주고, `WouldBlock`이 아닌 값이 나올 때까지 잠깐씩 쉬며 다시 부른다.
 
 use crate::common::{self, BlockingClient, Pki, Versions, NAME, SOCKET_BUFFER, TIMEOUT};
-use corgio::mio::net::TcpStream;
+use corgio::net::TcpStream;
 use corgio::tls::rustls::{ClientConnection, ServerConfig, StreamOwned};
 use corgio::tls::TlsStream;
 use corgio::Ready;

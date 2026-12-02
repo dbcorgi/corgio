@@ -3,9 +3,8 @@
 
 mod common;
 
-use corgio::mio::net::{TcpStream, UdpSocket};
-use corgio::mio::Interest;
-use corgio::{Balance, Builder, Context, Handler, Id, Ready, Runtime};
+use corgio::net::{TcpStream, UdpSocket};
+use corgio::{Balance, Builder, Context, Handler, Id, Interest, Ready, Runtime};
 use std::net::SocketAddr;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
