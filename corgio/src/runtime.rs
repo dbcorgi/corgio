@@ -1,6 +1,7 @@
 //! 스레드를 띄우고, 멈추고, 끝나기를 기다린다.
 
 use crate::affinity;
+use crate::builder::Balance;
 use crate::driver::{self, Driver};
 use crate::handle::Handle;
 use crate::handler::{Context, Handler};
@@ -21,6 +22,7 @@ pub(crate) struct Config {
     pub(crate) listen: Vec<SocketAddr>,
     // 스레드마다 고정할 CPU. 고정하지 않으면 None.
     pub(crate) cpus: Option<Vec<usize>>,
+    pub(crate) balance: Balance,
 }
 
 /// 돌고 있는 런타임. [`Builder::start`](crate::Builder::start)가 만든다.
@@ -69,6 +71,7 @@ impl<M: Send + 'static> Runtime<M> {
                     thread,
                     config.event_capacity,
                     config.turn_budget,
+                    config.balance == Balance::FewestSources,
                 )
             })
             .collect();

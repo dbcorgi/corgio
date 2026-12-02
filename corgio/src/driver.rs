@@ -91,6 +91,8 @@ pub(crate) struct Driver<M> {
     handle: Handle<M>,
     thread: usize,
     turn_budget: usize,
+    // 이 스레드에 등록된 소켓 수를 세는가(Balance::FewestSources).
+    count_sources: bool,
 }
 
 impl<M> Driver<M> {
@@ -100,6 +102,7 @@ impl<M> Driver<M> {
         thread: usize,
         event_capacity: usize,
         turn_budget: usize,
+        count_sources: bool,
     ) -> Driver<M> {
         Driver {
             poll: seat.poll,
@@ -111,6 +114,7 @@ impl<M> Driver<M> {
             handle,
             thread,
             turn_budget,
+            count_sources,
         }
     }
 
@@ -147,6 +151,7 @@ impl<M> Driver<M> {
             handle,
             thread,
             turn_budget,
+            count_sources,
         } = self;
         let mut handler = factory(&mut Context {
             registry: poll.registry(),
@@ -156,6 +161,7 @@ impl<M> Driver<M> {
             thread,
             cpu,
             turn_budget,
+            count_sources,
         });
         // 메시지 큐에 아직 꺼내지 않은 메시지가 있을 수 있는가.
         let mut mail_pending = false;
@@ -176,6 +182,7 @@ impl<M> Driver<M> {
                 thread,
                 cpu,
                 turn_budget,
+                count_sources,
             };
 
             // 기한이 된 타이머를 기한 순으로 울린다. 울리는 동안 걸리거나 옮겨진 타이머는 기한이 이미
@@ -343,7 +350,13 @@ fn open_mail<H: Handler>(
                 listener,
                 stream,
                 peer,
-            }) => net::deliver(handler, cx, listener, stream, peer),
+            }) => {
+                // 보낸 스레드가 이 스레드의 셈에 미리 더해 둔 연결이다. 핸들러가 등록하면 다시 더해진다.
+                if cx.count_sources {
+                    cx.handle.remove_source(cx.thread);
+                }
+                net::deliver(handler, cx, listener, stream, peer)
+            }
             Ok(Mail::Message(message)) => handler.message(cx, message),
             // 비었다. 보내는 쪽 끝은 이 스레드의 손잡이도 갖고 있으므로 끊기는 일은 없다.
             Err(_) => return false,

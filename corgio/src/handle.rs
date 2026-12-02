@@ -32,6 +32,9 @@ struct Shared<M> {
     stopped: AtomicBool,
     // 런타임이 받은 연결의 순번.
     accepted: AtomicUsize,
+    // 스레드마다 등록된 소켓 수와, 그 스레드로 보냈지만 아직 핸들러에 전하지 않은 연결 수의 합.
+    // Balance::FewestSources일 때만 센다.
+    sources: Box<[AtomicUsize]>,
 }
 
 /// 런타임의 스레드에 메시지를 보내고 런타임을 멈추는 손잡이.
@@ -44,11 +47,13 @@ pub struct Handle<M> {
 
 impl<M> Handle<M> {
     pub(crate) fn new(remotes: Vec<Remote<M>>) -> Handle<M> {
+        let sources = remotes.iter().map(|_| AtomicUsize::new(0)).collect();
         Handle {
             shared: Arc::new(Shared {
                 remotes: remotes.into_boxed_slice(),
                 stopped: AtomicBool::new(false),
                 accepted: AtomicUsize::new(0),
+                sources,
             }),
         }
     }
@@ -121,6 +126,21 @@ impl<M> Handle<M> {
     /// 런타임이 받은 연결의 순번을 하나 뽑는다. 0부터 시작한다.
     pub(crate) fn next_accepted(&self) -> usize {
         self.shared.accepted.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// 스레드마다 센 소켓 수([`Balance::FewestSources`](crate::Balance::FewestSources)). 번호가 스레드 번호다.
+    pub(crate) fn sources(&self) -> &[AtomicUsize] {
+        &self.shared.sources
+    }
+
+    /// `thread`번 스레드의 소켓 수에 하나를 더한다.
+    pub(crate) fn add_source(&self, thread: usize) {
+        self.shared.sources[thread].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// `thread`번 스레드의 소켓 수에서 하나를 뺀다.
+    pub(crate) fn remove_source(&self, thread: usize) {
+        self.shared.sources[thread].fetch_sub(1, Ordering::Relaxed);
     }
 
     fn wake(&self, thread: usize) {

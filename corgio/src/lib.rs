@@ -137,7 +137,7 @@ mod sources;
 mod timers;
 mod topology;
 
-pub use builder::{Builder, Numa, Placement};
+pub use builder::{Balance, Builder, Numa, Placement};
 pub use handle::{Handle, SendError};
 pub use handler::{Context, Handler};
 pub use raw::AsRawSource;

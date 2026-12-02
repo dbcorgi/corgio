@@ -10,6 +10,7 @@ use mio::net::{TcpListener, TcpStream};
 use mio::{Interest, Registry};
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 // 리슨 소켓이 한 차례에 수락하는 연결 수의 상한. 연결이 몰려와도 같은 스레드의 다른 일이 밀리지 않게 한다.
@@ -26,9 +27,26 @@ pub(crate) fn home(listener: usize, threads: usize) -> usize {
     listener % threads
 }
 
-/// 런타임이 `sequence`번째(0부터)로 받은 연결을 맡을 스레드. 나누는 규칙은 여기 한 곳에만 있다.
+/// 런타임이 `sequence`번째(0부터)로 받은 연결을 맡을 스레드(`Balance::RoundRobin`).
 fn assign(sequence: usize, threads: usize) -> usize {
     sequence % threads
+}
+
+/// 스레드 `threads`개 가운데 센 소켓 수(`count(스레드 번호)`)가 가장 작은 스레드(`Balance::FewestSources`).
+/// 가장 작은 값이 여럿이면 `start`번 스레드부터 번호 순으로(끝에서 0으로 돌아) 훑어 처음 만난 스레드다.
+/// 스레드마다 `count`를 한 번씩만 부른다.
+fn fewest(threads: usize, start: usize, count: impl Fn(usize) -> usize) -> usize {
+    let mut chosen = start;
+    let mut least = usize::MAX;
+    for offset in 0..threads {
+        let thread = (start + offset) % threads;
+        let value = count(thread);
+        if value < least {
+            chosen = thread;
+            least = value;
+        }
+    }
+    chosen
 }
 
 /// 수락하려던 연결 하나에 그치는 accept 오류의 errno.
@@ -190,7 +208,8 @@ impl Listener {
 
     /// 리슨 소켓의 한 차례. 수락할 연결이 없을 때까지(WouldBlock) 수락하되, 상한만큼 수락했으면 다음 차례를
     /// 요청하고 물러난다. 수락한 연결은 맡을 스레드를 정해, 이 스레드 것이면 바로 핸들러에 주고 아니면
-    /// 그 스레드의 메시지 큐에 넣는다.
+    /// 그 스레드의 메시지 큐에 넣는다. 소켓 수를 셀 때는 메시지 큐에 넣기 전에 그 스레드의 셈에 더해 두어,
+    /// 받는 스레드가 아직 꺼내지 않은 연결도 다음 연결을 고를 때 셈에 들게 한다.
     ///
     /// 연결 하나에 그치지 않는 오류가 나면 핸들러에 알리고, 재시도 타이머를 걸어 그때까지 수락을 쉰다.
     /// 타이머가 울리면 이 리슨 소켓에 차례가 와서 다시 수락한다.
@@ -210,12 +229,24 @@ impl Listener {
         for _ in 0..ACCEPT_BATCH {
             match self.inner.accept() {
                 Ok((stream, peer)) => {
-                    let thread = assign(cx.handle.next_accepted(), cx.threads());
+                    let start = assign(cx.handle.next_accepted(), cx.threads());
+                    let thread = if cx.count_sources {
+                        // 다른 스레드가 읽는 동안 바꾼 값은 그대로 받아들인다(값은 대략이다).
+                        let sources = cx.handle.sources();
+                        fewest(sources.len(), start, |thread| {
+                            sources[thread].load(Ordering::Relaxed)
+                        })
+                    } else {
+                        start
+                    };
                     if thread == cx.thread {
                         deliver(handler, cx, self.index, stream, peer);
                     } else {
+                        if cx.count_sources {
+                            cx.handle.add_source(thread);
+                        }
                         // 맡을 스레드가 이미 끝났으면(런타임이 멈추는 중) 연결은 돌아와 여기서 닫힌다.
-                        let _ = cx.handle.post(
+                        let posted = cx.handle.post(
                             thread,
                             Mail::Accepted {
                                 listener: self.index,
@@ -223,6 +254,9 @@ impl Listener {
                                 peer,
                             },
                         );
+                        if posted.is_err() && cx.count_sources {
+                            cx.handle.remove_source(thread);
+                        }
                     }
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => return,
@@ -259,6 +293,38 @@ pub(crate) fn deliver<H: Handler>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // 슬라이스의 값으로 고른다.
+    fn pick(counts: &[usize], start: usize) -> usize {
+        fewest(counts.len(), start, |thread| counts[thread])
+    }
+
+    #[test]
+    fn fewest_picks_the_smallest_count() {
+        assert_eq!(pick(&[3, 1, 2], 0), 1);
+        // 시작점과 상관없이 가장 작은 값이 하나뿐이면 그 스레드다.
+        assert_eq!(pick(&[3, 1, 2], 2), 1);
+        assert_eq!(pick(&[5, 4, 0, 4], 3), 2);
+    }
+
+    #[test]
+    fn fewest_breaks_ties_from_the_start() {
+        let counts = [2, 1, 3, 1];
+        assert_eq!(pick(&counts, 0), 1);
+        assert_eq!(pick(&counts, 1), 1);
+        assert_eq!(pick(&counts, 2), 3);
+        assert_eq!(pick(&counts, 3), 3);
+        // 모두 같으면 시작점 그대로라서, 시작점을 하나씩 옮기면 돌아가며 고른다.
+        for start in 0..3 {
+            assert_eq!(pick(&[4, 4, 4], start), start);
+        }
+    }
+
+    #[test]
+    fn fewest_with_one_thread_is_that_thread() {
+        assert_eq!(pick(&[0], 0), 0);
+        assert_eq!(pick(&[7], 0), 0);
+    }
 
     // 손으로 적은 번호가 이 플랫폼의 값과 같아야 한다.
     #[test]

@@ -45,7 +45,8 @@
 use corgio::mio::net::TcpStream;
 use corgio::mio::Interest;
 use corgio::{
-    Builder, Context, Group, Handler, Id, Numa, Placement, Ready, TimerId, DEFAULT_SHARE, MAX_SHARE,
+    Balance, Builder, Context, Group, Handler, Id, Numa, Placement, Ready, TimerId, DEFAULT_SHARE,
+    MAX_SHARE,
 };
 use corgio_tls::rustls::pki_types::pem::PemObject;
 use corgio_tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -806,6 +807,8 @@ struct Args {
     backend_tls: Option<(String, Option<String>)>,
     // 스레드를 CPU에 놓는 법: -cpus면 그 목록, -auto면 자동 배치, 둘 다 없으면 고정하지 않는다.
     placement: Placement,
+    // 수락한 연결을 스레드에 맡기는 법: -balance fewest면 등록된 소켓이 가장 적은 스레드, 없으면 돌아가며.
+    balance: Balance,
 }
 
 fn usage() -> ! {
@@ -813,14 +816,16 @@ fn usage() -> ! {
         "usage: redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N \
          [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats] \
          [-tls-cert FILE -tls-key FILE] [-backend-tls -backend-ca FILE [-backend-name NAME]] \
-         [-cpus LIST | -auto fill|interleave]\n\
+         [-cpus LIST | -auto fill|interleave] [-balance fewest]\n\
          SHARE: share of the pair's group on every thread, 1..={MAX_SHARE} (default {DEFAULT_SHARE})\n\
          -stats: every second, per -pair in the order given, handler_ms = time the handler spent on \
          that pair's connections summed over all threads, handler_pct = its part of the total; \
          measured by the example itself, not the runtime's share accounting\n\
          -cpus: comma-separated CPU numbers (e.g. 0,1,2,3); thread i is pinned to the i-th CPU\n\
          -auto: pin threads on CPUs chosen from the machine topology, NUMA nodes filled one by one \
-         (fill) or taken in turn (interleave)"
+         (fill) or taken in turn (interleave)\n\
+         -balance fewest: hand each accepted connection to the thread with the fewest registered \
+         sockets (default: threads in turn)"
     );
     std::process::exit(2)
 }
@@ -850,6 +855,13 @@ fn parse() -> Args {
             _ => usage(),
         }
     }
+    // 연결을 맡기는 법을 읽는다.
+    fn balance(value: Option<String>) -> Balance {
+        match value.as_deref() {
+            Some("fewest") => Balance::FewestSources,
+            _ => usage(),
+        }
+    }
     let mut pairs = Vec::new();
     let mut threads = None;
     let mut connect_timeout_ms = 5000;
@@ -858,6 +870,7 @@ fn parse() -> Args {
     let (mut tls_cert, mut tls_key) = (None, None);
     let (mut backend_tls, mut backend_ca, mut backend_name) = (false, None, None);
     let mut placement = Placement::Unpinned;
+    let mut balance_mode = Balance::RoundRobin;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -891,6 +904,7 @@ fn parse() -> Args {
             "-cpus" | "-auto" if placement != Placement::Unpinned => usage(),
             "-cpus" => placement = Placement::Cpus(cpu_list(args.next())),
             "-auto" => placement = Placement::Auto(numa(args.next())),
+            "-balance" => balance_mode = balance(args.next()),
             _ => usage(),
         }
     }
@@ -917,6 +931,7 @@ fn parse() -> Args {
             tls,
             backend_tls,
             placement,
+            balance: balance_mode,
         },
         _ => usage(),
     }
@@ -1015,7 +1030,8 @@ fn main() -> io::Result<()> {
     };
     let mut builder = Builder::new()
         .threads(args.threads)
-        .placement(args.placement.clone());
+        .placement(args.placement.clone())
+        .balance(args.balance);
     let mut targets = Vec::with_capacity(args.pairs.len());
     for (listen, target, share) in &args.pairs {
         builder = builder.listen(resolve(listen)?);
@@ -1056,7 +1072,7 @@ fn main() -> io::Result<()> {
     for (addr, target) in runtime.local_addrs().iter().zip(targets.iter()) {
         eprintln!(
             "redis_relay threads={} listen={addr} target={} share={} connect_timeout={:?} \
-             idle_timeout={:?} client_tls={} backend_tls={} placement={} cpus={}",
+             idle_timeout={:?} client_tls={} backend_tls={} placement={} cpus={} balance={:?}",
             args.threads,
             target.addr,
             target.share,
@@ -1066,6 +1082,7 @@ fn main() -> io::Result<()> {
             target.tls.is_some(),
             placement_name(&args.placement),
             pinned(runtime.cpus()),
+            args.balance,
         );
     }
     if args.stats {

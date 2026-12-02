@@ -221,6 +221,8 @@ pub struct Context<'a, M> {
     pub(crate) thread: usize,
     pub(crate) cpu: Option<usize>,
     pub(crate) turn_budget: usize,
+    // 이 스레드에 등록된 소켓 수를 세는가(Balance::FewestSources).
+    pub(crate) count_sources: bool,
 }
 
 impl<M> Context<'_, M> {
@@ -269,6 +271,9 @@ impl<M> Context<'_, M> {
         if let Err(error) = self.registry.register(source, id.token(), interest) {
             self.sources.remove(id);
             return Err(error);
+        }
+        if self.count_sources {
+            self.handle.add_source(self.thread);
         }
         Ok(id)
     }
@@ -346,6 +351,10 @@ impl<M> Context<'_, M> {
     {
         self.check(id, source.raw_source(Token))?;
         self.sources.remove(id);
+        // `mio`의 해제가 실패해도 번호는 죽으므로, 셈에서는 여기서 뺀다.
+        if self.count_sources {
+            self.handle.remove_source(self.thread);
+        }
         self.registry.deregister(source)
     }
 

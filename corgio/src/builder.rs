@@ -70,6 +70,35 @@ pub enum Numa {
     Interleave,
 }
 
+/// 수락한 연결을 어느 스레드에 맡길지. [`Builder::balance`]로 정한다.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Balance {
+    /// 수락한 순서대로 스레드에 돌아가며 맡긴다. 런타임이 `n`번째(0부터, 리슨 소켓을 통틀어 센다)로
+    /// 수락한 연결은 `n % 스레드 수`번 스레드에 맡겨진다. 기본값. 스레드 사이에 세는 것이 없다.
+    #[default]
+    RoundRobin,
+    /// 등록된 소켓이 가장 적은 스레드에 맡긴다.
+    ///
+    /// 스레드마다 세는 값은 그 스레드에 지금 등록된 소켓 수([`Context::register`]·
+    /// [`Context::register_in`]으로 등록하고 아직 [`Context::deregister`]로 해제하지 않은 것)에, 그
+    /// 스레드로 보냈지만 아직 [`Handler::accepted`]에 전하지 않은 연결 수를 더한 것이다. 클라이언트
+    /// 연결뿐 아니라 백엔드 연결, 쉬는 연결, UDP 소켓 등 핸들러가 등록한 소켓은 모두 센다. 런타임의 리슨
+    /// 소켓과 [`Context::create_token`]으로 만든 자리는 세지 않는다. 연결이 한 번에 몰려와도 보낸 연결이
+    /// 곧바로 셈에 들어가므로 한 스레드로 몰리지 않는다.
+    ///
+    /// 가장 작은 값을 가진 스레드가 여럿이면, 연결마다 시작점을 하나씩 옮겨 가며 그 가운데 처음 만난
+    /// 스레드에 맡긴다. 그래서 값이 같은 동안에는 돌아가며 맡긴다.
+    ///
+    /// 값은 대략이다. 리슨 소켓이 여럿이라 여러 스레드가 동시에 수락하면 같은 순간에 같은 스레드를 고를
+    /// 수 있고, 다른 스레드가 등록하거나 해제하는 중인 값을 읽을 수도 있다. 가장 적은 스레드를 정확히
+    /// 고르는 것이 아니라 스레드마다 소켓 수가 대략 고르게 되는 것이 목표다.
+    ///
+    /// 세는 데 드는 비용은 등록·해제와 연결을 보낼 때마다 원자 연산 하나, 연결을 고를 때마다 스레드 수만큼
+    /// 원자 값을 읽는 것이다.
+    FewestSources,
+}
+
 /// 런타임의 설정을 모아 [`start`](Builder::start)로 런타임을 띄운다.
 #[derive(Clone, Debug)]
 pub struct Builder {
@@ -78,11 +107,12 @@ pub struct Builder {
     turn_budget: usize,
     listen: Vec<SocketAddr>,
     placement: Placement,
+    balance: Balance,
 }
 
 impl Builder {
     /// 기본 설정: 스레드 수는 [`std::thread::available_parallelism`], 이벤트 버퍼는 1024개,
-    /// 차례 예산은 64 KiB, 리슨 소켓은 없음, CPU에 고정하지 않음.
+    /// 차례 예산은 64 KiB, 리슨 소켓은 없음, CPU에 고정하지 않음, 연결은 스레드에 돌아가며 맡김.
     pub fn new() -> Builder {
         Builder {
             threads: None,
@@ -90,6 +120,7 @@ impl Builder {
             turn_budget: DEFAULT_TURN_BUDGET,
             listen: Vec::new(),
             placement: Placement::Unpinned,
+            balance: Balance::RoundRobin,
         }
     }
 
@@ -118,7 +149,9 @@ impl Builder {
     /// 이 주소에서 TCP 연결을 수락한다. 여러 번 부르면 리슨 소켓이 그만큼 생기고, 부른 순서(0부터)가
     /// [`Handler::accepted`]에 오는 리슨 소켓 번호다.
     ///
-    /// 런타임이 `n`번째(0부터, 리슨 소켓을 통틀어 센다)로 수락한 연결은 `n % 스레드 수`번 스레드에 맡겨진다.
+    /// 수락한 연결을 맡을 스레드는 [`balance`](Builder::balance)가 정한다. 기본값인
+    /// [`Balance::RoundRobin`]에서는 런타임이 `n`번째(0부터, 리슨 소켓을 통틀어 센다)로 수락한 연결이
+    /// `n % 스레드 수`번 스레드에 맡겨진다.
     pub fn listen(mut self, addr: SocketAddr) -> Builder {
         self.listen.push(addr);
         self
@@ -127,6 +160,12 @@ impl Builder {
     /// 스레드를 CPU에 어떻게 놓을지. 기본값은 [`Placement::Unpinned`]다.
     pub fn placement(mut self, placement: Placement) -> Builder {
         self.placement = placement;
+        self
+    }
+
+    /// 수락한 연결을 어느 스레드에 맡길지. 기본값은 [`Balance::RoundRobin`]이다.
+    pub fn balance(mut self, balance: Balance) -> Builder {
+        self.balance = balance;
         self
     }
 
@@ -194,6 +233,7 @@ impl Builder {
             turn_budget: self.turn_budget,
             listen: self.listen,
             cpus,
+            balance: self.balance,
         };
         let runtime = Runtime::start(config, factory)?;
         if let Some(error) = unread {
