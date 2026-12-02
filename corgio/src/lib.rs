@@ -6,6 +6,16 @@
 //! 공개 API에 들어 있다. 그래서 이 크레이트가 쓰는 `mio`의 주 버전이 바뀌면 이 크레이트에도 호환이
 //! 깨지는 변경이다.
 //!
+//! # 기능
+//!
+//! 기본으로 켜진 기능은 없다. 켜지 않으면 핸들러로 쓰는 코어 런타임만 있다.
+//!
+//! - `rt`: 코어 런타임 위의 async/await 층인 `rt` 모듈을 켠다.
+//! - `aws-lc-rs`, `ring`: TLS 스트림인 `tls` 모듈을 켜고 그 암호화 백엔드를 고른다. 둘 가운데 하나만
+//!   켠다. `rt`와 함께 켜면 `rt::tls`도 생긴다.
+//! - `tls12`, `logging`: TLS 1.2와 `rustls`의 로그를 켠다. TLS 모듈을 켜지는 않는다.
+//! - `tls`: 백엔드 없이 `tls` 모듈만 켠다. 백엔드는 프로그램이 정해 둔다(`tls` 모듈 문서).
+//!
 //! # 모델
 //!
 //! - 스레드 N개를 시작할 때 모두 만들고, 도는 동안 늘리거나 줄이지 않는다.
@@ -131,10 +141,14 @@ mod handle;
 mod handler;
 mod net;
 mod raw;
+#[cfg(feature = "rt")]
+pub mod rt;
 mod runtime;
 mod shares;
 mod sources;
 mod timers;
+#[cfg(feature = "tls")]
+pub mod tls;
 mod topology;
 
 pub use builder::{Balance, Builder, Numa, Placement};

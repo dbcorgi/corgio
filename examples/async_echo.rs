@@ -1,4 +1,4 @@
-//! 받은 바이트를 그대로 돌려보내는 서버. `corgio-async`로 쓴 가장 작은 예다.
+//! 받은 바이트를 그대로 돌려보내는 서버. `corgio::rt`로 쓴 가장 작은 예다.
 //!
 //! ```sh
 //! async_echo -listen ADDR [-threads N]
@@ -8,8 +8,8 @@
 //! 상대가 보내기를 끝내면 받은 것을 모두 돌려보낸 뒤에 연결을 닫는다. 연결 하나가 한 번에 옮기는 양은
 //! 런타임의 차례 예산이 묶으므로, 큰 전송을 하는 연결이 있어도 같은 스레드의 다른 연결이 밀리지 않는다.
 
+use corgio::rt::{accept, spawn, TcpStream};
 use corgio::Builder;
-use corgio_async::{accept, spawn, TcpStream};
 use std::io;
 use std::net::{SocketAddr, ToSocketAddrs};
 
@@ -63,7 +63,7 @@ fn main() -> io::Result<()> {
 
     // 시작 함수는 스레드마다 불린다. 런타임이 받은 연결은 스레드에 돌아가며 맡겨지고, 스레드마다 이
     // 태스크가 제 몫을 받는다.
-    let runtime = corgio_async::start(builder, |_thread| async {
+    let runtime = corgio::rt::start(builder, |_thread| async {
         loop {
             match accept(0).await {
                 // 손잡이를 버려도 태스크는 끝까지 돈다. 연결의 오류는 그 연결만 끝낸다.

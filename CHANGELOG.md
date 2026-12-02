@@ -7,6 +7,18 @@
 ### 바꾼 것
 
 - 프로젝트 이름을 `dbcorgi-pool`에서 **corgio**로 바꿨다. 런타임 크레이트는 `corgio`(디렉터리 `corgio/`), TLS 크레이트는 `corgio-tls`(디렉터리 `corgio-tls/`, 코드에서는 `corgio_tls`), 예제 크레이트는 `corgio-examples`이고, 저장소는 https://github.com/dbcorgi/corgio 다. 런타임 스레드의 이름도 `corgio-N`이 됐다. 이름 말고 바뀐 것은 없다. 아래 "있는 것"에 옛 이름으로 적힌 곳(`dbcorgi-pool-tls`, `dbcorgi-pool`, `dbcorgi_pool_tls::rustls`)은 각각 `corgio-tls`, `corgio`, `corgio_tls::rustls`를 가리킨다.
+- 크레이트 셋(`corgio`, `corgio-tls`, `corgio-async`)을 `corgio` 하나로 합쳤다. `corgio-tls`는 `corgio::tls` 모듈, `corgio-async`는 `corgio::rt` 모듈이 됐고, 둘 다 기능(feature)으로 켠다. 옛 크레이트 이름과 경로는 남기지 않았다. 타입과 함수, 그 동작은 그대로이고 경로만 바뀌었다(`corgio_tls::TlsStream` → `corgio::tls::TlsStream`, `corgio_async::start` → `corgio::rt::start`, `corgio_async::tls::TlsStream` → `corgio::rt::tls::TlsStream`). `rustls`는 `corgio::tls::rustls` 한 곳에서만 다시 내보낸다(옛 `corgio_async::tls::rustls`는 없어졌다). `corgio`의 기본 기능은 비어 있어서, 기능을 켜지 않으면 코어 런타임만 빌드되고 C 컴파일러가 필요 없다. 아래 "있는 것"의 `corgio-tls`, `corgio-async`는 각각 `corgio::tls`, `corgio::rt`를 가리킨다. 옛 기능 조합은 아래처럼 옮긴다.
+
+  | 옛 의존성과 기능 | `corgio`의 기능 |
+  |---|---|
+  | `corgio` | (없음) |
+  | `corgio-tls` 기본(aws-lc-rs, tls12, logging) | `aws-lc-rs`, `tls12`, `logging` |
+  | `corgio-tls`, `default-features = false`, `ring` | `ring` |
+  | `corgio-async` | `rt` |
+  | `corgio-async`, `tls` | `rt`, `aws-lc-rs`, `tls12`, `logging` |
+  | `corgio-async`, `tls-ring` | `rt`, `ring`, `tls12`, `logging` |
+
+  `aws-lc-rs`와 `ring`은 TLS 모듈(`tls` 기능)을 함께 켜고, `tls12`와 `logging`은 TLS 모듈이 켜져 있을 때만 `rustls`의 같은 기능을 켠다. 백엔드 없이 TLS 모듈만 켜는 `tls` 기능도 있다(이때는 프로그램이 `rustls`의 기본 백엔드를 정해 둔다). 패닉 글의 머리도 `corgio-async:`에서 `corgio::rt:`로 바뀌었다.
 
 ### 있는 것
 

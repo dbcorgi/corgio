@@ -113,15 +113,10 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "mio",
+ "rcgen",
+ "rustls",
+ "socket2",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "corgio-async"
-version = "0.1.0"
-dependencies = [
- "corgio",
- "corgio-tls",
 ]
 
 [[package]]
@@ -129,20 +124,7 @@ name = "corgio-examples"
 version = "0.0.0"
 dependencies = [
  "corgio",
- "corgio-async",
- "corgio-tls",
  "libc",
-]
-
-[[package]]
-name = "corgio-tls"
-version = "0.1.0"
-dependencies = [
- "corgio",
- "libc",
- "rcgen",
- "rustls",
- "socket2",
 ]
 
 [[package]]

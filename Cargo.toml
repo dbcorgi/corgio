@@ -1,5 +1,5 @@
 [workspace]
-members = ["corgio", "corgio-async", "corgio-tls", "examples"]
+members = ["corgio", "examples"]
 resolver = "2"
 
 # 의존성(time, rcgen, zeroize)과 Windows 코드(`is_multiple_of`, `as_chunks`)가 1.88을 요구한다. CI의 msrv

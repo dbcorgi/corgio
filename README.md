@@ -2,7 +2,7 @@
 
 **코어마다 스레드 하나, 스레드마다 이벤트 루프 하나.**
 
-corgio는 [mio](https://github.com/tokio-rs/mio) 위에서 도는 Rust 네트워크 런타임 라이브러리입니다. 연결 하나에서 생기는 일은 한 스레드가 처음부터 끝까지 맡습니다. 기본 층에는 `async`/`await`가 없습니다. 소켓의 준비 이벤트(이제 읽거나 쓸 수 있다는 알림)가 오면 런타임이 핸들러를 바로 부릅니다. `async`/`await`로 쓰고 싶다면 그 위에 얹는 `corgio-async`를 쓰면 됩니다. 프록시나 게이트웨이처럼 연결은 많고 연결마다 할 일은 짧은 서버에 맞춰 만들었습니다.
+corgio는 [mio](https://github.com/tokio-rs/mio) 위에서 도는 Rust 네트워크 런타임 라이브러리입니다. 연결 하나에서 생기는 일은 한 스레드가 처음부터 끝까지 맡습니다. 기본 층에는 `async`/`await`가 없습니다. 소켓의 준비 이벤트(이제 읽거나 쓸 수 있다는 알림)가 오면 런타임이 핸들러를 바로 부릅니다. `async`/`await`로 쓰고 싶다면 `rt` 기능을 켜고 그 위에 얹는 `corgio::rt` 모듈을 쓰면 됩니다. 프록시나 게이트웨이처럼 연결은 많고 연결마다 할 일은 짧은 서버에 맞춰 만들었습니다.
 
 ```mermaid
 flowchart LR
@@ -20,9 +20,9 @@ flowchart LR
 |---|---|
 | **실행 모델** | 스레드 수는 시작할 때 정하고 그 뒤로 바꾸지 않습니다. 스레드마다 mio Poll을 하나씩 따로 씁니다 |
 | **쓰는 방식** | 사용자가 `Handler` 트레이트를 구현해 두면, 이벤트가 생길 때 런타임이 같은 스레드에서 그 메서드를 부릅니다 |
-| **들어 있는 것** | 연결 수락과 스레드 배정, 타이머, 스레드 안의 몫 나누기, 스레드 사이 메시지, CPU 고정과 NUMA 자동 배치, TLS(`corgio-tls`), `async`/`await`(`corgio-async`, 선택: 작업, TCP, 타이머와 `Interval`, 채널, TLS) |
-| **의존성** | `corgio`는 mio를 쓰고, CPU 고정에는 Linux에서 `libc`, Windows에서 `windows-sys`를 직접 부릅니다(둘 다 mio가 이미 쓰는 것과 같은 버전입니다). `corgio-tls`는 여기에 [rustls](https://github.com/rustls/rustls)를 더합니다. `corgio-async`는 `corgio`만 쓰고, `tls`·`tls-ring` 기능을 켜면 `corgio-tls`를 더합니다 |
-| **안전** | `corgio-tls`와 `corgio-async`에는 `#![forbid(unsafe_code)]`를 적용했습니다. `corgio`에서는 CPU 고정과 CPU 배치 읽기에 쓰는 OS 호출 모듈 두 개(`affinity`, `topology`)에만 `unsafe`가 있습니다 |
+| **들어 있는 것** | 연결 수락과 스레드 배정, 타이머, 스레드 안의 몫 나누기, 스레드 사이 메시지, CPU 고정과 NUMA 자동 배치, TLS(`corgio::tls`, 선택), `async`/`await`(`corgio::rt`, 선택: 작업, TCP, 타이머와 `Interval`, 채널, TLS). 크레이트는 `corgio` 하나이고, 선택인 것은 기능(feature)으로 켭니다(아래 「기능」) |
+| **의존성** | `corgio`는 mio를 쓰고, CPU 고정에는 Linux에서 `libc`, Windows에서 `windows-sys`를 직접 부릅니다(둘 다 mio가 이미 쓰는 것과 같은 버전입니다). TLS 기능(`aws-lc-rs`, `ring`)을 켜면 여기에 [rustls](https://github.com/rustls/rustls)를 더합니다. `rt` 기능은 의존성을 더하지 않습니다 |
+| **안전** | `corgio::tls`와 `corgio::rt` 모듈에는 `#![forbid(unsafe_code)]`를 적용했습니다. 그 밖에서는 CPU 고정과 CPU 배치 읽기에 쓰는 OS 호출 모듈 두 개(`affinity`, `topology`)에만 `unsafe`가 있습니다 |
 | **상태** | 0.1.0이며 아직 공개하지 않았습니다. 공개 API는 바뀔 수 있습니다 |
 
 ## 왜 만들었나
@@ -42,7 +42,7 @@ corgio는 DB 프록시 [dbcorgi](https://github.com/dbcorgi)의 실행 구조로
 | 지연이 고르게 나와야 하는 서비스 | tokio 생태계(hyper, tonic 등)가 필요한 프로그램 |
 | 연결의 상태를 잠금 없이 다루고 싶을 때 | 스레드끼리 일을 자동으로 나눠 갖기를 바랄 때 |
 
-tokio 생태계의 라이브러리가 필요하다면 [tokio](https://tokio.rs)를 쓰는 편이 맞습니다. `corgio-async`의 작업은 띄운 스레드를 떠나지 않으므로 `Send`가 아니어도 됩니다. 다만 tokio의 입출력 트레이트는 구현하지 않습니다.
+tokio 생태계의 라이브러리가 필요하다면 [tokio](https://tokio.rs)를 쓰는 편이 맞습니다. `corgio::rt`의 작업은 띄운 스레드를 떠나지 않으므로 `Send`가 아니어도 됩니다. 다만 tokio의 입출력 트레이트는 구현하지 않습니다.
 
 ## 구조
 
@@ -130,13 +130,17 @@ flowchart TB
     HD --> TM --> S
     HD --> S --> SH
   end
-  subgraph T["corgio-tls [크레이트]"]
-    TS["TlsStream"]
+  subgraph T["선택 모듈 [기능]"]
+    AS["rt<br/>[rt]"]
+    TS["tls::TlsStream<br/>[aws-lc-rs 또는 ring]"]
   end
   M["mio<br/>[외부 라이브러리]"]
   RT["rustls<br/>[외부 라이브러리]"]
   U -->|"구현"| HD
   U -->|"사용"| TS
+  U -->|"사용"| AS
+  AS -->|"구현"| HD
+  AS --> TS
   D --> M
   TS --> RT
 ```
@@ -152,7 +156,8 @@ flowchart TB
 | `timers` | 스레드마다 있는 타이머입니다. 걸고, 취소하고, 기한을 옮깁니다 |
 | `sources` | 등록한 소스(이벤트를 받으려고 Poll에 등록한 소켓 등)의 표입니다. 번호에 세대를 붙여, 해제한 등록의 번호가 새 등록과 헷갈리지 않게 합니다 |
 | `shares` | 그룹마다 쓴 시간을 몫으로 나눈 값을 적어 두고, 이 값이 가장 작은 그룹에 다음 일을 줍니다 |
-| `corgio-tls` | 핸들러가 가진 소켓 위에서 TLS를 처리합니다. `corgio`의 공개 API와 rustls만 씁니다 |
+| `tls` | 핸들러가 가진 소켓 위에서 TLS를 처리합니다. `corgio`의 공개 API와 rustls만 씁니다 |
+| `rt` | 스레드마다 핸들러 하나(실행기)를 두고 그 위에서 `async`/`await` 작업을 돌립니다. `corgio`의 공개 API만 쓰고, TLS 기능을 함께 켜면 `tls`를 씁니다 |
 
 ### 이벤트 루프의 한 주기
 
@@ -202,7 +207,7 @@ sequenceDiagram
 
 - 같은 구조라면 tokio와 비용이 거의 같습니다(차이 3% 안쪽). corgio가 더 빠르다는 뜻이 아니라, 낮은 층을 직접 다루면서도 비용을 더 치르지 않는다는 뜻입니다.
 - 위 표의 corgio 값은 그룹 기능이 들어가기 전 코드로 잰 것입니다. 그룹을 쓰면 일 하나마다 시계를 한 번 읽는데, 예제처럼 대상마다 그룹을 두고 같은 날 나란히 재 보니 명령당 CPU가 1\~3% 높았습니다. 그룹 기능이 들어간 코드를 그룹 없이 쓸 때의 값은 Linux에서 따로 재지 않았습니다.
-- 같은 전달 프로그램을 `corgio-async`의 `async`/`await`로 쓴 예제(`examples/async_relay.rs`)는, 같은 날 나란히 재 보니 명령당 CPU가 3\~8% 높았고(16바이트 GET에서 3\~5%, 300 KB 응답에서 8%) 처리량과 지연은 같았습니다.
+- 같은 전달 프로그램을 `corgio::rt`의 `async`/`await`로 쓴 예제(`examples/async_relay.rs`)는, 같은 날 나란히 재 보니 명령당 CPU가 3\~8% 높았고(16바이트 GET에서 3\~5%, 300 KB 응답에서 8%) 처리량과 지연은 같았습니다.
 - 측정 조건: 프록시는 AWS c8i.8xlarge(스레드 8개를 물리 코어 8개에), Redis는 c8i.4xlarge, 같은 가용 영역, 커널 6.18, 구성마다 2회 측정. 테스트 장비에서 잰 값이며 운영 환경의 값이 아닙니다. TLS를 켠 경우와 버스트 부하는 재지 않았습니다.
 
 몫 나누기의 효과는 스레드 하나에 두 대상의 연결을 몰아 놓고 쟀습니다. 대상 A에는 300 KB 응답을 읽는 연결 200개를, 대상 B에는 짧은 명령을 보내는 연결 4개를 붙였습니다. macOS 위 도커에서 잰 참고값입니다.
@@ -264,11 +269,24 @@ Windows에서 헛돌지 않으려면 핸들러가 **이벤트가 알려 준 방�
 ## 저장소 구성
 
 ```text
-corgio/          런타임 크레이트
-corgio-tls/      TLS 크레이트
-corgio-async/    async/await 크레이트 (선택)
+corgio/          런타임 크레이트. src/tls/(tls 모듈), src/rt/(rt 모듈)이 기능으로 켜진다
 examples/        공개 API만으로 만든 예제 (redis_relay, async_relay: Redis 전달 프록시)
 ```
+
+## 기능
+
+크레이트는 `corgio` 하나이고 기본으로 켜진 기능은 없습니다. 기능을 켜지 않으면 핸들러로 쓰는 코어 런타임만 있습니다. 필요한 것은 `Cargo.toml`의 `corgio` 의존성에 `features = ["rt", "aws-lc-rs", "tls12", "logging"]`처럼 적어 켭니다. TLS 기능의 이름은 rustls의 것을 그대로 따릅니다.
+
+| 기능 | 켜지는 것 |
+|---|---|
+| `rt` | `corgio::rt`: 코어 런타임 위의 `async`/`await` 층입니다. 의존성을 더하지 않습니다. |
+| `aws-lc-rs` | `corgio::tls`를 켜고, 암호화 백엔드로 aws-lc-rs를 씁니다. `rt`와 함께 켜면 `corgio::rt::tls`도 생깁니다. |
+| `ring` | `aws-lc-rs`와 같되 암호화 백엔드로 ring을 씁니다. |
+| `tls12` | TLS 1.2를 쓸 수 있게 합니다. 끄면 TLS 1.3만 남습니다. 이 기능만으로는 TLS 모듈이 켜지지 않습니다. |
+| `logging` | rustls가 `log` 크레이트로 로그를 남깁니다. 이 기능만으로는 TLS 모듈이 켜지지 않습니다. |
+| `tls` | 백엔드 없이 `corgio::tls`만 켭니다. 백엔드 기능이 이것을 함께 켜므로 보통 따로 적지 않습니다. |
+
+두 백엔드 기능은 하나만 켭니다. 이유는 아래 「rustls와 암호화 백엔드」에 있습니다.
 
 ## 쓰는 법
 
@@ -495,7 +513,7 @@ fn main() -> std::io::Result<()> {
 
 표의 나머지 칸은 보장하는 동작이 아닙니다. 이벤트가 받은 그 주기에 전해지는지, 읽기 이벤트와 쓰기 이벤트가 합쳐져 오는지, 같은 번호의 `turn`과 `ready`가 잇달아 불리는지에 기대는 핸들러를 쓰면 안 됩니다.
 
-그룹을 만든 스레드에서 `turn` 바로 뒤에 같은 번호의 `ready`가 불릴 때, 두 메서드가 똑같이 차례 예산만큼 읽고 쓰면 그 소스는 한 번에 예산의 두 배까지 일하게 됩니다. 이를 막으려면, 바로 앞 호출이 같은 번호의 `turn`이었던 `ready`에서는 읽고 쓰지 말고 `request_turn`으로 다음 차례에 미루면 됩니다(`examples/redis_relay.rs`가 이렇게 합니다). 이 문서의 다른 예제와 `corgio-tls`의 문서 예제는 그룹을 만들지 않아 두 호출이 붙어 오지 않으므로, 이 처리를 하지 않습니다.
+그룹을 만든 스레드에서 `turn` 바로 뒤에 같은 번호의 `ready`가 불릴 때, 두 메서드가 똑같이 차례 예산만큼 읽고 쓰면 그 소스는 한 번에 예산의 두 배까지 일하게 됩니다. 이를 막으려면, 바로 앞 호출이 같은 번호의 `turn`이었던 `ready`에서는 읽고 쓰지 말고 `request_turn`으로 다음 차례에 미루면 됩니다(`examples/redis_relay.rs`가 이렇게 합니다). 이 문서의 다른 예제와 `corgio::tls`의 문서 예제는 그룹을 만들지 않아 두 호출이 붙어 오지 않으므로, 이 처리를 하지 않습니다.
 
 ```rust
 use corgio::mio::net::TcpStream;
@@ -556,7 +574,7 @@ fn main() -> std::io::Result<()> {
 
 ## TLS
 
-`corgio-tls`의 `TlsStream`은 핸들러가 가진 논블로킹 소켓 하나와 rustls 세션 하나를 묶습니다. 클라이언트의 TLS를 받는 쪽(`TlsStream::server`)과 백엔드에 TLS로 붙는 쪽(`TlsStream::client`)이 같은 타입입니다. 런타임에 등록하는 것은 여전히 소켓입니다(`socket_mut`). 스트림은 런타임을 모르고, 핸들러가 이벤트를 받아 스트림의 메서드를 부를 때만 소켓을 읽고 씁니다. 어느 호출도 블로킹하지 않습니다.
+`corgio::tls::TlsStream`은 핸들러가 가진 논블로킹 소켓 하나와 rustls 세션 하나를 묶습니다. 암호화 백엔드 기능(`aws-lc-rs`나 `ring`)을 켜야 있습니다. 클라이언트의 TLS를 받는 쪽(`TlsStream::server`)과 백엔드에 TLS로 붙는 쪽(`TlsStream::client`)이 같은 타입입니다. 런타임에 등록하는 것은 여전히 소켓입니다(`socket_mut`). 스트림은 런타임을 모르고, 핸들러가 이벤트를 받아 스트림의 메서드를 부를 때만 소켓을 읽고 씁니다. 어느 호출도 블로킹하지 않습니다.
 
 | 메서드 | 하는 일 |
 |---|---|
@@ -584,33 +602,30 @@ TLS 오류(`rustls::Error`)는 `InvalidData` 종류의 `io::Error`에 싸여 나
 
 TLS 1.3의 0-RTT 데이터(핸드셰이크가 끝나기 전에 클라이언트가 먼저 보내는 데이터)는 받지 않습니다. 0-RTT 데이터를 받도록 한 설정(`ServerConfig::max_early_data_size`가 0이 아닌 설정)을 주면, `TlsStream::server`는 스트림을 만들지 않고 `InvalidInput` 오류를 돌려줍니다.
 
-컴파일되는 전체 예제는 `corgio-tls` 크레이트 문서 첫머리에 있고(`cargo doc -p corgio-tls --open`), 양쪽 TLS를 모두 쓰는 프록시는 `examples/redis_relay.rs`에 있습니다.
+컴파일되는 전체 예제는 `corgio::tls` 모듈 문서 첫머리에 있고(`cargo doc -p corgio --features aws-lc-rs --open`), 양쪽 TLS를 모두 쓰는 프록시는 `examples/redis_relay.rs`에 있습니다.
 
 ### rustls와 암호화 백엔드
 
-`corgio-tls`는 자기가 쓰는 rustls를 `corgio_tls::rustls`로 re-export합니다. 설정(`ServerConfig`, `ClientConfig`)과 이름(`pki_types::ServerName`)은 이 버전의 것을 써야 합니다. 인증서와 키를 읽어 설정을 만드는 일은 사용자 코드가 맡습니다.
+`corgio`는 자기가 쓰는 rustls를 `corgio::tls::rustls`로 re-export합니다. `corgio::rt::tls`도 이 rustls를 씁니다. 설정(`ServerConfig`, `ClientConfig`)과 이름(`pki_types::ServerName`)은 이 버전의 것을 써야 합니다. 인증서와 키를 읽어 설정을 만드는 일은 사용자 코드가 맡습니다.
 
-feature는 rustls의 것을 그대로 따릅니다.
-
-| feature | 기본 | 뜻 |
-|---|---|---|
-| `aws-lc-rs` | 켬 | 암호화 백엔드로 aws-lc-rs를 씁니다. |
-| `ring` | 끔 | 암호화 백엔드로 ring을 씁니다. |
-| `tls12` | 켬 | TLS 1.2를 쓸 수 있게 합니다. 끄면 TLS 1.3만 남습니다. |
-| `logging` | 켬 | rustls가 `log` 크레이트로 로그를 남깁니다. |
-
-두 백엔드 모두 빌드할 때 C 컴파일러가 필요합니다. 백엔드 feature가 하나만 켜져 있으면 `ServerConfig::builder()`와 `ClientConfig::builder()`가 그 백엔드를 씁니다. 둘 다 켜져 있거나 둘 다 꺼져 있으면, 프로그램이 `rustls::crypto::CryptoProvider::install_default`로 쓸 백엔드를 정해 두어야 합니다.
+두 백엔드 모두 빌드할 때 C 컴파일러가 필요합니다. 백엔드 기능(`aws-lc-rs`, `ring`)이 하나만 켜져 있으면 `ServerConfig::builder()`와 `ClientConfig::builder()`가 그 백엔드를 씁니다. 둘 다 켜져 있거나, 백엔드 없이 `tls`만 켰으면, 프로그램이 `rustls::crypto::CryptoProvider::install_default`로 쓸 백엔드를 정해 두어야 합니다.
 
 ## 빌드와 테스트
 
 ```sh
 cargo build --workspace
 cargo test --workspace
+cargo test -p corgio
+cargo test -p corgio --features rt
+cargo test -p corgio --features rt,aws-lc-rs,tls12,logging
+cargo test -p corgio --features ring
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-`corgio-tls`의 암호화 백엔드가 C로 되어 있어서 C 컴파일러가 있어야 합니다. `corgio`만 쓴다면 필요 없습니다.
+`--workspace`로 빌드하면 예제가 켜는 기능(`rt`, `aws-lc-rs`, `tls12`, `logging`)이 `corgio`에도 켜집니다. 기능 조합마다 보려면 `-p corgio`에 기능을 골라 줍니다. CI가 도는 조합은 `.github/workflows/ci.yml`에 있습니다.
+
+TLS 기능의 암호화 백엔드가 C로 되어 있어서 C 컴파일러가 있어야 합니다. 기능을 켜지 않고 `corgio`를 의존성으로 쓴다면 필요 없습니다. 다만 `corgio`의 테스트는 인증서를 만드는 dev-dependency(rcgen, aws-lc-rs) 때문에 기능을 켜지 않아도 C 컴파일러가 있어야 합니다. Windows에서는 aws-lc-rs 빌드에 NASM(어셈블러)도 필요합니다. NASM을 설치하지 않으려면 CI처럼 `AWS_LC_SYS_PREBUILT_NASM=1`을 주면 됩니다.
 
 ## 예제 실행
 

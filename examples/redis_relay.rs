@@ -1,5 +1,5 @@
 //! Redis 바이트 전달 프록시. 프로토콜은 해석하지 않고, 클라이언트와 대상 서버 사이에서 바이트만
-//! 양쪽으로 옮긴다. `corgio`와 `corgio-tls`의 공개 API만으로 만들었다.
+//! 양쪽으로 옮긴다. `corgio`(`tls` 모듈 포함)의 공개 API만으로 만들었다.
 //!
 //! ```sh
 //! redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats]
@@ -44,14 +44,14 @@
 
 use corgio::mio::net::TcpStream;
 use corgio::mio::Interest;
+use corgio::tls::rustls::pki_types::pem::PemObject;
+use corgio::tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use corgio::tls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use corgio::tls::TlsStream;
 use corgio::{
     Balance, Builder, Context, Group, Handler, Id, Numa, Placement, Ready, TimerId, DEFAULT_SHARE,
     MAX_SHARE,
 };
-use corgio_tls::rustls::pki_types::pem::PemObject;
-use corgio_tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use corgio_tls::rustls::{ClientConfig, RootCertStore, ServerConfig};
-use corgio_tls::TlsStream;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};

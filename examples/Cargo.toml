@@ -6,9 +6,7 @@ rust-version.workspace = true
 publish = false
 
 [dev-dependencies]
-corgio = { path = "../corgio" }
-corgio-async = { path = "../corgio-async" }
-corgio-tls = { path = "../corgio-tls" }
+corgio = { path = "../corgio", features = ["rt", "aws-lc-rs", "tls12", "logging"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 # 예제가 논블로킹 connect가 끝났는지 볼 때 쓴다(EINPROGRESS). Windows에는 이 오류가 없다.

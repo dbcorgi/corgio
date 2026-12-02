@@ -1,4 +1,4 @@
-//! 바이트 전달 프록시. `redis_relay`와 같은 일을 `corgio-async`의 태스크로 한다. 프로토콜은 해석하지
+//! 바이트 전달 프록시. `redis_relay`와 같은 일을 `corgio::rt`의 태스크로 한다. 프로토콜은 해석하지
 //! 않고, 클라이언트와 대상 서버 사이에서 바이트만 양쪽으로 옮긴다. 평문 TCP만 다룬다.
 //!
 //! ```sh
@@ -25,13 +25,13 @@
 //! # 차례 예산
 //!
 //! 태스크가 한 번의 poll에서 옮기는 양은 런타임의 차례 예산(`-turn-budget`, 기본은 런타임의 기본값
-//! 64 KiB)이 묶는다. 셈법이 `redis_relay`와 다르다. `corgio-async`는 읽은 바이트와 쓴 바이트를 모두
+//! 64 KiB)이 묶는다. 셈법이 `redis_relay`와 다르다. `corgio::rt`는 읽은 바이트와 쓴 바이트를 모두
 //! 예산에서 깎고, `redis_relay`의 핸들러는 읽은 바이트만 센다. 그래서 같은 예산이면 이 프록시는 큰
 //! 전송에서 한 번에 절반만 옮긴다. 한 번에 옮기는 양을 `redis_relay`와 맞춰 재려면 예산을 두 배로
 //! 준다(`-turn-budget 131072`). `redis_relay`에는 이 인자가 없고 런타임의 기본값을 쓴다.
 
+use corgio::rt::{accept, create_group, sleep_until, spawn, spawn_in, timeout, TcpStream};
 use corgio::{Builder, Numa, Placement, DEFAULT_SHARE, MAX_SHARE};
-use corgio_async::{accept, create_group, sleep_until, spawn, spawn_in, timeout, TcpStream};
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
 use std::io;
@@ -441,7 +441,7 @@ fn main() -> io::Result<()> {
         let (connect_timeout, idle_timeout) = (args.connect_timeout, args.idle_timeout);
         let stats = args.stats;
         // 시작 함수는 스레드마다 불린다. 그룹은 스레드마다 따로 만든다.
-        corgio_async::start(builder, move |info| {
+        corgio::rt::start(builder, move |info| {
             let relay = Rc::new(Relay {
                 targets: Arc::clone(&targets),
                 counters: Arc::clone(&counters),

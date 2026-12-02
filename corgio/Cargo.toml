@@ -4,14 +4,29 @@ version = "0.1.0"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
-description = "Thread-per-core event-loop runtime on mio: every thread owns its poller and its connections"
+description = "Thread-per-core event-loop runtime on mio: every thread owns its poller and its connections, with optional TLS streams and an async/await layer"
 repository = "https://github.com/dbcorgi/corgio"
 readme = "../README.md"
-keywords = ["event-loop", "thread-per-core", "mio", "runtime"]
-categories = ["asynchronous", "network-programming"]
+keywords = ["event-loop", "thread-per-core", "mio", "runtime", "tls"]
+categories = ["asynchronous", "network-programming", "cryptography"]
+
+# 기본으로 켜진 기능은 없다. 코어만 쓰면 C 컴파일러가 필요 없다.
+[features]
+default = []
+# corgio::rt: 코어 런타임 위의 async/await 층.
+rt = []
+# corgio::tls: TLS 스트림. 보통은 아래 암호화 백엔드 기능이 함께 켠다.
+tls = ["dep:rustls"]
+# 암호화 백엔드. 둘 가운데 하나만 켠다(둘 다 켜면 rustls의 기본 백엔드가 정해지지 않는다).
+aws-lc-rs = ["tls", "rustls/aws-lc-rs"]
+ring = ["tls", "rustls/ring"]
+# rustls의 TLS 1.2와 로그. tls 모듈을 켜지 않고, 켜져 있을 때만 rustls에 더한다.
+tls12 = ["rustls?/tls12"]
+logging = ["rustls?/logging"]
 
 [dependencies]
 mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net"] }
+rustls = { version = "0.23.46", default-features = false, features = ["std"], optional = true }
 
 # 아래 두 크레이트는 src/affinity.rs가 스레드를 CPU에 고정하고 src/topology.rs가 CPU 배치를 읽는 OS 호출에
 # 쓴다. 둘 다 mio가 이미 쓰는 것과 같은 버전이라 의존성 그래프에 새로 드는 크레이트는 없다. windows-sys의
@@ -22,12 +37,34 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
+[dev-dependencies]
+# tls 테스트가 테스트할 때마다 인증 기관과 인증서를 새로 만든다. 서명은 aws-lc-rs로 한다. dev-dependency는
+# 기능으로 고를 수 없어서, 기능을 켜지 않은 `cargo test`도 이것을 빌드한다(C 컴파일러가 필요하다).
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
+# tls 테스트가 소켓 버퍼를 줄여 쓰기가 막히는 경우를 만든다.
+socket2 = "0.6"
+
 [target.'cfg(unix)'.dev-dependencies]
 # src/net.rs의 시험이 손으로 적은 errno를 견주고, tests/accept_retry.rs가 파일 디스크립터 한도를
-# 낮추고, tests/signal.rs가 스레드에 신호를 보내는 데 쓴다.
+# 낮추고, tests/signal.rs가 스레드에 신호를 보내고, tests/tls가 논블로킹 connect가 끝났는지 보는 데
+# 쓴다(EINPROGRESS).
 libc = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]
 # src/net.rs의 테스트가 손으로 적은 WSA 오류 번호를 견주고, tests/placement.rs가 스레드의 CPU 고정을
 # GetThreadGroupAffinity로 확인하는 데 쓴다. mio가 쓰는 것과 같은 버전이다.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+# 테스트 디렉터리 둘은 하위 모듈을 가진 바이너리 하나씩이다. 켜야 할 기능이 꺼져 있으면 건너뛴다.
+[[test]]
+name = "tls"
+path = "tests/tls/main.rs"
+required-features = ["tls"]
+
+[[test]]
+name = "rt"
+path = "tests/rt/main.rs"
+required-features = ["rt"]
+
+[package.metadata.docs.rs]
+features = ["rt", "aws-lc-rs", "tls12", "logging"]
