@@ -1090,3 +1090,129 @@ fn main() -> io::Result<()> {
     }
     runtime.join()
 }
+
+// 실제 Redis 없이, 테스트 안에서 띄운 가짜 대상(TCP 서버)을 두고 이 프록시를 끝에서 끝까지 돌려 본다.
+// 예제의 Cargo.toml에서 `test = true`로 켜 두어 `cargo test`가 돌린다.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::thread;
+
+    // 프록시나 가짜 대상이 답하지 않을 때 테스트가 멈춰 서지 않고 실패하게 하는 제한 시간.
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+    const PONG: &[u8] = b"+PONG\r\n";
+    const GET: &[u8] = b"*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n";
+    // 방향 버퍼(BUF)와 차례 예산보다 큰 값. 한 번에 옮기지 못해 여러 차례에 나눠 옮긴다.
+    const VALUE_LEN: usize = 1024 * 1024;
+
+    // 대상 `target` 하나를 두고 평문 프록시를 띄운다. main이 만드는 것과 같고, TLS와 `-stats`는 끈다.
+    fn start(target: SocketAddr) -> corgio::Runtime<()> {
+        let targets: Arc<[Target]> = vec![Target {
+            addr: target,
+            share: DEFAULT_SHARE,
+            tls: None,
+        }]
+        .into();
+        let threads = 2;
+        let counters: Arc<[Counters]> = (0..threads).map(|_| Counters::new(1)).collect();
+        Builder::new()
+            .threads(threads)
+            .listen("127.0.0.1:0".parse().unwrap())
+            .start(move |cx| Relay {
+                groups: targets
+                    .iter()
+                    .map(|target| cx.create_group(target.share).expect("share in range"))
+                    .collect(),
+                targets: Arc::clone(&targets),
+                client_tls: None,
+                counters: Arc::clone(&counters),
+                conns: Vec::new(),
+                routes: Vec::new(),
+                connect_timeout: TIMEOUT,
+                idle_timeout: None,
+                stats: false,
+                turned: None,
+            })
+            .unwrap()
+    }
+
+    // 큰 답의 값. 자리마다 다른 바이트라 순서가 바뀌거나 빠지면 드러난다.
+    fn value() -> Vec<u8> {
+        (0..VALUE_LEN).map(|i| (i % 251) as u8).collect()
+    }
+
+    // 가짜 대상이 본 것.
+    #[derive(Debug, PartialEq)]
+    enum Seen {
+        // 도착한 요청.
+        Request(Vec<u8>),
+        // 상대가 보내기를 끝냈다(EOF). 마지막 요청 뒤에 더 온 바이트.
+        Closed(Vec<u8>),
+    }
+
+    // 연결 하나를 받아, PING에는 PONG을, GET에는 큰 값을 답하는 가짜 대상. 본 것을 차례로 알린다.
+    fn backend(listener: TcpListener, seen: mpsc::Sender<Seen>) {
+        let (mut conn, _) = listener.accept().unwrap();
+        conn.set_read_timeout(Some(TIMEOUT)).unwrap();
+        conn.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let mut request = vec![0; PING.len()];
+        conn.read_exact(&mut request).unwrap();
+        seen.send(Seen::Request(request)).unwrap();
+        conn.write_all(PONG).unwrap();
+
+        let mut request = vec![0; GET.len()];
+        conn.read_exact(&mut request).unwrap();
+        seen.send(Seen::Request(request)).unwrap();
+        let value = value();
+        conn.write_all(format!("${}\r\n", value.len()).as_bytes())
+            .unwrap();
+        conn.write_all(&value).unwrap();
+        conn.write_all(b"\r\n").unwrap();
+
+        let mut rest = Vec::new();
+        conn.read_to_end(&mut rest).unwrap();
+        seen.send(Seen::Closed(rest)).unwrap();
+    }
+
+    #[test]
+    fn requests_and_replies_pass_through_and_a_client_close_reaches_the_backend() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let runtime = start(listener.local_addr().unwrap());
+        let (seen, seen_by_backend) = mpsc::channel();
+        thread::spawn(move || backend(listener, seen));
+        let recv = || seen_by_backend.recv_timeout(TIMEOUT).unwrap();
+
+        let mut client =
+            std::net::TcpStream::connect_timeout(&runtime.local_addrs()[0], TIMEOUT).unwrap();
+        client.set_read_timeout(Some(TIMEOUT)).unwrap();
+        client.set_write_timeout(Some(TIMEOUT)).unwrap();
+
+        // 요청은 바이트 그대로 대상에 닿고, 대상의 답은 바이트 그대로 클라이언트에 돌아온다.
+        client.write_all(PING).unwrap();
+        assert_eq!(recv(), Seen::Request(PING.to_vec()));
+        let mut reply = vec![0; PONG.len()];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(reply, PONG);
+
+        // 버퍼보다 큰 답도 빠짐없이 차례대로 온다.
+        client.write_all(GET).unwrap();
+        assert_eq!(recv(), Seen::Request(GET.to_vec()));
+        let value = value();
+        let mut expected = format!("${}\r\n", value.len()).into_bytes();
+        expected.extend_from_slice(&value);
+        expected.extend_from_slice(b"\r\n");
+        let mut reply = vec![0; expected.len()];
+        client.read_exact(&mut reply).unwrap();
+        assert!(reply == expected, "the large reply differs from the value");
+
+        // 클라이언트가 닫으면 프록시는 대상 쪽의 보내기를 닫는다. 대상은 더 온 바이트 없이 EOF를 본다.
+        drop(client);
+        assert_eq!(recv(), Seen::Closed(Vec::new()));
+
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+}

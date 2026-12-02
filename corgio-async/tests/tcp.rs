@@ -164,8 +164,10 @@ fn second_connection_stays_responsive_during_a_large_transfer() {
     let done = AtomicBool::new(false);
     let moved_while_pinging = AtomicUsize::new(0);
 
-    let mut reader = connect(addr);
-    let mut writer = reader.try_clone().unwrap();
+    // 소켓 하나를 두 스레드가 함께 쓴다. 복제(`try_clone`)해서 나눠 쓰지 않는다. Windows에서는 연결을 맺은
+    // 직후에 복제한 소켓이 아직 맺어지지 않은 소켓으로 다뤄져, 그 소켓으로 보내기를 닫으면
+    // 오류(WSAENOTCONN)가 나는 일이 있다.
+    let client = connect(addr);
     let mut pinger = connect(addr);
     // 이 스레드가 어떻게 끝나든(실패한 단언도) 쓰는 스레드가 멈추게 한다.
     struct Finish<'a>(&'a AtomicBool);
@@ -180,17 +182,17 @@ fn second_connection_stays_responsive_during_a_large_transfer() {
         let writing = scope.spawn(|| {
             let mut sent = 0;
             while !done.load(Relaxed) {
-                writer.write_all(&chunk).unwrap();
+                (&client).write_all(&chunk).unwrap();
                 sent += chunk.len();
             }
-            writer.shutdown(Shutdown::Write).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
             sent
         });
         let reading = scope.spawn(|| {
             let mut received = 0;
             let mut buf = vec![0; 64 * 1024];
             loop {
-                let n = reader.read(&mut buf).unwrap();
+                let n = (&client).read(&mut buf).unwrap();
                 if n == 0 {
                     return received;
                 }
@@ -247,26 +249,26 @@ fn half_closed_client_still_receives_the_rest() {
     const LEN: usize = 1024 * 1024;
     let (runtime, addr, _stats) = start(THREADS, 1024);
     let sent = payload(LEN);
-    let expected = sent.clone();
 
-    let mut reader = connect(addr);
-    let writer = reader.try_clone().unwrap();
+    // 소켓 하나를 두 스레드가 함께 쓴다. 복제(`try_clone`)해서 나눠 쓰지 않는다. Windows에서는 연결을 맺은
+    // 직후에 복제한 소켓이 아직 맺어지지 않은 소켓으로 다뤄져, 그 소켓으로 보내기를 닫으면
+    // 오류(WSAENOTCONN)가 나는 일이 있다.
+    let client = connect(addr);
     let received = thread::scope(|scope| {
-        scope.spawn(move || {
-            let mut writer = writer;
-            writer.write_all(&sent).unwrap();
+        scope.spawn(|| {
+            (&client).write_all(&sent).unwrap();
             // 보내기만 끝낸다. 받는 쪽은 열려 있다.
-            writer.shutdown(Shutdown::Write).unwrap();
+            client.shutdown(Shutdown::Write).unwrap();
         });
         // 서버는 받은 것을 모두 돌려보낸 뒤에야 닫으므로, 끝(EOF)까지 읽으면 보낸 것 전부여야 한다.
         let mut received = Vec::new();
-        reader.read_to_end(&mut received).unwrap();
+        (&client).read_to_end(&mut received).unwrap();
         received
     });
 
-    assert_eq!(received.len(), expected.len());
+    assert_eq!(received.len(), sent.len());
     assert!(
-        received == expected,
+        received == sent,
         "echoed payload differs from what was sent"
     );
     common::stop(runtime);
