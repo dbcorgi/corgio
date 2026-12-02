@@ -1,5 +1,5 @@
 //! Redis 바이트 전달 프록시. 프로토콜은 해석하지 않고, 클라이언트와 대상 서버 사이에서 바이트만
-//! 양쪽으로 옮긴다. `dbcorgi-pool`과 `dbcorgi-pool-tls`의 공개 API만으로 만들었다.
+//! 양쪽으로 옮긴다. `corgio`와 `corgio-tls`의 공개 API만으로 만들었다.
 //!
 //! ```sh
 //! redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats]
@@ -37,15 +37,13 @@
 //! 있으면 마지막 활동 시각만 적어 둔다. 타이머가 울렸을 때 그 시각에서 제한 시간이 아직 지나지 않았으면
 //! 남은 만큼 다시 걸고, 지났으면 닫는다. 그래서 전달하는 명령마다 드는 타이머 연산은 없다.
 
-use dbcorgi_pool::mio::net::TcpStream;
-use dbcorgi_pool::mio::Interest;
-use dbcorgi_pool::{
-    Builder, Context, Group, Handler, Id, Ready, TimerId, DEFAULT_SHARE, MAX_SHARE,
-};
-use dbcorgi_pool_tls::rustls::pki_types::pem::PemObject;
-use dbcorgi_pool_tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
-use dbcorgi_pool_tls::rustls::{ClientConfig, RootCertStore, ServerConfig};
-use dbcorgi_pool_tls::TlsStream;
+use corgio::mio::net::TcpStream;
+use corgio::mio::Interest;
+use corgio::{Builder, Context, Group, Handler, Id, Ready, TimerId, DEFAULT_SHARE, MAX_SHARE};
+use corgio_tls::rustls::pki_types::pem::PemObject;
+use corgio_tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use corgio_tls::rustls::{ClientConfig, RootCertStore, ServerConfig};
+use corgio_tls::TlsStream;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, ToSocketAddrs};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};

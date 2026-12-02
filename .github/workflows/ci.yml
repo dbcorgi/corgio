@@ -44,4 +44,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test -p dbcorgi-pool-tls --locked --no-default-features --features ring
+      - run: cargo test -p corgio-tls --locked --no-default-features --features ring

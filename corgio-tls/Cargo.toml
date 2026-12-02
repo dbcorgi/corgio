@@ -1,0 +1,28 @@
+[package]
+name = "corgio-tls"
+version = "0.1.0"
+edition = "2021"
+description = "TLS streams for corgio handlers, on the readiness API of rustls"
+repository = "https://github.com/dbcorgi/corgio"
+readme = "../README.md"
+keywords = ["tls", "rustls", "mio", "thread-per-core"]
+categories = ["asynchronous", "cryptography", "network-programming"]
+
+[features]
+default = ["aws-lc-rs", "logging", "tls12"]
+aws-lc-rs = ["rustls/aws-lc-rs"]
+logging = ["rustls/logging"]
+ring = ["rustls/ring"]
+tls12 = ["rustls/tls12"]
+
+[dependencies]
+corgio = { path = "../corgio", version = "0.1.0" }
+rustls = { version = "0.23.46", default-features = false, features = ["std"] }
+
+[dev-dependencies]
+# 시험이 논블로킹 connect가 끝났는지 볼 때 쓴다(EINPROGRESS).
+libc = "0.2"
+# 시험할 때마다 인증 기관과 인증서를 새로 만든다. 서명은 기본 공급자와 같은 aws-lc-rs로 한다.
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
+# 시험이 소켓 버퍼를 줄여 쓰기가 막히는 경우를 만든다.
+socket2 = "0.6"

@@ -4,6 +4,10 @@
 
 실험용 프록시 바이너리(`ownpool`)를 걷어 내고 라이브러리의 뼈대를 세웠다.
 
+### 바꾼 것
+
+- 프로젝트 이름을 `dbcorgi-pool`에서 **corgio**로 바꿨다. 런타임 크레이트는 `corgio`(디렉터리 `corgio/`), TLS 크레이트는 `corgio-tls`(디렉터리 `corgio-tls/`, 코드에서는 `corgio_tls`), 예제 크레이트는 `corgio-examples`이고, 저장소는 https://github.com/dbcorgi/corgio 다. 런타임 스레드의 이름도 `corgio-N`이 됐다. 이름 말고 바뀐 것은 없다. 아래 "있는 것"에 옛 이름으로 적힌 곳(`dbcorgi-pool-tls`, `dbcorgi-pool`, `dbcorgi_pool_tls::rustls`)은 각각 `corgio-tls`, `corgio`, `corgio_tls::rustls`를 가리킨다.
+
 ### 있는 것
 
 - `Builder`: 스레드 수(기본값은 `std::thread::available_parallelism`), 이벤트 버퍼 크기(기본 1024), 차례 예산(기본 64 KiB), 듣는 주소.

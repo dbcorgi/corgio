@@ -108,13 +108,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "data-encoding"
-version = "2.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
-
-[[package]]
-name = "dbcorgi-pool"
+name = "corgio"
 version = "0.1.0"
 dependencies = [
  "libc",
@@ -122,24 +116,30 @@ dependencies = [
 ]
 
 [[package]]
-name = "dbcorgi-pool-examples"
+name = "corgio-examples"
 version = "0.0.0"
 dependencies = [
- "dbcorgi-pool",
- "dbcorgi-pool-tls",
+ "corgio",
+ "corgio-tls",
  "libc",
 ]
 
 [[package]]
-name = "dbcorgi-pool-tls"
+name = "corgio-tls"
 version = "0.1.0"
 dependencies = [
- "dbcorgi-pool",
+ "corgio",
  "libc",
  "rcgen",
  "rustls",
  "socket2",
 ]
+
+[[package]]
+name = "data-encoding"
+version = "2.11.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4583a4551df46e2792f82ceeac45e850d2e2d5debba0b91f102385cda5b11f06"
 
 [[package]]
 name = "der-parser"

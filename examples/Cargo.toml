@@ -1,12 +1,12 @@
 [package]
-name = "dbcorgi-pool-examples"
+name = "corgio-examples"
 version = "0.0.0"
 edition = "2021"
 publish = false
 
 [dev-dependencies]
-dbcorgi-pool = { path = "../dbcorgi-pool" }
-dbcorgi-pool-tls = { path = "../dbcorgi-pool-tls" }
+corgio = { path = "../corgio" }
+corgio-tls = { path = "../corgio-tls" }
 libc = "0.2"
 
 [[example]]

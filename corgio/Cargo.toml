@@ -1,0 +1,16 @@
+[package]
+name = "corgio"
+version = "0.1.0"
+edition = "2021"
+description = "Thread-per-core event-loop runtime on mio: every thread owns its poller and its connections"
+repository = "https://github.com/dbcorgi/corgio"
+readme = "../README.md"
+keywords = ["event-loop", "thread-per-core", "mio", "runtime"]
+categories = ["asynchronous", "network-programming"]
+
+[dependencies]
+mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net"] }
+
+[dev-dependencies]
+# tests/accept_retry.rs가 파일 디스크립터 한도를 낮추는 데 쓴다.
+libc = "0.2"

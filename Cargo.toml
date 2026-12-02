@@ -1,3 +1,3 @@
 [workspace]
-members = ["dbcorgi-pool", "dbcorgi-pool-tls", "examples"]
+members = ["corgio", "corgio-tls", "examples"]
 resolver = "2"
