@@ -44,7 +44,9 @@
 
 use corgio::mio::net::TcpStream;
 use corgio::mio::Interest;
-use corgio::{Builder, Context, Group, Handler, Id, Ready, TimerId, DEFAULT_SHARE, MAX_SHARE};
+use corgio::{
+    Builder, Context, Group, Handler, Id, Numa, Placement, Ready, TimerId, DEFAULT_SHARE, MAX_SHARE,
+};
 use corgio_tls::rustls::pki_types::pem::PemObject;
 use corgio_tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use corgio_tls::rustls::{ClientConfig, RootCertStore, ServerConfig};
@@ -793,8 +795,8 @@ struct Args {
     // 대상에 TLS로 붙을 때 믿을 인증 기관의 PEM 파일과, 대상의 인증서에서 확인할 이름. 이름이 없으면
     // 대상 주소의 호스트 부분을 쓴다.
     backend_tls: Option<(String, Option<String>)>,
-    // i번 스레드를 고정할 CPU 번호들. 주지 않으면 고정하지 않는다.
-    cpus: Option<Vec<usize>>,
+    // 스레드를 CPU에 놓는 법: -cpus면 그 목록, -auto면 자동 배치, 둘 다 없으면 고정하지 않는다.
+    placement: Placement,
 }
 
 fn usage() -> ! {
@@ -802,12 +804,14 @@ fn usage() -> ! {
         "usage: redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N \
          [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats] \
          [-tls-cert FILE -tls-key FILE] [-backend-tls -backend-ca FILE [-backend-name NAME]] \
-         [-cpus LIST]\n\
+         [-cpus LIST | -auto fill|interleave]\n\
          SHARE: share of the pair's group on every thread, 1..={MAX_SHARE} (default {DEFAULT_SHARE})\n\
          -stats: every second, per -pair in the order given, handler_ms = time the handler spent on \
          that pair's connections summed over all threads, handler_pct = its part of the total; \
          measured by the example itself, not the runtime's share accounting\n\
-         -cpus: comma-separated CPU numbers (e.g. 0,1,2,3); thread i is pinned to the i-th CPU"
+         -cpus: comma-separated CPU numbers (e.g. 0,1,2,3); thread i is pinned to the i-th CPU\n\
+         -auto: pin threads on CPUs chosen from the machine topology, NUMA nodes filled one by one \
+         (fill) or taken in turn (interleave)"
     );
     std::process::exit(2)
 }
@@ -824,11 +828,18 @@ fn parse() -> Args {
         Some(value.unwrap_or_else(|| usage()))
     }
     // 쉼표로 나눈 CPU 번호 목록을 읽는다.
-    fn cpu_list(value: Option<String>) -> Option<Vec<usize>> {
+    fn cpu_list(value: Option<String>) -> Vec<usize> {
         value
             .and_then(|s| s.split(',').map(|n| n.parse().ok()).collect())
-            .map(Some)
             .unwrap_or_else(|| usage())
+    }
+    // 자동 배치에서 NUMA 노드를 쓰는 순서를 읽는다.
+    fn numa(value: Option<String>) -> Numa {
+        match value.as_deref() {
+            Some("fill") => Numa::Fill,
+            Some("interleave") => Numa::Interleave,
+            _ => usage(),
+        }
     }
     let mut pairs = Vec::new();
     let mut threads = None;
@@ -837,7 +848,7 @@ fn parse() -> Args {
     let mut stats = false;
     let (mut tls_cert, mut tls_key) = (None, None);
     let (mut backend_tls, mut backend_ca, mut backend_name) = (false, None, None);
-    let mut cpus = None;
+    let mut placement = Placement::Unpinned;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -868,7 +879,9 @@ fn parse() -> Args {
             "-backend-tls" => backend_tls = true,
             "-backend-ca" => backend_ca = text(args.next()),
             "-backend-name" => backend_name = text(args.next()),
-            "-cpus" => cpus = cpu_list(args.next()),
+            "-cpus" | "-auto" if placement != Placement::Unpinned => usage(),
+            "-cpus" => placement = Placement::Cpus(cpu_list(args.next())),
+            "-auto" => placement = Placement::Auto(numa(args.next())),
             _ => usage(),
         }
     }
@@ -894,10 +907,32 @@ fn parse() -> Args {
             stats,
             tls,
             backend_tls,
-            cpus,
+            placement,
         },
         _ => usage(),
     }
+}
+
+// 시작 줄에 찍을 배치 이름.
+fn placement_name(placement: &Placement) -> &'static str {
+    match placement {
+        Placement::Unpinned => "unpinned",
+        Placement::Cpus(_) => "cpus",
+        Placement::Auto(Numa::Fill) => "auto-fill",
+        Placement::Auto(Numa::Interleave) => "auto-interleave",
+        _ => "other",
+    }
+}
+
+// 스레드마다 실제로 고정된 CPU를 쉼표로 잇는다. 고정되지 않은 스레드는 `-`, 하나도 없으면 `none`.
+fn pinned(cpus: &[Option<usize>]) -> String {
+    if cpus.iter().all(Option::is_none) {
+        return "none".to_string();
+    }
+    cpus.iter()
+        .map(|cpu| cpu.map_or("-".to_string(), |cpu| cpu.to_string()))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 // 주소를 한 번 해석해 첫 주소를 쓴다.
@@ -969,10 +1004,9 @@ fn main() -> io::Result<()> {
         Some((ca, name)) => Some((client_config(ca)?, name.as_deref())),
         None => None,
     };
-    let mut builder = Builder::new().threads(args.threads);
-    if let Some(cpus) = &args.cpus {
-        builder = builder.placement(corgio::Placement::Cpus(cpus.clone()));
-    }
+    let mut builder = Builder::new()
+        .threads(args.threads)
+        .placement(args.placement.clone());
     let mut targets = Vec::with_capacity(args.pairs.len());
     for (listen, target, share) in &args.pairs {
         builder = builder.listen(resolve(listen)?);
@@ -1013,7 +1047,7 @@ fn main() -> io::Result<()> {
     for (addr, target) in runtime.local_addrs().iter().zip(targets.iter()) {
         eprintln!(
             "redis_relay threads={} listen={addr} target={} share={} connect_timeout={:?} \
-             idle_timeout={:?} client_tls={} backend_tls={} cpus={}",
+             idle_timeout={:?} client_tls={} backend_tls={} placement={} cpus={}",
             args.threads,
             target.addr,
             target.share,
@@ -1021,11 +1055,8 @@ fn main() -> io::Result<()> {
             args.idle_timeout,
             args.tls.is_some(),
             target.tls.is_some(),
-            args.cpus.as_ref().map_or("none".to_string(), |cpus| cpus
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",")),
+            placement_name(&args.placement),
+            pinned(runtime.cpus()),
         );
     }
     if args.stats {

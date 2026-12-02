@@ -11,9 +11,9 @@ categories = ["asynchronous", "network-programming"]
 [dependencies]
 mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net"] }
 
-# 아래 두 크레이트는 src/affinity.rs가 스레드를 CPU에 고정하는 OS 호출에 쓴다. 둘 다 mio가 이미 쓰는
-# 것과 같은 버전이라 의존성 그래프에 새로 드는 크레이트는 없다. windows-sys의 Win32_Foundation은
-# GetCurrentThread가 돌려주는 HANDLE 타입 때문에 둔다.
+# 아래 두 크레이트는 src/affinity.rs가 스레드를 CPU에 고정하고 src/topology.rs가 CPU 배치를 읽는 OS 호출에
+# 쓴다. 둘 다 mio가 이미 쓰는 것과 같은 버전이라 의존성 그래프에 새로 드는 크레이트는 없다. windows-sys의
+# Win32_Foundation은 GetCurrentThread가 돌려주는 HANDLE 타입과 ERROR_INSUFFICIENT_BUFFER 때문에 둔다.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 

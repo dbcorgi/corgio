@@ -2,6 +2,7 @@
 
 use crate::handler::{Context, Handler};
 use crate::runtime::{Config, Runtime};
+use crate::topology;
 use std::io;
 use std::net::SocketAddr;
 use std::thread;
@@ -30,6 +31,40 @@ pub enum Placement {
     /// i번 스레드를 `cpus[i]`번 CPU에 고정한다. 스레드는 핸들러를 만드는 함수를 부르기 전에 고정되므로,
     /// 핸들러가 처음 쓰는 메모리는 고정된 CPU에서 처음 닿는다.
     Cpus(Vec<usize>),
+    /// 장비의 CPU 배치(NUMA 노드와 물리 코어)를 읽어 스레드마다 CPU를 골라 고정한다. 고정한 뒤의 동작은
+    /// [`Placement::Cpus`]와 같다.
+    ///
+    /// 고르는 CPU는 후보 CPU 가운데서만 나온다. Linux에서는 [`start`](Builder::start)를 부른 스레드가 돌 수
+    /// 있는 CPU(`sched_getaffinity`, `taskset`과 cgroup의 cpuset을 따른다)다. 따로 고정하지 않은 스레드는
+    /// 프로세스의 것을 물려받으므로 보통 프로세스가 돌 수 있는 CPU와 같지만, 부른 스레드를 CPU 하나에
+    /// 고정해 두었으면 후보도 그 하나뿐이다. Windows에서는 프로세서 그룹이 하나면 프로세스의 친화도
+    /// 마스크이고, 여럿이면 모든 그룹의 활성 프로세서다.
+    ///
+    /// 노드마다 물리 코어 하나에 CPU 하나씩(코어에서 가장 작은 번호, 코어는 그 번호의 오름차순) 먼저
+    /// 늘어놓고, 남은 하이퍼스레드를 그 뒤에 같은 방식으로 늘어놓는다. 노드를 쓰는 순서는 [`Numa`]가
+    /// 정하고, i번 스레드가 그렇게 만든 목록의 i번째 CPU를 받는다. [`threads`](Builder::threads)를 부르지
+    /// 않았으면 후보 CPU 수와 [`std::thread::available_parallelism`] 가운데 작은 쪽이 스레드 수이고, 목록의
+    /// 앞에서부터 그만큼 쓴다. cgroup의 CPU 할당량(`docker --cpus`)은 후보 CPU를 줄이지 않고
+    /// `available_parallelism`만 줄이기 때문이다. 스레드 수가 후보 CPU 수보다 많으면 설정 실수로 본다.
+    ///
+    /// 순서는 [`start`](Builder::start)가 한 번 정하고, 그 뒤에 CPU가 켜지거나 꺼지거나 프로세스가 돌 수
+    /// 있는 CPU가 바뀌어도 따라가지 않는다. CPU 배치를 읽지 못하면(macOS처럼 지원하지 않는 OS, sysfs가
+    /// 없는 Linux) 런타임은 고정하지 않은 채로 시작되고, 시작할 때 원인을 표준 오류에 한 줄로 찍는다.
+    Auto(Numa),
+}
+
+/// 자동 배치에서 NUMA 노드를 쓰는 순서. 기본값은 일부러 두지 않는다(노드가 둘인 장비에서 재 보고 정한다).
+///
+/// 노드는 번호의 오름차순으로 쓰고, 후보 CPU가 하나도 없는 노드는 없는 셈이다. 노드가 하나뿐이면 두 값은
+/// 같은 순서를 만든다.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Numa {
+    /// 노드 하나를 다 채운 뒤에 다음 노드로 넘어간다. 스레드가 적으면 한 노드에 모인다.
+    Fill,
+    /// 노드를 돌아가며 하나씩 고른다(노드 0, 노드 1, …, 다시 노드 0). CPU를 다 쓴 노드는 건너뛴다.
+    /// 스레드가 노드마다 고르게 나뉜다.
+    Interleave,
 }
 
 /// 런타임의 설정을 모아 [`start`](Builder::start)로 런타임을 띄운다.
@@ -56,7 +91,9 @@ impl Builder {
     }
 
     /// 스레드 수. 스레드는 시작할 때 모두 만들어지고, 도는 동안 늘거나 줄지 않는다. 부르지 않았고
-    /// [`Placement::Cpus`]를 정했으면 그 목록의 길이가 스레드 수다.
+    /// [`Placement::Cpus`]를 정했으면 그 목록의 길이가, [`Placement::Auto`]를 정했으면 후보 CPU 수와
+    /// [`std::thread::available_parallelism`] 가운데 작은 쪽(후보 CPU를 읽지 못하면
+    /// `available_parallelism`)이 스레드 수다.
     pub fn threads(mut self, threads: usize) -> Builder {
         self.threads = Some(threads);
         self
@@ -96,14 +133,15 @@ impl Builder {
     /// `Send`가 아니어도 된다. `factory`가 받는 [`Context`]로 스레드 번호를 알 수 있고, 처음부터 필요한
     /// 소스를 등록할 수도 있다. 이 함수는 `factory`가 다 불리기를 기다리지 않고 돌아온다.
     ///
-    /// [`Placement::Cpus`]를 정했으면 모든 스레드가 고정을 마치기(또는 실패하기)를 기다린 뒤에 돌아오고,
-    /// 고정하지 못한 스레드가 있으면 표준 오류에 한 줄을 찍는다.
+    /// CPU에 고정할 때([`Placement::Cpus`], [`Placement::Auto`])는 모든 스레드가 고정을 마치기(또는
+    /// 실패하기)를 기다린 뒤에 돌아오고, 고정하지 못한 스레드가 있으면 표준 오류에 한 줄을 찍는다.
     ///
     /// # Errors
     ///
     /// 스레드 수·이벤트 버퍼·차례 예산이 0이면 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려준다.
     /// [`Placement::Cpus`]의 목록이 비었거나, 같은 CPU가 두 번 들었거나, 길이가 [`threads`](Builder::threads)로
-    /// 정한 스레드 수와 다를 때도 그렇다. 고정에 실패한 것은 오류가 아니다.
+    /// 정한 스레드 수와 다를 때도, [`Placement::Auto`]에서 스레드 수가 후보 CPU 수보다 많을 때도 그렇다.
+    /// 고정에 실패한 것과 CPU 배치를 읽지 못한 것은 오류가 아니다.
     /// 스레드 수를 알아내지 못했거나, Poll을 만들지 못했거나, 주소에 묶지 못했거나, 스레드를 띄우지
     /// 못했으면 그 오류를 돌려준다. 오류를 돌려줄 때 남아 있는 스레드는 없다.
     pub fn start<H, F>(self, factory: F) -> io::Result<Runtime<H::Message>>
@@ -111,18 +149,30 @@ impl Builder {
         H: Handler + 'static,
         F: Fn(&mut Context<'_, H::Message>) -> H + Send + Sync + 'static,
     {
-        let cpus = match self.placement {
-            Placement::Unpinned => None,
-            Placement::Cpus(cpus) => Some(cpus),
+        // 자동 배치에서 CPU 배치를 읽지 못한 원인.
+        let mut unread = None;
+        let (threads, cpus) = match self.placement {
+            Placement::Unpinned => (self.threads, None),
+            Placement::Cpus(cpus) => {
+                let threads = self.threads.unwrap_or(cpus.len());
+                check_cpus(&cpus, threads)?;
+                (Some(threads), Some(cpus))
+            }
+            Placement::Auto(numa) => {
+                let (threads, cpus) = auto(self.threads, numa)?;
+                match cpus {
+                    Ok(cpus) => (threads, Some(cpus)),
+                    Err(error) => {
+                        unread = Some(error);
+                        (threads, None)
+                    }
+                }
+            }
         };
-        let threads = match (self.threads, &cpus) {
-            (Some(threads), _) => threads,
-            (None, Some(cpus)) => cpus.len(),
-            (None, None) => thread::available_parallelism()?.get(),
+        let threads = match threads {
+            Some(threads) => threads,
+            None => thread::available_parallelism()?.get(),
         };
-        if let Some(cpus) = &cpus {
-            check_cpus(cpus, threads)?;
-        }
         for (name, value) in [
             ("threads", threads),
             ("event_capacity", self.event_capacity),
@@ -142,7 +192,45 @@ impl Builder {
             listen: self.listen,
             cpus,
         };
-        Runtime::start(config, factory)
+        let runtime = Runtime::start(config, factory)?;
+        if let Some(error) = unread {
+            eprintln!("corgio: threads are not pinned: cannot read the CPU topology ({error})");
+        }
+        Ok(runtime)
+    }
+}
+
+// Placement::Auto: 스레드 수와 스레드마다 고정할 CPU를 정한다. 후보 CPU를 읽었으면 스레드 수가 정해지고
+// (넘치면 InvalidInput), CPU 목록은 그 길이다. CPU 배치를 읽지 못하면 목록 대신 그 원인을 돌려준다.
+fn auto(threads: Option<usize>, numa: Numa) -> io::Result<(Option<usize>, io::Result<Vec<usize>>)> {
+    let allowed = match topology::allowed() {
+        Ok(allowed) => allowed,
+        Err(error) => return Ok((threads, Err(error))),
+    };
+    let threads = auto_threads(threads, allowed.len(), || {
+        Ok(thread::available_parallelism()?.get())
+    })?;
+    let cpus = topology::ordered(&allowed, numa).map(|mut cpus| {
+        cpus.truncate(threads);
+        cpus
+    });
+    Ok((Some(threads), cpus))
+}
+
+// Placement::Auto의 스레드 수. 정하지 않았으면 후보 CPU 수(`allowed`)와 `parallelism()` 가운데 작은 쪽이고,
+// 정한 수가 후보 CPU 수보다 많으면 InvalidInput이다.
+fn auto_threads(
+    threads: Option<usize>,
+    allowed: usize,
+    parallelism: impl FnOnce() -> io::Result<usize>,
+) -> io::Result<usize> {
+    match threads {
+        None => Ok(allowed.min(parallelism()?)),
+        Some(threads) if threads > allowed => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("placement needs {threads} cpus but the calling thread may run on only {allowed} cpus"),
+        )),
+        Some(threads) => Ok(threads),
     }
 }
 
@@ -169,5 +257,24 @@ fn check_cpus(cpus: &[usize], threads: usize) -> io::Result<()> {
 impl Default for Builder {
     fn default() -> Builder {
         Builder::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::auto_threads;
+    use std::io;
+
+    #[test]
+    fn auto_thread_count_is_capped_by_available_parallelism() {
+        // 후보 CPU 14개에 CPU 할당량 2개(docker --cpus=2)면 스레드 2개.
+        assert_eq!(auto_threads(None, 14, || Ok(2)).unwrap(), 2);
+        // taskset으로 4개만 허용하면 available_parallelism이 더 커도 4개.
+        assert_eq!(auto_threads(None, 4, || Ok(16)).unwrap(), 4);
+        // 정한 수는 available_parallelism을 보지 않는다.
+        assert_eq!(auto_threads(Some(3), 4, || panic!("not asked")).unwrap(), 3);
+        let error = auto_threads(Some(5), 4, || Ok(8)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("only 4 cpus"), "{error}");
     }
 }

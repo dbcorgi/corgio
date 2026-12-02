@@ -112,9 +112,11 @@
 //!   (`mio::net::TcpStream::connect`의 문서). Windows에서는 맺어지는 중인 소켓의 `peer_addr`가 오류 없이
 //!   주소를 돌려주므로, 쓰기 이벤트를 받기 전에 물으면 맺어진 것으로 잘못 본다.
 //! - **오류 번호.** `std::io::Error::raw_os_error`의 값은 OS마다 다르다. `ErrorKind`로 견준다.
-//! - **CPU 고정.** [`Placement::Cpus`]로 스레드를 CPU에 고정하는 것은 Linux와 Windows에서만 된다. macOS에서는
-//!   스레드가 고정되지 않은 채로 돈다. CPU 번호를 매기는 법도 OS마다 다르다([`Placement`]). 이
-//!   크레이트에서 `unsafe` 코드는 고정에 쓰는 OS 호출에만 있다.
+//! - **CPU 고정.** [`Placement::Cpus`]와 [`Placement::Auto`]로 스레드를 CPU에 고정하는 것은 Linux와
+//!   Windows에서만 된다. macOS에서는 스레드가 고정되지 않은 채로 돈다. CPU 번호를 매기는 법도 OS마다
+//!   다르다([`Placement`]). [`Placement::Auto`]는 CPU 배치를 Linux에서는 sysfs(`/sys/devices/system`)에서,
+//!   Windows에서는 `GetLogicalProcessorInformationEx`로 읽는다. 이 크레이트에서 `unsafe` 코드는 고정과
+//!   CPU 배치 읽기에 쓰는 OS 호출에만 있다.
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -133,8 +135,9 @@ mod runtime;
 mod shares;
 mod sources;
 mod timers;
+mod topology;
 
-pub use builder::{Builder, Placement};
+pub use builder::{Builder, Numa, Placement};
 pub use handle::{Handle, SendError};
 pub use handler::{Context, Handler};
 pub use raw::AsRawSource;

@@ -30,7 +30,7 @@
 //! 전송에서 한 번에 절반만 옮긴다. 한 번에 옮기는 양을 `redis_relay`와 맞춰 재려면 예산을 두 배로
 //! 준다(`-turn-budget 131072`). `redis_relay`에는 이 인자가 없고 런타임의 기본값을 쓴다.
 
-use corgio::{Builder, DEFAULT_SHARE, MAX_SHARE};
+use corgio::{Builder, Numa, Placement, DEFAULT_SHARE, MAX_SHARE};
 use corgio_async::{accept, create_group, sleep_until, spawn, spawn_in, timeout, TcpStream};
 use std::cell::Cell;
 use std::future::{poll_fn, Future};
@@ -285,21 +285,23 @@ struct Args {
     stats: bool,
     // 런타임의 차례 예산. 주지 않으면 런타임의 기본값이다.
     turn_budget: Option<usize>,
-    // i번 스레드를 고정할 CPU 번호들. 주지 않으면 고정하지 않는다.
-    cpus: Option<Vec<usize>>,
+    // 스레드를 CPU에 놓는 법: -cpus면 그 목록, -auto면 자동 배치, 둘 다 없으면 고정하지 않는다.
+    placement: Placement,
 }
 
 fn usage() -> ! {
     eprintln!(
         "usage: async_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N \
          [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats] [-turn-budget BYTES] \
-         [-cpus LIST]\n\
+         [-cpus LIST | -auto fill|interleave]\n\
          SHARE: share of the pair's group on every thread, 1..={MAX_SHARE} (default {DEFAULT_SHARE})\n\
          -stats: every second, per -pair in the order given, handler_ms = time the tasks of that \
          pair's connections ran summed over all threads, handler_pct = its part of the total; \
          measured by the example itself, not the runtime's share accounting\n\
          -turn-budget: bytes one task may read and write in one poll (default: the runtime's, 65536)\n\
-         -cpus: comma-separated CPU numbers (e.g. 0,1,2,3); thread i is pinned to the i-th CPU"
+         -cpus: comma-separated CPU numbers (e.g. 0,1,2,3); thread i is pinned to the i-th CPU\n\
+         -auto: pin threads on CPUs chosen from the machine topology, NUMA nodes filled one by one \
+         (fill) or taken in turn (interleave)"
     );
     std::process::exit(2)
 }
@@ -312,11 +314,18 @@ fn parse() -> Args {
             .unwrap_or_else(|| usage())
     }
     // 쉼표로 나눈 CPU 번호 목록을 읽는다.
-    fn cpu_list(value: Option<String>) -> Option<Vec<usize>> {
+    fn cpu_list(value: Option<String>) -> Vec<usize> {
         value
             .and_then(|s| s.split(',').map(|n| n.parse().ok()).collect())
-            .map(Some)
             .unwrap_or_else(|| usage())
+    }
+    // 자동 배치에서 NUMA 노드를 쓰는 순서를 읽는다.
+    fn numa(value: Option<String>) -> Numa {
+        match value.as_deref() {
+            Some("fill") => Numa::Fill,
+            Some("interleave") => Numa::Interleave,
+            _ => usage(),
+        }
     }
     let mut pairs = Vec::new();
     let mut threads = None;
@@ -324,7 +333,7 @@ fn parse() -> Args {
     let mut idle_timeout_s = 0;
     let mut stats = false;
     let mut turn_budget = None;
-    let mut cpus = None;
+    let mut placement = Placement::Unpinned;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -354,7 +363,9 @@ fn parse() -> Args {
                 Ok(bytes) if bytes >= 1 => turn_budget = Some(bytes),
                 _ => usage(),
             },
-            "-cpus" => cpus = cpu_list(args.next()),
+            "-cpus" | "-auto" if placement != Placement::Unpinned => usage(),
+            "-cpus" => placement = Placement::Cpus(cpu_list(args.next())),
+            "-auto" => placement = Placement::Auto(numa(args.next())),
             _ => usage(),
         }
     }
@@ -367,10 +378,32 @@ fn parse() -> Args {
             idle_timeout: (idle_timeout_s > 0).then(|| Duration::from_secs(idle_timeout_s)),
             stats,
             turn_budget,
-            cpus,
+            placement,
         },
         _ => usage(),
     }
+}
+
+// 시작 줄에 찍을 배치 이름.
+fn placement_name(placement: &Placement) -> &'static str {
+    match placement {
+        Placement::Unpinned => "unpinned",
+        Placement::Cpus(_) => "cpus",
+        Placement::Auto(Numa::Fill) => "auto-fill",
+        Placement::Auto(Numa::Interleave) => "auto-interleave",
+        _ => "other",
+    }
+}
+
+// 스레드마다 실제로 고정된 CPU를 쉼표로 잇는다. 고정되지 않은 스레드는 `-`, 하나도 없으면 `none`.
+fn pinned(cpus: &[Option<usize>]) -> String {
+    if cpus.iter().all(Option::is_none) {
+        return "none".to_string();
+    }
+    cpus.iter()
+        .map(|cpu| cpu.map_or("-".to_string(), |cpu| cpu.to_string()))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 // 주소를 한 번 해석해 첫 주소를 쓴다.
@@ -385,12 +418,11 @@ fn resolve(addr: &str) -> io::Result<SocketAddr> {
 
 fn main() -> io::Result<()> {
     let args = parse();
-    let mut builder = Builder::new().threads(args.threads);
+    let mut builder = Builder::new()
+        .threads(args.threads)
+        .placement(args.placement.clone());
     if let Some(bytes) = args.turn_budget {
         builder = builder.turn_budget(bytes);
-    }
-    if let Some(cpus) = &args.cpus {
-        builder = builder.placement(corgio::Placement::Cpus(cpus.clone()));
     }
     let mut targets = Vec::with_capacity(args.pairs.len());
     for (listen, target, share) in &args.pairs {
@@ -430,7 +462,7 @@ fn main() -> io::Result<()> {
     for (addr, target) in runtime.local_addrs().iter().zip(targets.iter()) {
         eprintln!(
             "async_relay threads={} listen={addr} target={} share={} connect_timeout={:?} \
-             idle_timeout={:?} turn_budget={} cpus={}",
+             idle_timeout={:?} turn_budget={} placement={} cpus={}",
             args.threads,
             target.addr,
             target.share,
@@ -438,11 +470,8 @@ fn main() -> io::Result<()> {
             args.idle_timeout,
             args.turn_budget
                 .map_or("default".to_string(), |bytes| bytes.to_string()),
-            args.cpus.as_ref().map_or("none".to_string(), |cpus| cpus
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",")),
+            placement_name(&args.placement),
+            pinned(runtime.cpus()),
         );
     }
     if args.stats {
