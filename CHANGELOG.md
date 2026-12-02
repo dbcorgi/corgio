@@ -10,6 +10,7 @@
 
 ### 있는 것
 
+- 라이선스는 MIT다(`LICENSE`). 최소 지원 Rust 버전은 1.88이고 세 크레이트의 `rust-version`에 적었다.
 - 지원 대상: 포인터가 64비트인 Linux(epoll), macOS(kqueue), Windows(IOCP. `mio`가 그 위에서 소켓의 준비 이벤트를 흉내 낸다). OS마다 다른 점은 `corgio` 크레이트 문서의 "플랫폼"에 모았다.
   - 등록 메서드(`register`, `register_in`, `reregister`, `deregister`)가 소스에 바라는 것이 `AsRawFd`에서 `AsRawSource`로 바뀌었다. `AsRawSource`는 직접 구현하지 않는 트레이트다. 유닉스에서는 `AsRawFd`를, Windows에서는 `AsRawSocket`을 구현한 타입이 저절로 갖춘다. 유닉스에서 등록할 수 있는 타입은 전과 같고, Windows에서 등록할 수 있는 소스는 소켓뿐이다.
   - 핸들러의 규칙을 하나 적었다: `WouldBlock`을 받은 방향은 그 방향의 준비 이벤트가 올 때까지 다시 해 보지 않는다(`Handler::ready`의 "막힌 쪽은 다시 해 보지 않는다"). Linux와 macOS에서는 어겨도 헛된 시스템 콜 하나로 끝나지만, Windows에서는 그 `WouldBlock`이 등록된 방향을 모두 다시 켜서 이벤트가 또 오고, 스레드가 헛돈다. `corgio-tls`의 규칙(6번)과 문서 예제, `redis_relay` 예제를 이 규칙대로 고쳤다. Linux와 macOS에서 런타임과 `TlsStream`의 동작은 그대로다.

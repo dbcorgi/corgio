@@ -1,3 +1,9 @@
 [workspace]
 members = ["corgio", "corgio-async", "corgio-tls", "examples"]
 resolver = "2"
+
+# 의존성(time, rcgen, zeroize)과 Windows 코드(`is_multiple_of`, `as_chunks`)가 1.88을 요구한다. CI의 msrv
+# 작업이 이 버전으로 세 OS에서 컴파일해 본다.
+[workspace.package]
+license = "MIT"
+rust-version = "1.88"

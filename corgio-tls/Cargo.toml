@@ -2,6 +2,8 @@
 name = "corgio-tls"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
+rust-version.workspace = true
 description = "TLS streams for corgio handlers, on the readiness API of rustls"
 repository = "https://github.com/dbcorgi/corgio"
 readme = "../README.md"

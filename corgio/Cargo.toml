@@ -2,6 +2,8 @@
 name = "corgio"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
+rust-version.workspace = true
 description = "Thread-per-core event-loop runtime on mio: every thread owns its poller and its connections"
 repository = "https://github.com/dbcorgi/corgio"
 readme = "../README.md"

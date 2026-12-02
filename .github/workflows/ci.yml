@@ -59,3 +59,18 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test -p corgio-tls --locked --no-default-features --features ring
       - run: cargo test -p corgio-async --locked --features tls-ring
+
+  # Cargo.toml의 rust-version(최소 지원 Rust 버전)으로 컴파일되는지 본다. 의존성이 올라가며 이 버전이
+  # 조용히 깨지는 것을 막는다.
+  msrv:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.88 --profile minimal && rustup default 1.88
+      - run: cargo check --workspace --all-targets --locked
+      - run: cargo check -p corgio-async --all-targets --features tls --locked

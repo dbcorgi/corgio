@@ -229,6 +229,7 @@ CPU 고정의 효과는 AWS c8i.48xlarge(192 vCPU, 소켓 1개를 NUMA 노드 3�
 |---|---|
 | **운영체제** | Linux(epoll), macOS(kqueue), Windows(IOCP) |
 | **아키텍처** | 포인터가 64비트인 대상만. 그 밖에서는 컴파일되지 않는다 |
+| **Rust** | 1.88 이상. CI가 이 버전으로 세 OS에서 컴파일해 본다 |
 | **io_uring** | 쓰지 않는다. 컨테이너의 기본 보안 설정이 막고, 측정했을 때 이득도 없었다 |
 | **mio** | 공개 API에 mio 타입(`Source`, `Interest`, `TcpStream`)이 들어 있고 `corgio::mio`로 re-export한다. 그래서 mio의 메이저 버전이 바뀌면 corgio도 호환성이 깨진다 |
 | **CI** | 코드 포맷 검사, 정적 검사(clippy), Linux·macOS·Windows 테스트, 두 암호화 백엔드(crypto provider: aws-lc-rs, ring)로 돌리는 TLS 테스트 |
