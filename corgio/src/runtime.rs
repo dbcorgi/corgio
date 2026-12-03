@@ -83,6 +83,9 @@ impl<M: Send + 'static> Runtime<M> {
             drivers[listen::home(index, config.threads)].listen(listener)?;
         }
 
+        // run을 runtime보다 먼저 만들어, 띄우기가 실패하면 runtime이 스레드를 모두 기다린 뒤에 이 스레드에서
+        // factory를 버리게 한다.
+        let run = Arc::new(move |driver: Driver<M>, cpu| driver.run(cpu, |cx| factory(cx)));
         // 여기서부터 실패하면 runtime이 버려지면서 이미 띄운 스레드를 멈추고 기다린다.
         let mut runtime = Runtime {
             handle,
@@ -90,9 +93,7 @@ impl<M: Send + 'static> Runtime<M> {
             local_addrs,
             cpus: vec![None; config.threads],
         };
-        runtime.spawn(config.cpus.as_deref(), drivers, move |driver, cpu| {
-            driver.run(cpu, |cx| factory(cx))
-        })?;
+        runtime.spawn(config.cpus.as_deref(), drivers, &run)?;
         Ok(runtime)
     }
 
@@ -103,17 +104,16 @@ impl<M: Send + 'static> Runtime<M> {
     ///
     /// 스레드를 띄우지 못하면 그 오류를 돌려준다. 이미 띄운 스레드는 `threads`에 들어 있으므로, 런타임이
     /// 버려질 때 멈추고 기다린다.
-    fn spawn<T, R>(&mut self, cpus: Option<&[usize]>, loops: Vec<T>, run: R) -> io::Result<()>
+    fn spawn<T, R>(&mut self, cpus: Option<&[usize]>, loops: Vec<T>, run: &Arc<R>) -> io::Result<()>
     where
         T: Send + 'static,
         R: Fn(T, Option<usize>) -> io::Result<()> + Send + Sync + 'static,
     {
         let threads = loops.len();
-        let run = Arc::new(run);
         // CPU에 고정할 때만 스레드마다 (스레드 번호, CPU, 고정 결과)를 알려 오는 길을 만든다.
         let reports = cpus.map(|_| mpsc::channel());
         for (thread, body) in loops.into_iter().enumerate() {
-            let run = Arc::clone(&run);
+            let run = Arc::clone(run);
             let stop = StopOnExit(self.handle.clone());
             let pin = cpus
                 .zip(reports.as_ref())
