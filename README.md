@@ -1,121 +1,119 @@
 # corgio
 
-한국어 | [English](README.en.md)
+**One thread per core, one event loop per thread.**
 
-**코어마다 스레드 하나, 스레드마다 이벤트 루프 하나.**
-
-corgio는 [mio](https://github.com/tokio-rs/mio) 위에서 도는 Rust 네트워크 런타임 라이브러리입니다. 연결 하나에서 생기는 일은 한 스레드가 처음부터 끝까지 맡습니다. 기본 층에는 `async`/`await`가 없습니다. 소켓의 준비 이벤트(이제 읽거나 쓸 수 있다는 알림)가 오면 런타임이 핸들러를 바로 부릅니다. `async`/`await`로 쓰고 싶다면 `rt` 기능을 켜고 그 위에 얹는 `corgio::rt` 모듈을 쓰면 됩니다. 프록시나 게이트웨이처럼 연결은 많고 연결마다 할 일은 짧은 서버에 맞춰 만들었습니다.
+corgio is a Rust network runtime library built on [mio](https://github.com/tokio-rs/mio). Everything that happens on a connection is handled by one thread from start to finish. The base layer has no `async`/`await`. When a socket's readiness event (a notice that it can now be read or written) arrives, the runtime calls the handler directly. To write `async`/`await` code, enable the `rt` feature and use the `corgio::rt` module that sits on top. It is built for servers with many connections and little work per connection, such as proxies and gateways.
 
 ```mermaid
 flowchart LR
-  C(["연결"]) --> A{{"배정"}}
-  A --> T0["스레드 0<br/>이벤트 루프<br/>핸들러"]
-  A --> T1["스레드 1<br/>이벤트 루프<br/>핸들러"]
-  A --> T2["스레드 N-1<br/>이벤트 루프<br/>핸들러"]
-  T0 <-. "메시지" .-> T1
-  T1 <-. "메시지" .-> T2
+  C(["Connection"]) --> A{{"Placement"}}
+  A --> T0["Thread 0<br/>event loop<br/>handler"]
+  A --> T1["Thread 1<br/>event loop<br/>handler"]
+  A --> T2["Thread N-1<br/>event loop<br/>handler"]
+  T0 <-. "messages" .-> T1
+  T1 <-. "messages" .-> T2
 ```
 
-스레드에 한 번 맡긴 연결은 그 스레드를 떠나지 않습니다. 스레드 사이에는 잠금도, 워크 스틸링(work stealing, 한가한 스레드가 다른 스레드의 일을 가져가는 방식)도, 공유 작업 큐도 없습니다. 다른 스레드에 넘길 것이 있으면 사용자 코드가 메시지로 직접 넘깁니다.
+A connection handed to a thread never leaves that thread. Between threads there are no locks, no work stealing (idle threads taking work from other threads), and no shared task queue. If something must go to another thread, user code passes it over explicitly as a message.
 
 | | |
 |---|---|
-| **실행 모델** | 스레드 수는 시작할 때 정해 바꾸지 않고, 스레드마다 mio Poll을 따로 씁니다 |
-| **쓰는 방식** | 사용자가 구현한 `Handler`의 메서드를 런타임이 이벤트가 생긴 스레드에서 부릅니다 |
-| **들어 있는 것** | 크레이트 `corgio` 하나에 연결 수락과 스레드 배정, 타이머, 스레드 안의 몫 나누기, 스레드 사이 메시지, CPU 고정과 NUMA 자동 배치가 있습니다. TLS(`corgio::tls`)와 `async`/`await`(`corgio::rt`: 작업, TCP, 타이머와 `Interval`, 채널, TLS)는 선택 기능(feature)으로 켭니다(아래 「기능」) |
-| **의존성** | mio, 그리고 CPU 고정에 직접 부르는 `libc`(Linux)와 `windows-sys`(Windows)입니다(둘 다 mio가 쓰는 것과 같은 버전). TLS 기능(`aws-lc-rs`, `ring`)은 [rustls](https://github.com/rustls/rustls)를 더하고, `rt` 기능은 아무것도 더하지 않습니다 |
-| **안전** | `unsafe`는 CPU 고정과 CPU 배치 읽기에 쓰는 OS 호출 모듈 두 개(`affinity`, `topology`)에만 있습니다. `corgio::tls`와 `corgio::rt`에는 `#![forbid(unsafe_code)]`를 적용했습니다 |
-| **상태** | 0.1.0이며 아직 공개하지 않았습니다. 공개 API는 바뀔 수 있습니다 |
+| **Execution model** | The thread count is fixed at startup, and each thread has its own mio Poll |
+| **Programming model** | The runtime calls the methods of the user's `Handler` on the thread where the event occurred |
+| **Contents** | A single crate, `corgio`, with connection accept and thread placement, timers, share-based scheduling within a thread, messages between threads, and CPU pinning with automatic NUMA placement. TLS (`corgio::tls`) and `async`/`await` (`corgio::rt`: tasks, TCP, timers and `Interval`, channels, TLS) are optional features (see "Features" below) |
+| **Dependencies** | mio, plus `libc` (Linux) and `windows-sys` (Windows) called directly for CPU pinning (both the same versions mio uses). The TLS features (`aws-lc-rs`, `ring`) add [rustls](https://github.com/rustls/rustls), and the `rt` feature adds nothing |
+| **Safety** | `unsafe` appears only in the two OS-call modules for CPU pinning and reading the CPU layout (`affinity`, `topology`). `corgio::tls` and `corgio::rt` use `#![forbid(unsafe_code)]` |
+| **Status** | 0.1.0, not yet published. The public API may change |
 
-## 설계 방향
+## Design
 
-요청을 받아 백엔드에 전하고 응답을 돌려주는 일을 초당 수십만 번 하는 서버에서 비싼 것은 계산이 아니라 **스레드를 깨우는 일**입니다. Go로 만든 중계 서버에서 재 보니, 명령을 받은 스레드가 직접 처리하면 명령당 CPU가 7.5\~9.7 µs였고, 명령마다 다른 스레드를 깨우면 33\~39 µs였습니다(macOS 위 도커).
+In a server that receives requests, forwards them to a backend, and returns the responses hundreds of thousands of times per second, the expensive part is not computation but **waking threads**. Measured on a relay server written in Go, CPU per command was 7.5\~9.7 µs when the thread that received a command processed it itself, and 33\~39 µs when every command woke another thread (Docker on macOS).
 
-그래서 corgio에서는 요청을 받은 스레드가 끝까지 처리합니다. 한 스레드 안의 연결들이 시간을 고르게 나눠 쓰도록 도구 두 가지를 둡니다.
+So in corgio the thread that receives a request processes it to the end. Two tools let the connections within a thread share its time fairly.
 
-- **차례 예산**: 연결 하나를 한 번에 처리하는 양의 상한(기본 64 KiB)이고, 핸들러가 지킵니다. 다 쓴 핸들러는 다음 차례를 요청하고 스레드를 넘깁니다.
-- **그룹과 몫**: 연결을 그룹으로 묶고 그룹마다 몫을 줍니다. 여러 그룹이 바쁘면 스레드 시간을 몫에 비례해 나눕니다.
+- **Turn budget**: The cap on how much one connection is processed at a time (64 KiB by default), kept by the handler. A handler that uses it up requests its next turn and yields the thread.
+- **Groups and shares**: Connections are put into groups, and each group gets a share. When several groups are busy, thread time is split in proportion to their shares.
 
-### 맞는 용도
+### Use cases
 
-| 잘 맞는 경우 | 맞지 않는 경우 |
+| Good fit | Poor fit |
 |---|---|
-| 프록시, 게이트웨이처럼 연결이 많고 연결당 일이 짧은 서버 | CPU를 오래 쓰는 계산을 여러 스레드에 나눠 맡기는 일 |
-| 지연이 고르게 나와야 하는 서비스 | tokio 생태계(hyper, tonic 등)가 필요한 프로그램 |
-| 연결의 상태를 잠금 없이 다루고 싶을 때 | 스레드끼리 일을 자동으로 나눠 갖기를 바랄 때 |
+| Servers with many connections and short work per connection, such as proxies and gateways | Spreading long CPU-bound computation across many threads |
+| Services that need consistent latency | Programs that need the tokio ecosystem (hyper, tonic, and so on) |
+| Handling connection state without locks | Expecting threads to share work automatically |
 
-tokio 생태계의 라이브러리가 필요하다면 [tokio](https://tokio.rs)를 쓰는 편이 맞습니다. `corgio::rt`의 작업은 띄운 스레드를 떠나지 않으므로 `Send`가 아니어도 됩니다. 다만 tokio의 입출력 트레이트는 구현하지 않습니다.
+If you need libraries from the tokio ecosystem, [tokio](https://tokio.rs) is the better choice. Tasks in `corgio::rt` never leave the thread they were spawned on, so they need not be `Send`. However, the tokio I/O traits are not implemented.
 
-## 구조
+## Architecture
 
-### 시스템 안의 위치
+### System context
 
-corgio는 네트워크 서버가 가져다 쓰는 라이브러리로, 사용자 코드(핸들러)와 운영체제 사이에 놓입니다.
+corgio is a library that network servers use, sitting between user code (handlers) and the operating system.
 
 ```mermaid
 flowchart LR
-  CL["클라이언트<br/>[외부 시스템]"]
-  subgraph APP["네트워크 서버 [시스템]"]
-    H["핸들러<br/>[사용자 코드]"]
-    CG["corgio<br/>[라이브러리]"]
-    H -->|"등록 · 요청"| CG
-    CG -->|"이벤트 전달"| H
+  CL["Client<br/>[external system]"]
+  subgraph APP["Network server [system]"]
+    H["Handler<br/>[user code]"]
+    CG["corgio<br/>[library]"]
+    H -->|"register · request"| CG
+    CG -->|"deliver events"| H
   end
-  UP["백엔드<br/>[외부 시스템]"]
-  OS["운영체제<br/>[외부 시스템]"]
+  UP["Backend<br/>[external system]"]
+  OS["Operating system<br/>[external system]"]
   CL ==>|"TCP · TLS"| APP
   APP ==>|"TCP · TLS"| UP
   CG -->|"mio"| OS
 ```
 
-### 프로세스 구성
+### Process layout
 
-프로세스 안에는 스레드가 N개 있고, 스레드마다 이벤트 루프와 핸들러가 한 벌씩 있습니다. 리슨 소켓(새 연결을 받는 소켓)은 스레드 0이 맡습니다. 기본값에서는 n번째 연결을 n % N번 스레드에 맡기고, `Builder::balance(Balance::FewestSources)`를 주면 등록된 소켓이 가장 적은 스레드에 맡깁니다(아래 「연결 배정」 참고).
+A process has N threads, and each thread has its own event loop and handler. Thread 0 owns the listening sockets (sockets that accept new connections). By default the nth connection goes to thread n % N; with `Builder::balance(Balance::FewestSources)` it goes to the thread with the fewest registered sockets (see "Connection placement" below).
 
 ```mermaid
 flowchart TB
-  CL["클라이언트<br/>[외부 시스템]"]
-  subgraph P["서버 프로세스"]
+  CL["Client<br/>[external system]"]
+  subgraph P["Server process"]
     direction TB
-    L["리슨 소켓<br/>스레드 0 담당"]
-    subgraph T0["스레드 0"]
-      E0["이벤트 루프<br/>[corgio]"]
-      H0["핸들러<br/>[사용자 코드]"]
+    L["Listening socket<br/>owned by thread 0"]
+    subgraph T0["Thread 0"]
+      E0["Event loop<br/>[corgio]"]
+      H0["Handler<br/>[user code]"]
       E0 <--> H0
     end
-    subgraph T1["스레드 1"]
-      E1["이벤트 루프<br/>[corgio]"]
-      H1["핸들러<br/>[사용자 코드]"]
+    subgraph T1["Thread 1"]
+      E1["Event loop<br/>[corgio]"]
+      H1["Handler<br/>[user code]"]
       E1 <--> H1
     end
-    subgraph TN["스레드 N-1"]
-      EN["이벤트 루프<br/>[corgio]"]
-      HN["핸들러<br/>[사용자 코드]"]
+    subgraph TN["Thread N-1"]
+      EN["Event loop<br/>[corgio]"]
+      HN["Handler<br/>[user code]"]
       EN <--> HN
     end
-    L -->|"n % N번<br/>스레드로"| E0
-    L -.->|"메시지 큐"| E1
-    L -.->|"메시지 큐"| EN
+    L -->|"to thread<br/>n % N"| E0
+    L -.->|"message queue"| E1
+    L -.->|"message queue"| EN
   end
-  UP["백엔드<br/>[외부 시스템]"]
+  UP["Backend<br/>[external system]"]
   CL ==> L
   H0 ==> UP
   H1 ==> UP
   HN ==> UP
 ```
 
-- 스레드끼리 나눠 갖는 상태가 없습니다. Poll, 타이머, 그룹, 연결 상태가 모두 스레드마다 따로 있습니다. 그래서 핸들러와 그 상태는 `Send`일 필요도 없고 잠글 것도 없습니다. `Balance::FewestSources`를 고르면 스레드마다 소켓 수를 세는 원자 값 하나씩만 함께 씁니다.
-- 스레드 사이를 오가는 길은 메시지 큐 하나뿐입니다. 스레드 0이 받은 연결을 다른 스레드에 맡길 때와, 핸들러가 다른 스레드에 메시지(소켓 포함)를 보낼 때만 씁니다. 보내는 쪽은 메시지 큐에 넣고 받는 스레드를 깨웁니다.
-- 일이 없는 스레드는 잠듭니다. 다음 이벤트나 가장 가까운 타이머 기한까지 Poll에서 기다리고, 주기적으로 깨어나지 않습니다.
+- Threads share no state. Poll, timers, groups, and connection state all belong to one thread. So handlers and their state need not be `Send`, and there is nothing to lock. With `Balance::FewestSources`, the threads share only one atomic per thread that counts its sockets.
+- The only path between threads is a message queue. It is used only when thread 0 hands an accepted connection to another thread, and when a handler sends a message (sockets included) to another thread. The sender pushes onto the message queue and wakes the receiving thread.
+- A thread with nothing to do sleeps. It waits in Poll until the next event or the nearest timer deadline, and does not wake periodically.
 
-### 모듈 구성
+### Module layout
 
-`corgio` 크레이트의 컴포넌트는 아래 화살표 방향으로만 의존하고, 거꾸로 가는 의존은 없습니다.
+Components of the `corgio` crate depend only in the direction of the arrows below; there are no reverse dependencies.
 
 ```mermaid
 flowchart TB
-  U["핸들러<br/>[사용자 코드]"]
-  subgraph C["corgio [크레이트]"]
+  U["Handler<br/>[user code]"]
+  subgraph C["corgio [crate]"]
     direction TB
     B["builder"]
     R["runtime"]
@@ -132,169 +130,169 @@ flowchart TB
     HD --> TM --> S
     HD --> S --> SH
   end
-  subgraph T["선택 모듈 [기능]"]
+  subgraph T["Optional modules [feature]"]
     AS["rt<br/>[rt]"]
-    TS["tls::TlsStream<br/>[aws-lc-rs 또는 ring]"]
+    TS["tls::TlsStream<br/>[aws-lc-rs or ring]"]
   end
-  M["mio<br/>[외부 라이브러리]"]
-  RT["rustls<br/>[외부 라이브러리]"]
-  U -->|"구현"| HD
-  U -->|"사용"| TS
-  U -->|"사용"| AS
-  AS -->|"구현"| HD
+  M["mio<br/>[external library]"]
+  RT["rustls<br/>[external library]"]
+  U -->|"implements"| HD
+  U -->|"uses"| TS
+  U -->|"uses"| AS
+  AS -->|"implements"| HD
   AS --> TS
   D --> M
   TS --> RT
 ```
 
-| 컴포넌트 | 맡은 일 |
+| Component | Responsibility |
 |---|---|
-| `builder` | 설정을 모아 런타임을 시작합니다 |
-| `runtime` | 스레드 N개를 띄우고, 멈춤을 알리고, 끝나기를 기다립니다. 한 스레드가 죽으면 전체를 멈춥니다 |
-| `driver` | 스레드 하나의 이벤트 루프로, 아래 「이벤트 루프 주기」를 되풀이합니다 |
-| `net` | 리슨 소켓이 받은 연결을 돌아가며, 또는 등록된 소켓이 가장 적은 스레드에 나눠 줍니다. 파일 디스크립터가 모자라 수락하지 못하면 0.5초 뒤 다시 시도합니다 |
-| `handler` | 사용자가 구현하는 `Handler` 트레이트와, 호출마다 빌려주는 `Context` |
-| `handle` | 런타임 스레드 밖에서 메시지를 보내거나 런타임을 멈출 때 씁니다 |
-| `timers` | 스레드마다 있는 타이머입니다. 걸고, 취소하고, 기한을 옮깁니다 |
-| `sources` | 등록한 소스(Poll에 등록한 소켓 등)의 표입니다. 번호에 세대를 붙여 해제한 번호가 새 등록과 헷갈리지 않게 합니다 |
-| `shares` | 쓴 시간을 몫으로 나눈 값이 가장 작은 그룹에 다음 일을 줍니다 |
-| `tls` | 핸들러가 가진 소켓 위에서 TLS를 처리합니다. `corgio`의 공개 API와 rustls만 씁니다 |
-| `rt` | 스레드마다 실행기 핸들러를 하나 두고 `async`/`await` 작업을 돌립니다. `corgio`의 공개 API만 쓰고, TLS 기능을 함께 켜면 `tls`도 씁니다 |
+| `builder` | Collects settings and starts the runtime |
+| `runtime` | Spawns N threads, signals stop, and waits for them to finish. If one thread dies, it stops everything |
+| `driver` | The event loop of one thread, repeating the "Event loop cycle" below |
+| `net` | Hands connections accepted by the listening sockets to threads, round-robin or to the thread with the fewest registered sockets. If an accept fails for lack of file descriptors, it retries 0.5 seconds later |
+| `handler` | The `Handler` trait users implement, and the `Context` lent to each call |
+| `handle` | Used outside the runtime threads to send messages or stop the runtime |
+| `timers` | Per-thread timers: set, cancel, and move deadlines |
+| `sources` | The table of registered sources (sockets and the like registered with Poll). IDs carry a generation so a released ID is never confused with a new registration |
+| `shares` | Gives the next job to the group with the smallest time used divided by share |
+| `tls` | Handles TLS on top of a socket the handler owns. Uses only `corgio`'s public API and rustls |
+| `rt` | Runs `async`/`await` tasks on one executor handler per thread. Uses only `corgio`'s public API, plus `tls` when a TLS feature is enabled too |
 
-### 이벤트 루프 주기
+### Event loop cycle
 
-스레드는 아래 순서를 계속 되풀이합니다. 핸들러가 차례 예산을 지키는 한, 처리할 것이 많은 연결이 있어도 타이머와 메시지가 밀리지 않습니다. 그룹을 만든 스레드에서는 준비 이벤트도 요청된 차례와 함께 그룹의 큐에 들어갔다가 몫에 따라 전해집니다.
+A thread repeats the order below forever. As long as handlers respect the turn budget, timers and messages are not delayed even when some connections have a lot to process. On a thread that has created groups, readiness events also go into the group queues together with requested turns, and are delivered according to shares.
 
 ```mermaid
 flowchart LR
-  P(["Poll 대기"]) --> T["기한이 된<br/>타이머"]
-  T --> R["준비된<br/>소스"]
-  R --> M["받은<br/>메시지"]
-  M --> Q["요청된<br/>차례"]
+  P(["Wait in Poll"]) --> T["Due<br/>timers"]
+  T --> R["Ready<br/>sources"]
+  R --> M["Received<br/>messages"]
+  M --> Q["Requested<br/>turns"]
   Q --> P
 ```
 
-### 요청 처리 흐름
+### Request flow
 
-중계 서버가 클라이언트의 명령을 백엔드에 전하고 응답을 돌려주는 흐름입니다. 모든 단계가 같은 스레드에서 일어납니다. `ready`는 소켓이 준비됐을 때, `turn`은 요청한 차례가 왔을 때 불립니다.
+The flow of a relay server forwarding a client's command to a backend and returning the response. Every step happens on the same thread. `ready` is called when a socket is ready, and `turn` when a requested turn comes.
 
 ```mermaid
 sequenceDiagram
-  participant C as 클라이언트
-  participant E as 이벤트 루프 (corgio)
-  participant H as 핸들러 (사용자 코드)
-  participant U as 백엔드
-  C->>E: 명령 바이트 도착
-  E->>H: ready(클라이언트 소켓)
-  H->>U: 읽은 명령을 백엔드 소켓에 쓴다
-  U->>E: 응답 바이트 도착
-  E->>H: ready(백엔드 소켓)
-  H->>C: 읽은 응답을 클라이언트 소켓에 쓴다
-  Note over E,H: 응답이 차례 예산보다 크면<br/>핸들러는 예산만큼만 옮기고<br/>request_turn으로 차례를 요청하고 반환한다
-  E->>H: turn(백엔드 소켓)
-  H->>C: 나머지를 이어서 쓴다
+  participant C as Client
+  participant E as Event loop (corgio)
+  participant H as Handler (user code)
+  participant U as Backend
+  C->>E: command bytes arrive
+  E->>H: ready(client socket)
+  H->>U: write the command read to the backend socket
+  U->>E: response bytes arrive
+  E->>H: ready(backend socket)
+  H->>C: write the response read to the client socket
+  Note over E,H: If the response exceeds the turn budget,<br/>the handler moves only the budget,<br/>requests a turn with request_turn, and returns
+  E->>H: turn(backend socket)
+  H->>C: write the rest
 ```
 
-## 성능
+## Performance
 
-클라이언트와 Redis 사이의 바이트를 그대로 전달하는 예제(`examples/redis_relay.rs`)를 Linux에서 잰 값입니다. 비교 대상은 같은 구조(코어마다 스레드 하나)로 tokio 위에 만든 전달 프로그램입니다.
+Measured on Linux with an example that passes bytes unchanged between clients and Redis (`examples/redis_relay.rs`). The comparison is a forwarding program with the same structure (one thread per core) built on tokio.
 
-| 부하 (16바이트 GET) | corgio — 명령당 CPU | tokio — 명령당 CPU | 처리량 | 지연 p99 |
+| Load (16-byte GET) | corgio — CPU per command | tokio — CPU per command | Throughput | Latency p99 |
 |---|---|---|---|---|
-| Redis 1대, 연결 50개 | 18.3\~18.4 µs | 18.8\~19.0 µs | 14만/s | 0.5 ms |
-| Redis 4대, 연결 50개씩 | 11.5 µs | 11.5\~11.6 µs | 56\~57만/s | 0.4 ms |
-| Redis 4대, 연결 500개씩 | 11.8\~11.9 µs | 12.0\~12.1 µs | 53\~54만/s | 2.5\~2.6 ms |
+| 1 Redis, 50 connections | 18.3\~18.4 µs | 18.8\~19.0 µs | 140k/s | 0.5 ms |
+| 4 Redis, 50 connections each | 11.5 µs | 11.5\~11.6 µs | 560k\~570k/s | 0.4 ms |
+| 4 Redis, 500 connections each | 11.8\~11.9 µs | 12.0\~12.1 µs | 530k\~540k/s | 2.5\~2.6 ms |
 
-명령당 CPU는 중계 서버가 쓴 CPU 시간을 처리한 명령 수로 나눈 값입니다. 이 부하에서는 Redis 쪽이 한계여서 처리량과 지연이 두 구현에서 같았으므로, 명령당 CPU로 비교했습니다.
+CPU per command is the CPU time used by the relay server divided by the number of commands processed. Under this load Redis was the bottleneck, so throughput and latency were the same for both implementations; that is why they are compared by CPU per command.
 
-- 같은 구조라면 tokio와 비용이 거의 같습니다(차이 3% 안쪽). corgio가 더 빠르다는 뜻이 아니라, 낮은 층을 직접 다루면서도 비용을 더 치르지 않는다는 뜻입니다.
-- 위 표의 corgio 값은 그룹 기능이 들어가기 전 코드로 잰 것입니다. 그룹을 쓰면 일 하나마다 시계를 한 번 읽는데, 예제처럼 대상마다 그룹을 두고 같은 날 나란히 재 보니 명령당 CPU가 1\~3% 높았습니다. 그룹 기능이 들어간 코드를 그룹 없이 쓸 때의 값은 Linux에서 따로 재지 않았습니다.
-- 같은 전달 프로그램을 `corgio::rt`의 `async`/`await`로 쓴 예제(`examples/async_relay.rs`)는, 같은 날 나란히 재 보니 명령당 CPU가 3\~8% 높았고(16바이트 GET에서 3\~5%, 300 KB 응답에서 8%) 처리량과 지연은 같았습니다.
-- 측정 조건: 중계 서버는 AWS c8i.8xlarge(스레드 8개를 물리 코어 8개에), Redis는 c8i.4xlarge, 같은 가용 영역, 커널 6.18, 구성마다 2회 측정. 테스트 장비에서 잰 값이며(운영 환경 아님), TLS를 켠 경우와 버스트 부하는 재지 않았습니다.
+- With the same structure, the cost is almost the same as tokio (within 3%). This does not mean corgio is faster; it means working at the lower layer directly costs nothing extra.
+- The corgio values above were measured on code from before the group feature. With groups, the clock is read once per job; with one group per target as in the example, measured side by side on the same day, CPU per command was 1\~3% higher. The cost of code with the group feature but without groups was not measured separately on Linux.
+- The same forwarding program written with `async`/`await` in `corgio::rt` (`examples/async_relay.rs`), measured side by side on the same day, had 3\~8% higher CPU per command (3\~5% for 16-byte GET, 8% for 300 KB responses), with the same throughput and latency.
+- Conditions: relay server on AWS c8i.8xlarge (8 threads on 8 physical cores), Redis on c8i.4xlarge, same availability zone, kernel 6.18, 2 runs per configuration. Values are from test machines, not production, and TLS and burst load were not measured.
 
-몫 나누기의 효과는 스레드 하나에 두 대상의 연결을 몰아 놓고 쟀습니다. 대상 A에는 300 KB 응답을 읽는 연결 200개를, 대상 B에는 짧은 명령을 보내는 연결 4개를 붙였습니다. macOS 위 도커에서 잰 참고값입니다.
+The effect of share-based scheduling was measured by putting connections to two targets on a single thread. Target A had 200 connections reading 300 KB responses, and target B had 4 connections sending short commands. These are reference values measured in Docker on macOS.
 
-| | 그룹 없음 | 대상마다 그룹, 같은 몫 |
+| | No groups | One group per target, equal shares |
 |---|---|---|
-| B의 처리량 | 1,700\~2,000 /s | 4,600\~4,800 /s |
-| B의 지연 p99 | 7.1\~7.4 ms | 1.1 ms |
+| B throughput | 1,700\~2,000 /s | 4,600\~4,800 /s |
+| B latency p99 | 7.1\~7.4 ms | 1.1 ms |
 
-CPU 고정(스레드를 정해 둔 코어에서만 돌게 하는 것)의 효과는 AWS c8i.48xlarge(192 vCPU, 소켓 1개를 NUMA 노드 3개로 나눠 보이는 장비)에서 쟀습니다. NUMA 노드는 CPU들과 그 CPU들이 가장 빨리 닿는 메모리를 묶은 단위입니다. 부하 발생기는 중계 서버와 물리 코어를 나눠 쓰지 않도록 따로 두었고, 응답은 짧은 GET입니다. 구성마다 2회 쟀습니다.
+The effect of CPU pinning (running a thread only on designated cores) was measured on AWS c8i.48xlarge (192 vCPU, one socket exposed as 3 NUMA nodes). A NUMA node is a group of CPUs together with the memory they reach fastest. The load generator was kept on physical cores separate from the relay server, and the responses were short GETs. Each configuration was measured twice.
 
-| 스레드 32개, Redis 1대 | 고정 안 함 | `Auto(Numa::Fill)` | `Auto(Numa::Interleave)` |
+| 32 threads, 1 Redis | Not pinned | `Auto(Numa::Fill)` | `Auto(Numa::Interleave)` |
 |---|---|---|---|
-| 지연 p99 (`redis_relay`) | 0.97\~1.00 ms | 0.56\~0.60 ms | 0.71\~0.72 ms |
-| 지연 p99 (`async_relay`) | 0.84\~0.93 ms | 0.53\~0.56 ms | 0.73 ms |
-| 측정 동안 스레드가 옮겨 다닌 횟수 | 782\~1,266 | 32\~35 | 31\~35 |
+| Latency p99 (`redis_relay`) | 0.97\~1.00 ms | 0.56\~0.60 ms | 0.71\~0.72 ms |
+| Latency p99 (`async_relay`) | 0.84\~0.93 ms | 0.53\~0.56 ms | 0.73 ms |
+| Thread migrations during the run | 782\~1,266 | 32\~35 | 31\~35 |
 
-- 명령당 CPU는 세 배치가 3% 안쪽으로 같았습니다. 스레드 8개에서는 지연도 차이가 없었습니다.
-- 그래서 소켓이 하나인 장비에서 스레드를 많이 띄운다면 고정을 권하고, 자동 배치로는 `Numa::Fill`을 권합니다.
+- CPU per command was the same across the three placements, within 3%. With 8 threads, latency did not differ either.
+- So on a single-socket machine running many threads, pinning is recommended, and `Numa::Fill` is the recommended automatic placement.
 
-소켓이 둘인 AWS c7i.48xlarge(192 vCPU, 소켓마다 NUMA 노드 하나)에서도 스레드 32개, Redis 4대, 짧은 GET으로 쟀습니다. 결과는 부하 발생기를 어느 소켓에 두었느냐에 따라 뒤집혔습니다.
+On a two-socket AWS c7i.48xlarge (192 vCPU, one NUMA node per socket), we also measured 32 threads, 4 Redis, and short GETs. The results flipped depending on which socket the load generator was on.
 
-| 부하 발생기 | 배치 | 처리량 | 명령당 CPU | 지연 p99 |
+| Load generator | Placement | Throughput | CPU per command | Latency p99 |
 |---|---|---|---|---|
-| 노드 0 | 고정 안 함 | 35.5\~35.8만/s | 20.0 µs | 0.90 ms |
-| 노드 0 | `Auto(Numa::Fill)` | 52.9\~53.0만/s | 16.0\~16.1 µs | 0.82 ms |
-| 노드 0 | `Auto(Numa::Interleave)` | 42.3\~42.4만/s | 18.8\~18.9 µs | 0.78\~0.81 ms |
-| 노드 1 | 고정 안 함 | 50.7\~50.8만/s | 15.1\~15.2 µs | 0.79\~0.80 ms |
-| 노드 1 | `Auto(Numa::Fill)` | 35.0\~35.1만/s | 21.4\~21.5 µs | 0.91 ms |
-| 노드 1 | `Auto(Numa::Interleave)` | 41.5\~41.8만/s | 18.4\~18.7 µs | 0.78 ms |
+| Node 0 | Not pinned | 355k\~358k/s | 20.0 µs | 0.90 ms |
+| Node 0 | `Auto(Numa::Fill)` | 529k\~530k/s | 16.0\~16.1 µs | 0.82 ms |
+| Node 0 | `Auto(Numa::Interleave)` | 423k\~424k/s | 18.8\~18.9 µs | 0.78\~0.81 ms |
+| Node 1 | Not pinned | 507k\~508k/s | 15.1\~15.2 µs | 0.79\~0.80 ms |
+| Node 1 | `Auto(Numa::Fill)` | 350k\~351k/s | 21.4\~21.5 µs | 0.91 ms |
+| Node 1 | `Auto(Numa::Interleave)` | 415k\~418k/s | 18.4\~18.7 µs | 0.78 ms |
 
-- `Fill`은 스레드 32개를 모두 노드 0에 놓습니다. 부하 발생기가 같은 소켓에 있을 때 가장 빨랐고, 다른 소켓에 있을 때 가장 느렸습니다.
-- 그래서 소켓이 둘인 장비에서는 `Fill`이 언제나 낫다고 할 수 없습니다. 스레드를 트래픽이 오가는 쪽(클라이언트, 네트워크 카드)과 같은 소켓에 두어야 이득이 납니다 `[가설: 위 표와 맞지만 원인을 따로 가려 보지는 않았다]`.
-- 큰 응답은 재지 않았습니다. 테스트 장비에서 잰 값이며 운영 환경의 값이 아닙니다.
+- `Fill` puts all 32 threads on node 0. It was fastest when the load generator was on the same socket, and slowest when it was on the other socket.
+- So on a two-socket machine, `Fill` is not always better. The gain comes from placing the threads on the same socket as where the traffic flows (clients, network card) `[hypothesis: consistent with the table above, but the cause was not isolated]`.
+- Large responses were not measured. Values are from test machines, not production.
 
-## 지원 환경
+## Supported environments
 
 | | |
 |---|---|
-| **운영체제** | Linux(epoll), macOS(kqueue), Windows(IOCP) |
-| **아키텍처** | 포인터가 64비트인 대상만 지원합니다. 그 밖의 대상에서는 컴파일되지 않습니다 |
-| **Rust** | 1.88 이상. CI가 이 버전으로 세 OS에서 컴파일해 봅니다 |
-| **io_uring** | 아직 쓰지 않습니다. Linux에서는 epoll을 씁니다 |
-| **mio** | 공개 API에 mio 타입이 없습니다. 소켓(`corgio::net`), 이벤트의 종류(`corgio::Interest`), 등록할 수 있는 것(`corgio::Source`)을 corgio가 따로 둡니다. 그래서 mio의 메이저 버전이 바뀌어도 corgio의 공개 API는 그대로입니다 |
-| **CI** | 코드 포맷 검사, 정적 검사(clippy), Linux·macOS·Windows 테스트, 두 암호화 백엔드(crypto provider: aws-lc-rs, ring)로 돌리는 TLS 테스트 |
+| **Operating systems** | Linux (epoll), macOS (kqueue), Windows (IOCP) |
+| **Architectures** | Only targets with 64-bit pointers are supported. Other targets do not compile |
+| **Rust** | 1.88 or later. CI compiles with this version on all three OSes |
+| **io_uring** | Not used yet. Linux uses epoll |
+| **mio** | The public API has no mio types. corgio has its own sockets (`corgio::net`), event kinds (`corgio::Interest`), and registrable things (`corgio::Source`). So corgio's public API stays the same even when mio's major version changes |
+| **CI** | Format check, static analysis (clippy), tests on Linux, macOS, and Windows, and TLS tests with two crypto providers (aws-lc-rs, ring) |
 
-운영체제마다 다른 동작의 전체 목록은 `corgio` 크레이트 문서의 「플랫폼」에 있습니다.
+The full list of OS-specific behavior is in "플랫폼" (Platform) in the `corgio` crate documentation.
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
-| **준비 이벤트** | 상태가 바뀔 때만 옵니다 | Linux와 같습니다 | 읽기나 쓰기가 `WouldBlock`을 돌려줄 때마다, 준비돼 있는 방향의 이벤트가 다시 옵니다 |
-| **등록할 수 있는 소스** | 파일 디스크립터가 있는 것(`AsRawFd`) | Linux와 같음 | `corgio::net`의 소켓(`TcpStream`, `UdpSocket`)만. 직접 만든 소켓은 `from_std`로 감싸서 등록합니다. 리슨 소켓은 직접 등록할 수 없습니다(리슨은 `Builder::listen`이 맡습니다) |
-| **타이머가 늦는 폭** | 1 ms 미만 | 거의 없음 | 시스템 타이머 간격(보통 15.6 ms)까지 |
-| **스레드의 CPU 고정** (`Placement::Cpus`, `Placement::Auto`) | 됩니다 | 안 됩니다. 고정 없이 돌고, 시작할 때 경고를 한 줄 찍습니다 | 됩니다 |
-| **수락하지 못한 연결** | 커널의 백로그 큐에 남습니다 | 버려집니다 | 확인하지 못했습니다 |
+| **Readiness events** | Arrive only when the state changes | Same as Linux | Each time a read or write returns `WouldBlock`, the event for a direction that is ready arrives again |
+| **Registrable sources** | Anything with a file descriptor (`AsRawFd`) | Same as Linux | Only `corgio::net` sockets (`TcpStream`, `UdpSocket`). Sockets you create yourself are wrapped with `from_std` and registered. Listening sockets cannot be registered directly (`Builder::listen` handles listening) |
+| **Timer lateness** | Under 1 ms | Almost none | Up to the system timer interval (usually 15.6 ms) |
+| **CPU pinning of threads** (`Placement::Cpus`, `Placement::Auto`) | Works | Does not work. Runs without pinning and prints one warning line at startup | Works |
+| **Connections not accepted** | Stay in the kernel's backlog queue | Dropped | Not verified |
 
-Windows에서 헛돌지 않으려면 핸들러가 **이벤트가 알려 준 방향만** 처리해야 합니다(읽기 이벤트가 왔을 때만 읽기). 파일 디스크립터가 모자라 연결을 수락하지 못하면 corgio는 0.5초 뒤 수락을 다시 시도합니다. macOS에서는 그 사이에 버려진 연결은 잃고, 그 뒤에 온 연결부터 받습니다.
+On Windows, to avoid spinning, a handler must handle **only the directions the event reported** (read only when a read event arrived). If an accept fails for lack of file descriptors, corgio retries accepting 0.5 seconds later. On macOS, connections dropped in the meantime are lost, and connections arriving after that are accepted.
 
-## 저장소 구성
+## Repository layout
 
 ```text
-corgio/          런타임 크레이트. src/tls/(tls 모듈), src/rt/(rt 모듈)이 기능으로 켜진다
-examples/        공개 API만으로 만든 예제 (redis_relay, async_relay: Redis 중계 서버)
+corgio/          Runtime crate. src/tls/ (tls module) and src/rt/ (rt module) are enabled by features
+examples/        Examples built only on the public API (redis_relay, async_relay: Redis relay servers)
 ```
 
-## 기능
+## Features
 
-크레이트는 `corgio` 하나이고 기본으로 켜진 기능은 없습니다. 기능을 켜지 않으면 핸들러로 쓰는 코어 런타임만 있습니다. 필요한 것은 `Cargo.toml`의 `corgio` 의존성에 `features = ["rt", "aws-lc-rs", "tls12", "logging"]`처럼 적어 켭니다. TLS 기능의 이름은 rustls의 것을 그대로 따릅니다.
+There is a single crate, `corgio`, and no features are enabled by default. Without features you get only the core runtime used through handlers. Enable what you need in the `corgio` dependency in `Cargo.toml`, as in `features = ["rt", "aws-lc-rs", "tls12", "logging"]`. The TLS feature names follow rustls.
 
-| 기능 | 켜지는 것 |
+| Feature | Enables |
 |---|---|
-| `rt` | `corgio::rt`(코어 런타임 위의 `async`/`await` 층). 의존성을 더하지 않습니다. |
-| `aws-lc-rs` | `corgio::tls`, 암호화 백엔드는 aws-lc-rs. `rt`와 함께 켜면 `corgio::rt::tls`도 생깁니다. |
-| `ring` | `aws-lc-rs`와 같되 백엔드는 ring. |
-| `tls12` | TLS 1.2 허용(끄면 TLS 1.3만). 이것만으로는 TLS 모듈이 켜지지 않습니다. |
-| `logging` | rustls의 `log` 크레이트 로그. 이것만으로는 TLS 모듈이 켜지지 않습니다. |
-| `tls` | 백엔드 없는 `corgio::tls`. 백엔드 기능이 함께 켜므로 보통 따로 적지 않습니다. |
+| `rt` | `corgio::rt` (the `async`/`await` layer on top of the core runtime). Adds no dependencies. |
+| `aws-lc-rs` | `corgio::tls`, with aws-lc-rs as the crypto backend. Together with `rt`, also `corgio::rt::tls`. |
+| `ring` | Same as `aws-lc-rs`, with ring as the backend. |
+| `tls12` | Allows TLS 1.2 (TLS 1.3 only when off). Does not enable the TLS module by itself. |
+| `logging` | rustls logging through the `log` crate. Does not enable the TLS module by itself. |
+| `tls` | `corgio::tls` without a backend. The backend features enable it, so it is usually not listed. |
 
-두 백엔드 기능은 하나만 켭니다. 이유는 아래 「rustls와 암호화 백엔드」에 있습니다.
+Enable only one of the two backend features. The reason is in "rustls and crypto backends" below.
 
-## 사용법
+## Usage
 
-`Handler`를 구현하고 `Builder`로 띄웁니다. 핸들러는 스레드마다 하나씩, 그 스레드에서 만들어지고 그 스레드에서만 불립니다. 소켓은 핸들러가 갖고, 런타임은 번호(`Id`)와 이벤트만 전합니다.
+Implement `Handler` and start it with `Builder`. There is one handler per thread, created on that thread and called only on that thread. Handlers own the sockets; the runtime passes only IDs (`Id`) and events.
 
-받은 바이트를 세고 버리는 서버 예제입니다. 이 문서의 Rust 코드는 모두 `cargo test`가 문서 테스트(doctest)로 컴파일하고 실행합니다.
+Here is a server that counts and discards the bytes it receives. All Rust code in this document is compiled and run by `cargo test` as doctests.
 
 ```rust
 use corgio::net::TcpStream;
@@ -306,15 +304,15 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// 받은 바이트를 세고 버리는 핸들러. 스레드마다 하나씩 만들어진다.
+/// A handler that counts and discards the bytes it receives. One is created per thread.
 struct Discard {
     conns: HashMap<Id, TcpStream>,
     received: Arc<AtomicUsize>,
 }
 
 impl Discard {
-    /// 한 차례. 이벤트는 상태가 바뀔 때 한 번만 오므로 WouldBlock이 날 때까지 읽는다.
-    /// 그 전에 차례 예산을 다 쓰면 다음 차례를 요청하고 다른 연결에 스레드를 넘긴다.
+    /// One turn. Events arrive only once per state change, so read until WouldBlock.
+    /// If the turn budget runs out first, request the next turn and yield the thread to other connections.
     fn drain(&mut self, cx: &mut Context<'_, ()>, id: Id) {
         let Some(stream) = self.conns.get_mut(&id) else { return };
         let mut buf = [0; 4096];
@@ -335,7 +333,7 @@ impl Discard {
                 Err(_) => break,
             }
         }
-        // 상대가 닫았거나 오류가 났다. 등록을 풀고 나서 소켓을 버린다.
+        // The peer closed or an error occurred. Deregister first, then drop the socket.
         if let Some(mut stream) = self.conns.remove(&id) {
             let _ = cx.deregister(id, &mut stream);
         }
@@ -377,7 +375,7 @@ fn main() -> std::io::Result<()> {
             received: Arc::clone(&counter),
         })?;
 
-    // 런타임 밖의 평범한 클라이언트.
+    // A plain client outside the runtime.
     let mut client = std::net::TcpStream::connect(runtime.local_addrs()[0])?;
     client.write_all(b"hello")?;
     drop(client);
@@ -392,37 +390,37 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-쓰기(못 쓴 바이트를 보관하고 쓰기 이벤트를 기다리기), 논블로킹 connect, half-close(한 방향만 닫기)는 `examples/redis_relay.rs`에서 볼 수 있습니다.
+Writing (keeping unwritten bytes and waiting for a write event), non-blocking connect, and half-close (closing only one direction) are shown in `examples/redis_relay.rs`.
 
-### 연결 배정
+### Connection placement
 
-리슨 소켓이 수락한 연결은 기본값(`Balance::RoundRobin`)에서는 수락한 순서대로 스레드에 돌아가며 맡깁니다. n번째 연결은 n % N번 스레드로 갑니다. 연결마다 수명이 크게 다르면 스레드마다 쥔 연결 수가 벌어질 수 있습니다. 그럴 때는 `Builder::new().balance(Balance::FewestSources)`로 등록된 소켓이 가장 적은 스레드에 맡기면 됩니다.
+With the default (`Balance::RoundRobin`), connections accepted by the listening sockets are handed to threads in turn, in the order they were accepted. The nth connection goes to thread n % N. If connection lifetimes vary widely, the number of connections per thread can drift apart. In that case, use `Builder::new().balance(Balance::FewestSources)` to hand each connection to the thread with the fewest registered sockets.
 
-- **세는 대상**: 그 스레드에 등록돼 있고 아직 `deregister`하지 않은 소켓 전부(클라이언트, 백엔드, 쉬는 연결, UDP 등)와, 그 스레드로 보냈지만 아직 핸들러에 전하지 않은 연결. 리슨 소켓과 `create_token` 자리는 빼고 셉니다.
-- **동률**: 연결마다 시작점을 옮겨 가며 고르므로 돌아가며 맡깁니다.
-- **정확도**: 대략적입니다. 리슨 소켓이 여럿이라 여러 스레드가 동시에 수락하면 같은 스레드를 함께 고를 수 있습니다.
-- **`RoundRobin`**: 아무것도 세지 않습니다.
+- **What is counted**: Every socket registered on that thread and not yet `deregister`ed (client, backend, idle connections, UDP, and so on), plus connections sent to that thread but not yet delivered to the handler. Listening sockets and `create_token` slots are not counted.
+- **Ties**: The starting point shifts with each connection, so ties are broken round-robin.
+- **Accuracy**: Approximate. With several listening sockets, threads accepting at the same time can pick the same thread.
+- **`RoundRobin`**: Counts nothing.
 
-## 타이머
+## Timers
 
-타이머는 스레드마다 따로 있고, 건 스레드에서만 울립니다. 한 번 울리면 끝납니다.
+Timers are per thread and fire only on the thread that set them. A timer fires once and is done.
 
-- `cx.set_timer(기한, 값)` / `cx.set_timer_after(시간, 값)`: 타이머를 걸고 `TimerId`를 받습니다. 울리면 그 번호와 값(`usize`, 연결 표의 인덱스 등을 실어 둠)으로 `Handler::timer`가 불립니다.
-- `cx.cancel_timer(번호)`: 취소합니다. 아직 울리지 않은 타이머였으면 `true`.
-- `cx.reset_timer(번호, 새 기한)`: 기한을 옮깁니다. 번호와 값은 그대로입니다.
+- `cx.set_timer(deadline, value)` / `cx.set_timer_after(duration, value)`: Sets a timer and returns a `TimerId`. When it fires, `Handler::timer` is called with that ID and the value (`usize`, for carrying a connection table index and the like).
+- `cx.cancel_timer(id)`: Cancels it. `true` if the timer had not fired yet.
+- `cx.reset_timer(id, new deadline)`: Moves the deadline. The ID and value stay the same.
 
-타이머는 기한 전에는 울리지 않고, 많아야 한 번 울립니다. 이미 울렸거나 취소된 타이머의 번호로 취소하거나 기한을 옮기면 `false`를 돌려주고 아무 일도 하지 않습니다. 스레드는 이벤트 루프의 매 주기마다 기한이 된 타이머를 살피므로, 바쁜 스레드에서도 타이머가 밀리지 않습니다.
+A timer never fires before its deadline and fires at most once. Cancelling or moving a timer by the ID of one that has already fired or been cancelled returns `false` and does nothing. The thread checks for due timers on every cycle of the event loop, so timers are not delayed even on a busy thread.
 
-일이 없는 스레드는 가장 가까운 기한까지 자고, 타이머가 없으면 기한 없이 잡니다. 다만 한 번에 100만 초(약 11.6일)보다 오래 자지는 않습니다. 그래서 그보다 먼 타이머만 걸린 스레드는 그 간격마다 한 번 깨었다가 다시 잡니다.
+A thread with nothing to do sleeps until the nearest deadline, or indefinitely if there are no timers. However, it never sleeps longer than 1,000,000 seconds (about 11.6 days) at a time. So a thread with only timers further out than that wakes once per that interval and goes back to sleep.
 
-`set_timer_after`에 준 시간이 너무 커서 지금 시각에 더할 수 없으면(`Duration::MAX` 등), 패닉하지 않고 울리지 않는 타이머가 걸립니다. 이 번호도 유효하므로 취소하거나 `reset_timer`로 기한을 줄 수 있습니다.
+If the duration given to `set_timer_after` is too large to add to the current time (such as `Duration::MAX`), it does not panic; instead it sets a timer that never fires. That ID is still valid, so it can be cancelled or given a deadline with `reset_timer`.
 
 ```rust
 use corgio::{Builder, Context, Handler, Id, Ready, TimerId};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// 메시지를 받으면 20밀리초 뒤에 울릴 타이머를 걸고, 울리면 그동안 흐른 시간을 알리는 핸들러.
+/// A handler that, on receiving a message, sets a timer to fire 20 milliseconds later, and when it fires reports the time elapsed.
 struct Alarm {
     pending: Option<(TimerId, Instant)>,
     rang: mpsc::Sender<Duration>,
@@ -434,9 +432,9 @@ impl Handler for Alarm {
     fn ready(&mut self, _cx: &mut Context<'_, ()>, _id: Id, _ready: Ready) {}
 
     fn message(&mut self, cx: &mut Context<'_, ()>, _message: ()) {
-        // 시각은 타이머를 걸기 전에 잰다. 타이머는 이 시각에서 20밀리초가 지나기 전에는 울리지 않는다.
+        // Take the time before setting the timer. The timer does not fire until 20 milliseconds after this instant.
         let set_at = Instant::now();
-        // 7은 타이머에 실어 두는 값이다. 울릴 때 그대로 돌아온다.
+        // 7 is the value carried by the timer. It comes back unchanged when the timer fires.
         let timer = cx.set_timer_after(Duration::from_millis(20), 7);
         self.pending = Some((timer, set_at));
     }
@@ -464,64 +462,64 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-연결 타임아웃과 유휴 타임아웃을 연결마다 타이머 하나로 만드는 예는 `examples/redis_relay.rs`에 있습니다. 유휴 타임아웃은 바이트가 오갈 때마다 타이머를 옮기지 않습니다. 마지막 활동 시각만 적어 두었다가, 타이머가 울릴 때 남은 시간만큼 다시 겁니다.
+`examples/redis_relay.rs` shows connect and idle timeouts built with a single timer per connection. The idle timeout does not move the timer every time bytes flow. It records only the time of the last activity, and when the timer fires, sets it again for the remaining time.
 
-## 그룹과 몫
+## Groups and shares
 
-그룹이 없으면 스레드의 시간은 바쁜 연결 수대로 나뉩니다. 바쁜 연결이 100개인 쪽이 1개인 쪽의 100배를 쓰고, 큰 데이터를 옮기는 연결이 많으면 다른 연결의 짧은 요청이 그 뒤에서 기다립니다. 그룹은 이런 쏠림을 막아 줍니다. 연결을 어떻게 묶을지(연결 상대, 사용자, 요청 종류 등)는 사용자 코드가 정합니다.
+Without groups, a thread's time is split by the number of busy connections. A side with 100 busy connections gets 100 times as much as a side with 1, and when many connections move large data, other connections' short requests wait behind them. Groups prevent this skew. User code decides how to group connections (by peer, user, request type, and so on).
 
-- `cx.create_group(몫)`: 이 스레드에 그룹을 만들고 `Group`을 받습니다. 몫은 1\~`MAX_SHARE`(10000)의 정수이고, 다른 그룹과의 비율로만 쓰입니다.
-- `cx.register_in(그룹, 소스, interest)`: 소스를 그 그룹에 등록하며, 해제할 때까지 그룹은 바뀌지 않습니다. `cx.register`와 리슨 소켓은 기본 그룹(`Group::default()`, 처음 몫 `DEFAULT_SHARE` = 100)에 들어갑니다.
-- `cx.set_share(그룹, 몫)`: 몫을 바꿉니다. 지금 도는 일부터 적용됩니다.
-- `cx.remove_group(그룹)`: 그룹을 없앱니다. 소스가 남아 있으면 `ResourceBusy`이고, 기본 그룹은 없앨 수 없습니다.
+- `cx.create_group(share)`: Creates a group on this thread and returns a `Group`. The share is an integer from 1 to `MAX_SHARE` (10000) and is used only as a ratio to other groups.
+- `cx.register_in(group, source, interest)`: Registers the source in that group; the group does not change until it is deregistered. `cx.register` and listening sockets go into the default group (`Group::default()`, initial share `DEFAULT_SHARE` = 100).
+- `cx.set_share(group, share)`: Changes the share. It applies from the job running now.
+- `cx.remove_group(group)`: Removes the group. Returns `ResourceBusy` if sources remain, and the default group cannot be removed.
 
-그룹은 스레드마다 따로 있습니다. 번호는 만든 스레드에서만 유효하고, 스레드 사이에서 몫을 맞추지는 않습니다.
+Groups are per thread. Their IDs are valid only on the thread that created them, and shares are not balanced across threads.
 
-나누는 대상은 그룹에 속한 소스의 일에 걸린 시간입니다. 여기서 일 하나는 런타임이 그 소스를 큐에서 한 번 꺼내 전하는 것을 말합니다. `Handler::ready` 호출 하나나 `Handler::turn` 호출 하나가 일 하나이고, 차례와 이벤트가 함께 기다리고 있었다면 `turn`과 `ready`를 잇달아 부르는 두 호출이 일 하나입니다. 바이트 수나 호출 횟수가 아니라 일 앞뒤에 시계를 읽어 잰 시간이므로, 일 하나가 무거운 그룹(큰 결과를 옮기거나 TLS를 쓰는 그룹)은 그만큼 덜 불립니다.
+What is divided is the time spent on jobs of the sources in a group. Here one job means the runtime taking that source off the queue once and delivering it. One `Handler::ready` call or one `Handler::turn` call is one job, and if a turn and an event were both waiting, the two back-to-back calls `turn` and `ready` are one job. Since it is time measured by reading the clock before and after the job, not bytes or call counts, a group whose jobs are heavy (moving large results or using TLS) is called that much less often.
 
-그룹을 만든 스레드는 준비 이벤트와 요청된 차례를 그 소스의 그룹 큐에 넣어 둡니다. 그리고 큐가 비어 있지 않은 그룹 가운데, 지금까지 쓴 시간을 몫으로 나눈 값이 가장 작은 그룹의 일부터 전합니다.
+A thread that has created groups puts readiness events and requested turns into the queue of the source's group. Then, among groups whose queues are not empty, it delivers jobs first from the group with the smallest time used so far divided by share.
 
-- 일이 계속 있는 그룹들은 스레드의 핸들러 시간을 몫에 비례해 나눠 씁니다. 일은 도중에 끊기지 않으므로, 한 그룹이 제 몫보다 더 쓰는 양은 그 그룹의 일 하나(많으면 두 호출)에 걸린 시간을 넘지 않습니다.
-- 일이 없는 그룹은 몫을 모아 두지 못합니다. 오래 쉬다가 일이 생긴 그룹도 그때부터 제 몫만큼만 씁니다. 다만 다른 그룹의 일이 도는 동안 일이 생긴 그룹은, 그 일 하나에 걸린 시간만큼 앞선 자리에서 시작할 수 있습니다.
-- 일이 있는 그룹이 하나뿐이면 그 그룹이 몫과 상관없이 스레드를 다 씁니다.
-- 같은 그룹의 소스들은 큐에 들어간 순서대로 한 번씩 불립니다.
+- Groups that always have work split the thread's handler time in proportion to their shares. A job is never interrupted midway, so the amount a group uses beyond its share never exceeds the time of one of its jobs (at most two calls).
+- A group with no work cannot save up its share. A group that gets work after a long idle period also uses only its share from then on. However, a group that gets work while another group's job is running may start ahead by up to the time of that one job.
+- If only one group has work, it uses the whole thread regardless of shares.
+- Sources in the same group are called once each, in the order they entered the queue.
 
-걸린 시간이 어느 그룹에 매겨지는지는 일의 종류에 따라 다릅니다.
+Which group the time is charged to depends on the kind of job.
 
-- **등록한 소스의 `ready`·`turn`**: 그 소스의 그룹.
-- **리슨 소켓의 수락**: 기본 그룹. 같은 스레드가 맡아 그 자리에서 부르는 `accepted`도, 연결을 어느 그룹에 등록하든 기본 그룹에 매겨집니다.
-- **타이머, 메시지, 다른 스레드가 맡긴 연결의 `accepted`**: 어느 그룹에도 매기지 않고, 몫과 상관없이 전합니다.
+- **`ready` and `turn` of a registered source**: That source's group.
+- **Accepts on a listening socket**: The default group. `accepted`, called on the spot when the same thread keeps the connection, is also charged to the default group, whichever group the connection is registered in.
+- **Timers, messages, and `accepted` for connections handed over by another thread**: Charged to no group, and delivered regardless of shares.
 
-그룹을 만든 스레드는 큐의 일을 한 번에 0.5밀리초까지만 돌리고 Poll로 돌아갑니다. 거기서 새 이벤트를 큐에 넣고, 기한이 된 타이머와 메시지, 멈춤 플래그를 살핍니다. 실행 중인 일 하나는 0.5밀리초를 넘겨도 끝까지 돕니다. 그래서 한쪽 그룹에 일이 아무리 쌓여 있어도, 방금 준비된 다른 그룹의 소스는 그 시간과 일 하나만큼만 기다렸다가 큐에 들어갑니다. 이 방식은 첫 그룹을 만든 호출이 반환된 뒤에 도는 일부터 적용됩니다.
+A thread that has created groups runs queued jobs for at most 0.5 milliseconds at a time before returning to Poll. There it puts new events into the queues and checks due timers, messages, and the stop flag. A job that is running finishes even if it exceeds 0.5 milliseconds. So no matter how much work piles up in one group, a source of another group that just became ready waits only that long plus one job before entering the queue. This applies to jobs that run after the call that created the first group returns.
 
-### 스레드 방식과 전달 보장
+### Thread modes and delivery guarantees
 
-스레드는 그룹을 만들었는지에 따라 준비 이벤트와 요청된 차례를 다르게 전합니다. 그룹을 하나라도 만들면 기본 그룹에 남은 소스까지 그 스레드의 모든 소스가 다른 방식으로 전해지고, 만든 그룹을 모두 없애면 원래 방식으로 돌아갑니다.
+A thread delivers readiness events and requested turns differently depending on whether it has created groups. Once it creates even one group, all sources on that thread, including those left in the default group, are delivered the other way; once all created groups are removed, it returns to the original way.
 
-| | 그룹을 만들지 않은 스레드 | 그룹을 만든 스레드 |
+| | Thread without groups | Thread with groups |
 |---|---|---|
-| 준비 이벤트 | Poll에서 받은 자리에서 전합니다 | 그 소스의 그룹 큐에 넣었다가 전합니다. 큐에 있는 동안 온 이벤트는 하나로 합칩니다 |
-| 요청된 차례 | 한 주기에 한 번씩, 큐 순서대로 전합니다 | 그룹의 몫과 큐 순서대로 전합니다. 같은 주기에 다시 올 수 있습니다 |
-| 차례와 이벤트가 함께 기다릴 때 | 따로 불립니다 | `turn`을 부르고 곧바로 `ready`를 부릅니다 |
-| 큐의 일을 돌리는 시간 | 큐에 있던 일을 한 번씩 다 돌립니다 | 한 번에 0.5밀리초까지 |
-| 시계 | 읽지 않습니다 | 일 하나에 한 번 읽습니다 |
+| Readiness events | Delivered where they are received from Poll | Put into the source's group queue, then delivered. Events arriving while queued are merged into one |
+| Requested turns | Delivered once per cycle, in queue order | Delivered by group share and queue order. May come again within the same cycle |
+| When a turn and an event are both waiting | Called separately | `turn` is called, immediately followed by `ready` |
+| Time spent running queued jobs | Runs every queued job once | At most 0.5 milliseconds at a time |
+| Clock | Not read | Read once per job |
 
-어느 쪽 스레드에서든, 그리고 한쪽에서 다른 쪽으로 바뀌는 도중에도 다음 세 가지는 지켜집니다.
+On either kind of thread, and even while switching from one to the other, the following three hold.
 
-- 유효한 등록에 온 준비 이벤트는 그 번호의 `ready`로 전해집니다. 따로 전해질 수도 있고, 같은 번호에 나중에 전해지는 이벤트에 합쳐질 수도 있습니다. 해제한 등록의 번호로는 전해지지 않습니다.
-- 요청된 차례는 그 등록이 유효한 동안 `turn`으로 꼭 한 번 전해집니다.
-- 기한이 된 타이머, 메시지, 멈춤은 이벤트와 차례가 아무리 쌓여 있어도 밀리지 않습니다.
+- A readiness event for a valid registration is delivered to `ready` for that ID. It may be delivered on its own or merged into an event delivered later for the same ID. It is never delivered for the ID of a released registration.
+- A requested turn is delivered to `turn` exactly once while that registration is valid.
+- Due timers, messages, and stop are not delayed no matter how many events and turns are piled up.
 
-표의 나머지 칸은 보장하는 동작이 아닙니다. 이벤트가 받은 그 주기에 전해지는지, 읽기 이벤트와 쓰기 이벤트가 합쳐져 오는지, 같은 번호의 `turn`과 `ready`가 잇달아 불리는지에 기대는 핸들러를 쓰면 안 됩니다.
+The other cells of the table are not guaranteed behavior. Do not write handlers that rely on whether an event is delivered in the cycle it was received, whether read and write events arrive merged, or whether `turn` and `ready` for the same ID are called back to back.
 
-그룹을 만든 스레드에서 `turn` 바로 뒤에 같은 번호의 `ready`가 불릴 때, 두 메서드가 똑같이 차례 예산만큼 읽고 쓰면 그 소스는 한 번에 예산의 두 배까지 일하게 됩니다. 이를 막으려면, 바로 앞 호출이 같은 번호의 `turn`이었던 `ready`에서는 읽고 쓰지 말고 `request_turn`으로 다음 차례에 미루면 됩니다(`examples/redis_relay.rs`가 이렇게 합니다). 이 문서의 다른 예제와 `corgio::tls`의 문서 예제는 그룹을 만들지 않아 두 호출이 붙어 오지 않으므로, 이 처리를 하지 않습니다.
+On a thread with groups, when `ready` for an ID is called right after `turn` for the same ID, and both methods read and write a full turn budget, that source works up to twice the budget at once. To prevent this, in a `ready` whose immediately preceding call was `turn` for the same ID, do not read or write; defer to the next turn with `request_turn` (`examples/redis_relay.rs` does this). The other examples in this document and the doc examples in `corgio::tls` create no groups, so the two calls never come together, and they do not do this.
 
 ```rust
 use corgio::net::TcpStream;
 use corgio::{Builder, Context, Group, Handler, Id, Interest, Ready, DEFAULT_SHARE};
 use std::net::SocketAddr;
 
-/// 리슨 소켓마다 그룹을 하나씩 두고, 받은 연결을 그 그룹에 넣는 핸들러.
+/// A handler that keeps one group per listening socket and puts accepted connections in that group.
 struct Tenants {
     groups: Vec<Group>,
     conns: Vec<(Id, TcpStream)>,
@@ -537,27 +535,27 @@ impl Handler for Tenants {
         mut stream: TcpStream,
         _peer: SocketAddr,
     ) {
-        // 이 연결의 준비 이벤트와 차례는 그 리슨 소켓의 그룹이 가진 몫 안에서 전해진다.
+        // This connection's readiness events and turns are delivered within the share of its listening socket's group.
         let group = self.groups[listener];
         if let Ok(id) = cx.register_in(group, &mut stream, Interest::READABLE) {
             self.conns.push((id, stream));
         }
     }
 
-    // 읽고 쓰는 일은 그룹이 없을 때와 같다.
+    // Reading and writing work the same as without groups.
     fn ready(&mut self, _cx: &mut Context<'_, ()>, _id: Id, _ready: Ready) {}
 }
 
 fn main() -> std::io::Result<()> {
     let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    // 두 리슨 소켓의 연결들에 일이 몰리면 스레드의 시간이 1:3으로 나뉜다.
+    // When work piles up on the connections of both listening sockets, the thread's time is split 1:3.
     let shares = [DEFAULT_SHARE, 3 * DEFAULT_SHARE];
     let runtime = Builder::new()
         .threads(1)
         .listen(any)
         .listen(any)
         .start(move |cx| Tenants {
-            // 그룹은 스레드마다 따로 있으므로, 스레드마다 불리는 이 함수에서 만든다.
+            // Groups are per thread, so create them in this function, which is called once per thread.
             groups: shares
                 .iter()
                 .map(|&share| cx.create_group(share).unwrap())
@@ -570,47 +568,47 @@ fn main() -> std::io::Result<()> {
 }
 ```
 
-대상마다 그룹을 두는 중계 서버는 `examples/redis_relay.rs`에 있습니다.
+A relay server with one group per target is in `examples/redis_relay.rs`.
 
 ## TLS
 
-`corgio::tls::TlsStream`은 핸들러가 가진 논블로킹 소켓 하나와 rustls 세션 하나를 묶습니다. 암호화 백엔드 기능(`aws-lc-rs`나 `ring`)을 켜야 있습니다. 클라이언트의 TLS를 받는 쪽(`TlsStream::server`)과 백엔드에 TLS로 붙는 쪽(`TlsStream::client`)이 같은 타입입니다. 런타임에 등록하는 것은 여전히 소켓입니다(`socket_mut`). 스트림은 런타임을 모르고, 핸들러가 이벤트를 받아 스트림의 메서드를 부를 때만 소켓을 읽고 씁니다. 어느 호출도 블로킹하지 않습니다.
+`corgio::tls::TlsStream` binds one non-blocking socket owned by the handler to one rustls session. It exists only when a crypto backend feature (`aws-lc-rs` or `ring`) is enabled. The side accepting TLS from clients (`TlsStream::server`) and the side connecting to a backend over TLS (`TlsStream::client`) are the same type. What you register with the runtime is still the socket (`socket_mut`). The stream knows nothing about the runtime; it reads and writes the socket only when the handler receives an event and calls the stream's methods. No call blocks.
 
-| 메서드 | 하는 일 |
+| Method | What it does |
 |---|---|
-| `server(socket, config, prefix)` / `client(socket, config, name, prefix)` | 소켓을 읽거나 쓰지 않고 TLS를 시작합니다. `prefix`는 핸들러가 그 전에 소켓에서 이미 읽은 TLS 바이트입니다(없으면 `&[]`). 실패하면 `StartError`로 원인(`error()`)과 소켓(`into_socket()`, `into_parts()`)을 돌려주므로, 등록된 소켓이면 꺼내서 등록을 해제하고 아니면 `?`로 `io::Error`로 올려도 됩니다. |
-| `handshake()` | 핸드셰이크를 블로킹 없이 갈 수 있는 데까지 진행하고, 끝났으면 `true`입니다. |
-| `read(buf)` / `write(buf)` / `flush()` | `std::io::Read`와 `Write`입니다. 평문을 읽고 쓰며, `flush`는 세션에 남은 암호문을 소켓으로 내보냅니다. |
-| `close_write()` | 보내기를 끝냅니다. 앞선 암호문과 `close_notify`(더 보낼 데이터가 없다는 TLS 알림)가 다 나간 뒤 TCP FIN이 나갑니다. |
-| `interest()` | 지금 받아야 할 이벤트입니다. 언제나 읽기이고, 세션에 못 나간 암호문이 있으면 쓰기를 더합니다. |
-| `buffered_plaintext()` | 세션이 복호화했지만 아직 `read`로 내주지 않은 평문의 바이트 수입니다. |
-| `set_buffer_limit(bytes)` | 소켓이 받아 주지 않을 때 세션에 쌓아 둘 암호문의 한도입니다(기본 64 KiB). |
-| `connection()` | rustls 세션입니다. 프로토콜 버전, ALPN, 상대 인증서, SNI 같은 핸드셰이크 결과를 읽습니다. |
-| `socket()` / `socket_mut()` / `into_parts()` | 소켓을 빌리거나 스트림을 소켓과 세션으로 나눕니다. 나눠도 읽지 않은 평문과 못 보낸 암호문은 세션에 남고 `close_write` 진행 상태만 사라지므로, `close_write`가 `WouldBlock`을 돌려준 뒤 나눴다면 호출자가 암호문을 다 내보낸 뒤 FIN을 직접 보내야 합니다. |
+| `server(socket, config, prefix)` / `client(socket, config, name, prefix)` | Starts TLS without reading or writing the socket. `prefix` is TLS bytes the handler already read from the socket before that (`&[]` if none). On failure it returns a `StartError` holding the cause (`error()`) and the socket (`into_socket()`, `into_parts()`), so take the socket out and deregister it if it was registered, or otherwise just propagate it as an `io::Error` with `?`. |
+| `handshake()` | Advances the handshake as far as it can without blocking; `true` once it is done. |
+| `read(buf)` / `write(buf)` / `flush()` | `std::io::Read` and `Write`. Read and write plaintext; `flush` sends ciphertext left in the session to the socket. |
+| `close_write()` | Ends sending. TCP FIN goes out after the preceding ciphertext and `close_notify` (the TLS alert saying there is no more data to send) have all gone out. |
+| `interest()` | The events to receive now. Always read, plus write if the session has ciphertext not yet sent. |
+| `buffered_plaintext()` | Bytes of plaintext the session has decrypted but not yet handed out through `read`. |
+| `set_buffer_limit(bytes)` | The limit on ciphertext the session buffers when the socket will not take it (64 KiB by default). |
+| `connection()` | The rustls session. Read handshake results such as protocol version, ALPN, peer certificates, and SNI here. |
+| `socket()` / `socket_mut()` / `into_parts()` | Borrow the socket, or split the stream into socket and session. Unread plaintext and unsent ciphertext stay in the session, and only the progress of `close_write` is lost, so if you split after `close_write` returned `WouldBlock`, the caller must send FIN itself after flushing all ciphertext. |
 
-핸들러는 다음 다섯 가지를 지켜야 합니다.
+Handlers must follow these five rules.
 
-1. 스트림을 만든 뒤에는 이벤트를 기다리지 말고 `handshake()`를 한 번 부릅니다. `false`를 돌려주면, 그 소켓의 이벤트(읽기든 쓰기든)가 올 때마다 다시 부릅니다. `true`가 되기 전에 `read`, `write`, `close_write`를 부르면 `NotConnected` 오류가 납니다. 스트림에는 타임아웃이 없으니 핸들러가 타이머로 걸어야 합니다.
-2. `handshake()`가 처음 `true`를 돌려주면, 그 자리에서 읽기와 쓰기를 한 번씩 해 봅니다. 핸드셰이크의 마지막 바이트와 함께 온 평문이 이미 세션에 들어 있을 수 있는데, 그 이벤트는 다시 오지 않기 때문입니다.
-3. 읽기는 소켓과 같은 규칙을 따릅니다. `read`가 `WouldBlock`을 돌려줄 때까지 읽거나, 그 전에 차례 예산을 다 써서 멈추면 `request_turn`으로 차례를 요청합니다. 세션에 평문이 남아 있는데 `read`가 `WouldBlock`을 돌려주는 일은 없습니다. 그러니 소켓에서 더 오는 것이 없어도, 요청한 차례가 오면 남은 평문을 마저 읽습니다.
-4. 쓰기 이벤트가 오면 `flush()`를 부릅니다. 세션이 만든 암호문(`write`가 받은 평문, 핸드셰이크 메시지, 읽은 것에 답하는 alert)은 그것을 만든 호출이 곧바로 소켓에 써 봅니다. 소켓이 받아 주지 않을 때만 세션에 남고, 그래서 남았다면 쓰기 이벤트가 옵니다. 남은 암호문은 스트림의 메서드가 불릴 때만 나가므로, 쓸 평문이 없어도 `flush()`를 불러야 합니다.
-5. 받을 이벤트는 처음부터 읽기와 쓰기를 함께 등록해 두거나, 스트림을 호출할 때마다 `interest()`를 확인해 등록해 둔 것과 다르면 `reregister`로 바꿉니다.
+1. After creating the stream, call `handshake()` once without waiting for an event. If it returns `false`, call it again each time an event (read or write) arrives for that socket. Calling `read`, `write`, or `close_write` before it becomes `true` returns a `NotConnected` error. The stream has no timeout, so the handler must set one with a timer.
+2. When `handshake()` first returns `true`, try one read and one write right there. Plaintext that arrived with the last bytes of the handshake may already be in the session, and that event will not come again.
+3. Reading follows the same rules as for sockets. Read until `read` returns `WouldBlock`, or if you stop earlier because the turn budget ran out, request a turn with `request_turn`. `read` never returns `WouldBlock` while plaintext remains in the session. So even if nothing more comes from the socket, read the remaining plaintext when the requested turn comes.
+4. When a write event arrives, call `flush()`. Ciphertext the session produces (plaintext passed to `write`, handshake messages, alerts answering what was read) is written to the socket right away by the call that produced it. It stays in the session only when the socket will not take it, and if so a write event will arrive. Remaining ciphertext goes out only when a stream method is called, so you must call `flush()` even with no plaintext to write.
+5. Either register for both read and write events from the start, or check `interest()` each time you call the stream and change the registration with `reregister` if it differs.
 
-상대가 `close_notify`를 보냈으면 `read`가 `Ok(0)`을 돌려주고, 이쪽은 계속 쓸 수 있습니다. 상대가 `close_notify` 없이 TCP를 닫았으면 `read`가 `UnexpectedEof` 오류를 돌려줍니다. 이쪽에서 보내기를 끝낼 때는 `close_write()`를 부릅니다. 스트림을 그냥 버리면 `close_notify`도, 아직 소켓에 쓰지 못한 암호문도 나가지 않습니다.
+If the peer sent `close_notify`, `read` returns `Ok(0)`, and this side can keep writing. If the peer closed TCP without `close_notify`, `read` returns an `UnexpectedEof` error. To end sending from this side, call `close_write()`. If you simply drop the stream, neither `close_notify` nor ciphertext not yet written to the socket goes out.
 
-TLS 오류(`rustls::Error`)는 `InvalidData` 종류의 `io::Error`에 싸여 나오고, `downcast_ref::<rustls::Error>()`로 꺼낼 수 있습니다. 다만 `InvalidData`가 모두 `rustls::Error`인 것은 아닙니다. 상대의 메시지가 rustls가 읽어 둘 수 있는 크기(핸드셰이크 중 64 KiB)를 넘었을 때와, 세션이 `prefix`를 끝까지 받지 않았을 때는 원인을 적은 메시지만 들어 있습니다. `read`는 소켓의 쓰기 쪽 오류를 알리지 않습니다. 읽은 평문과 상대의 `close_notify`를 먼저 내주고, 쓰기 쪽 오류는 다음 `write`나 `flush`가 알립니다.
+TLS errors (`rustls::Error`) come wrapped in an `io::Error` of kind `InvalidData`, and can be extracted with `downcast_ref::<rustls::Error>()`. However, not every `InvalidData` is a `rustls::Error`. When the peer's message exceeds the size rustls can buffer (64 KiB during the handshake), and when the session did not take all of `prefix`, there is only a message describing the cause. `read` does not report errors on the socket's write side. It first hands out the plaintext read and the peer's `close_notify`, and the next `write` or `flush` reports the write-side error.
 
-TLS 1.3의 0-RTT 데이터(핸드셰이크가 끝나기 전에 클라이언트가 먼저 보내는 데이터)는 받지 않습니다. 0-RTT 데이터를 받도록 한 설정(`ServerConfig::max_early_data_size`가 0이 아닌 설정)을 주면, `TlsStream::server`는 스트림을 만들지 않고 `InvalidInput` 오류를 돌려줍니다.
+TLS 1.3 0-RTT data (data the client sends before the handshake completes) is not accepted. If you pass a configuration that accepts 0-RTT data (one where `ServerConfig::max_early_data_size` is not 0), `TlsStream::server` does not create the stream and returns an `InvalidInput` error.
 
-컴파일되는 전체 예제는 `corgio::tls` 모듈 문서 첫머리에 있고(`cargo doc -p corgio --features aws-lc-rs --open`), 양쪽 TLS를 모두 쓰는 중계 서버는 `examples/redis_relay.rs`에 있습니다.
+A complete compiling example is at the top of the `corgio::tls` module documentation (`cargo doc -p corgio --features aws-lc-rs --open`), and a relay server using TLS on both sides is in `examples/redis_relay.rs`.
 
-### rustls와 암호화 백엔드
+### rustls and crypto backends
 
-`corgio`는 자기가 쓰는 rustls를 `corgio::tls::rustls`로 re-export합니다. `corgio::rt::tls`도 이 rustls를 씁니다. 설정(`ServerConfig`, `ClientConfig`)과 이름(`pki_types::ServerName`)은 이 버전의 것을 써야 합니다. 인증서와 키를 읽어 설정을 만드는 일은 사용자 코드가 맡습니다.
+`corgio` re-exports the rustls it uses as `corgio::tls::rustls`. `corgio::rt::tls` uses this rustls too. Configurations (`ServerConfig`, `ClientConfig`) and names (`pki_types::ServerName`) must come from this version. Reading certificates and keys to build configurations is up to user code.
 
-두 백엔드 모두 빌드할 때 C 컴파일러가 필요합니다. 백엔드 기능(`aws-lc-rs`, `ring`)이 하나만 켜져 있으면 `ServerConfig::builder()`와 `ClientConfig::builder()`가 그 백엔드를 씁니다. 둘 다 켜져 있거나, 백엔드 없이 `tls`만 켰으면, 프로그램이 `rustls::crypto::CryptoProvider::install_default`로 쓸 백엔드를 정해 두어야 합니다.
+Both backends need a C compiler to build. If only one backend feature (`aws-lc-rs`, `ring`) is enabled, `ServerConfig::builder()` and `ClientConfig::builder()` use that backend. If both are enabled, or only `tls` is enabled without a backend, the program must choose the backend with `rustls::crypto::CryptoProvider::install_default`.
 
-## 빌드와 테스트
+## Build and test
 
 ```sh
 cargo build --workspace
@@ -623,26 +621,26 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-`--workspace`로 빌드하면 예제가 켜는 기능(`rt`, `aws-lc-rs`, `tls12`, `logging`)이 `corgio`에도 켜집니다. 기능 조합마다 보려면 `-p corgio`에 기능을 골라 줍니다. CI가 도는 조합은 `.github/workflows/ci.yml`에 있습니다.
+Building with `--workspace` also enables on `corgio` the features the examples enable (`rt`, `aws-lc-rs`, `tls12`, `logging`). To check each feature combination, pick features with `-p corgio`. The combinations CI runs are in `.github/workflows/ci.yml`.
 
-TLS 기능의 암호화 백엔드가 C로 되어 있어서 C 컴파일러가 있어야 합니다. 기능을 켜지 않고 `corgio`를 의존성으로 쓴다면 필요 없습니다. 다만 `corgio`의 테스트는 인증서를 만드는 dev-dependency(rcgen, aws-lc-rs) 때문에 기능을 켜지 않아도 C 컴파일러가 있어야 합니다. Windows에서는 aws-lc-rs 빌드에 NASM(어셈블러)도 필요합니다. NASM을 설치하지 않으려면 CI처럼 `AWS_LC_SYS_PREBUILT_NASM=1`을 주면 됩니다.
+The crypto backends of the TLS features are written in C, so a C compiler is required. If you use `corgio` as a dependency without enabling these features, it is not needed. However, `corgio`'s tests need a C compiler even without features, because of the dev-dependencies that generate certificates (rcgen, aws-lc-rs). On Windows, building aws-lc-rs also needs NASM (an assembler). To avoid installing NASM, set `AWS_LC_SYS_PREBUILT_NASM=1` as CI does.
 
-## 예제 실행
+## Running the examples
 
 ```sh
 cargo run --release -p corgio-examples --example redis_relay -- \
     -pair 0.0.0.0:6380=127.0.0.1:6379 -threads 4 -connect-timeout-ms 5000 -idle-timeout-s 60 -stats
 ```
 
-- `-pair LISTEN=TARGET[@SHARE]`: 리슨 주소와 대상이며 여러 번 줄 수 있습니다. 하나마다 스레드마다 그룹이 하나씩 생겨 그 대상의 연결이 그 그룹에 들어가고, `SHARE`는 그 그룹의 몫(1\~10000, 기본 100)입니다.
-- `-connect-timeout-ms MS`: 대상 연결 타임아웃. 기본 5000.
-- `-idle-timeout-s S`: 어느 방향으로도 바이트가 오가지 않는 연결을 닫기까지의 시간. 기본 0(닫지 않음).
-- `-stats`: 1초마다 스레드 수, 스레드별 연결 수, 초당 전달 횟수, `-pair`별 핸들러 시간(`handler_ms`: 모든 스레드에 걸쳐 더한 밀리초, `handler_pct`: 그 비율)을 stderr에 찍습니다. 핸들러 시간은 예제가 직접 잰 값이라 런타임의 몫 계산과 다릅니다.
-- `-tls-cert FILE -tls-key FILE`: 클라이언트 쪽 TLS를 받습니다(인증서 체인과 개인 키의 PEM, 둘을 함께). 없으면 평문.
-- `-backend-tls -backend-ca FILE [-backend-name NAME]`: 대상에 TLS로 붙습니다. `-backend-ca`(신뢰할 CA의 PEM)는 필수이고, `-backend-name`은 인증서에서 확인할 이름(기본: `TARGET`의 호스트)입니다.
-- `-balance fewest`: 등록된 소켓(클라이언트 쪽과 대상 쪽 모두)이 가장 적은 스레드에 연결을 맡깁니다. 기본은 돌아가며 맡깁니다.
+- `-pair LISTEN=TARGET[@SHARE]`: Listen address and target, which may be given more than once. Each creates one group per thread that holds that target's connections, and `SHARE` is that group's share (1\~10000, default 100).
+- `-connect-timeout-ms MS`: Target connect timeout. Default 5000.
+- `-idle-timeout-s S`: Time before closing a connection with no bytes flowing in either direction. Default 0 (never close).
+- `-stats`: Prints to stderr every second the thread count, the connection count per thread, forwards per second, and handler time per `-pair` (`handler_ms`: milliseconds summed across all threads, `handler_pct`: its ratio). Handler time is measured by the example itself, so it differs from the runtime's share accounting.
+- `-tls-cert FILE -tls-key FILE`: Accepts TLS from clients (certificate chain and private key PEM, both together). Plaintext if omitted.
+- `-backend-tls -backend-ca FILE [-backend-name NAME]`: Connects to the target over TLS. `-backend-ca` (PEM of trusted CAs) is required, and `-backend-name` is the name to verify in the certificate (default: the host of `TARGET`).
+- `-balance fewest`: Hands connections to the thread with the fewest registered sockets (both client side and target side). The default is round-robin.
 
-TLS를 켜면 `-connect-timeout-ms`는 대상과의 TCP 연결에 더해, 양쪽의 TLS 핸드셰이크가 끝날 때까지의 시간을 잽니다. 그 안에 다 맺어지지 않은 연결은 닫힙니다.
+With TLS enabled, `-connect-timeout-ms` covers not only the TCP connection to the target but also until the TLS handshakes on both sides complete. Connections not fully established within it are closed.
 
 ```sh
 cargo run --release -p corgio-examples --example redis_relay -- \

@@ -167,7 +167,3 @@ pub use timers::TimerId;
 #[cfg(doctest)]
 #[doc = include_str!("../../README.md")]
 struct ReadmeDoctests;
-
-#[cfg(doctest)]
-#[doc = include_str!("../../README.en.md")]
-struct ReadmeEnDoctests;
