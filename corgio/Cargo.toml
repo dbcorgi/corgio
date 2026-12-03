@@ -73,3 +73,7 @@ required-features = ["rt"]
 
 [package.metadata.docs.rs]
 features = ["rt", "aws-lc-rs", "tls12", "logging"]
+
+[[test]]
+name = "completion"
+path = "tests/completion/main.rs"

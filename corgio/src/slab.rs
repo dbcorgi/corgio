@@ -1,4 +1,5 @@
-//! 번호로 찾는 칸 배열. 태스크와 타이머를 여기에 둔다.
+//! 번호로 찾는 칸 배열. `rt`가 태스크와 타이머를, 완료 방식 poll 길이 소켓 표(`completion::Sock`)를 여기에
+//! 둔다.
 //!
 //! 번호에는 자리 번호와 세대를 싣는다. 값을 꺼내면 그 자리의 세대가 올라가므로, 이미 꺼낸 값의 번호가
 //! 뒤늦게 와도(끝난 태스크의 waker, 다른 스레드에서 오는 중이던 깨움) 세대가 맞지 않아 아무것도 찾지
@@ -72,6 +73,15 @@ impl<T> Slab<T> {
     }
 
     /// 번호가 가리키는 값. 죽은 번호면 `None`이다.
+    pub(crate) fn get(&self, key: Key) -> Option<&T> {
+        let slot = self.slots.get(key.slot())?;
+        if slot.generation != key.generation() {
+            return None;
+        }
+        slot.value.as_ref()
+    }
+
+    /// 번호가 가리키는 값. 죽은 번호면 `None`이다.
     pub(crate) fn get_mut(&mut self, key: Key) -> Option<&mut T> {
         let slot = self.slots.get_mut(key.slot())?;
         if slot.generation != key.generation() {
@@ -93,12 +103,13 @@ impl<T> Slab<T> {
     }
 
     /// 들어 있는 값의 수.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "rt"))]
     pub(crate) fn len(&self) -> usize {
         self.slots.len() - self.free.len()
     }
 
     /// 들어 있는 값을 모두 꺼낸다. 꺼낸 값의 번호는 모두 죽는다.
+    #[cfg(feature = "rt")]
     pub(crate) fn drain(&mut self) -> Vec<T> {
         let mut values = Vec::new();
         for (at, slot) in self.slots.iter_mut().enumerate() {
@@ -132,6 +143,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "rt")]
     fn drained_keys_are_dead_and_their_slots_are_reused() {
         let mut slab = Slab::new();
         let a = slab.insert(1);

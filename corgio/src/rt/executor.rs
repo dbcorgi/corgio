@@ -16,10 +16,10 @@
 use crate::net::TcpStream;
 use crate::rt::group::Group;
 use crate::rt::net::{AcceptQueue, Io};
-use crate::rt::slab::{Key, Slab};
 use crate::rt::task::{Entry, JoinError, Outcome, Task, TaskFuture, TaskWaker};
 use crate::rt::time::Timer;
 use crate::rt::{budget, PanicPolicy};
+use crate::slab::{Key, Slab};
 use crate::{Context, Handle, Handler, Id, Interest, Ready, TimerId, MAX_SHARE};
 use std::any::Any;
 use std::cell::{Cell, RefCell};

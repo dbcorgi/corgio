@@ -45,6 +45,9 @@ pub(crate) enum Owner {
     Handler(usize),
     /// 런타임이 건 타이머. 울리면 이 번호의 소스에 차례를 준다.
     Turn(Id),
+    /// 완료 방식 poll 길이 수락에 실패한 뒤 건 재시도 타이머. 울리면 이 스레드의 이 자리(그 스레드가 가진 리슨
+    /// 소켓 목록의 위치)의 리슨 소켓이 다시 수락한다. 준비 방식 루프는 이 갈래를 만들지 않는다.
+    ListenRetry(usize),
 }
 
 #[derive(Clone, Copy)]

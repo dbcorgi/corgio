@@ -25,3 +25,9 @@ path = "async_echo.rs"
 [[example]]
 name = "async_relay"
 path = "async_relay.rs"
+
+[[example]]
+name = "completion_relay"
+path = "completion_relay.rs"
+# 예제 파일 안의 테스트(가짜 대상을 두고 프록시를 끝에서 끝까지 돌린다)를 `cargo test`가 돌리게 한다.
+test = true

@@ -5,7 +5,7 @@
 
 use crate::rt::executor::{self, Shared, Wakeup};
 use crate::rt::group::Group;
-use crate::rt::slab::Key;
+use crate::slab::Key;
 use crate::Handle;
 use std::any::Any;
 use std::cell::{Cell, RefCell};

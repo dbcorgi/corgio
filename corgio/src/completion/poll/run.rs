@@ -1,0 +1,515 @@
+//! poll 길의 루프. 스레드는 자기 Poll 하나를 혼자 쓴다.
+//!
+//! 한 바퀴는 이렇다: Poll에서 이벤트 묶음을 받고(전할 완료, 읽을 소켓, 요청한 차례, 메시지, 수락할 연결이
+//! 남았으면 기다리지 않는다), 멈춤을 보고, 기한이 된 타이머를 울리고, 이벤트로 소켓의 표시를 올려 걸린 요청을
+//! 나아가게 하고, 리슨 소켓에서 수락하고, 메시지를 상한까지 꺼내고, 받기가 걸린 소켓마다 버퍼 하나씩 읽고,
+//! 완료를 상한까지 전한 뒤, 그 바퀴에 핸들러에 무엇이든 전했으면 `after_completions`를 부른다.
+//!
+//! 기다리기와 메시지 상한은 준비 방식 루프의 것(`driver::wait`, `driver::poll_timeout`, `INBOX_BATCH`)을 그대로
+//! 쓴다. 멈춤 표시는 Poll에서 돌아온 직후에만 본다.
+
+use crate::completion::buf::Buffers;
+use crate::completion::context::{Backend, Context, Handler};
+use crate::completion::poll::pool::Pool;
+use crate::completion::poll::socks::Socks;
+use crate::driver::{self, Seat, INBOX_BATCH, WAKER};
+use crate::handle::{Handle, Mail};
+use crate::listen::{self, Accept, Listener, ACCEPT_BATCH, ACCEPT_RETRY_DELAY};
+use crate::net::TcpStream;
+use crate::timers::{Owner, Timers};
+use mio::{Events, Token};
+use std::io;
+use std::rc::Rc;
+use std::sync::mpsc::Receiver;
+use std::time::Instant;
+
+// 한 바퀴에 전하는 완료 수의 상한. 넘으면 남은 것은 기다리지 않고 다음 바퀴에 전한다.
+const COMPLETION_BATCH: usize = 256;
+
+#[cfg(test)]
+thread_local! {
+    /// 이 스레드의 완료 poll 루프가 Poll에서 돌아온 횟수. 헛돌지 않는지 테스트가 본다.
+    pub(crate) static POLL_WAKEUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+// 리슨 소켓의 토큰. 자리 번호 부분이 u32::MAX라 소켓 번호(`Sock`)와 겹치지 않고, 세대 부분이 이 스레드의 리슨
+// 소켓 목록에서의 위치라 waker(`usize::MAX`)와도 겹치지 않는다.
+fn listener_token(at: usize) -> Token {
+    Token(at << 32 | u32::MAX as usize)
+}
+
+fn listener_at(token: Token) -> Option<usize> {
+    (token.0 as u32 == u32::MAX).then_some(token.0 >> 32)
+}
+
+struct Listening {
+    listener: Listener,
+    // 수락에 실패해 재시도 타이머를 기다린다.
+    paused: bool,
+    // 수락할 연결이 남았을 수 있다.
+    again: bool,
+}
+
+/// 스레드 하나의 루프를 돌리는 데 필요한 것. 스레드를 띄우기 전에 만든다.
+pub(crate) struct Thread<M> {
+    seat: Seat<M>,
+    handle: Handle<M>,
+    thread: usize,
+    event_capacity: usize,
+    count_sources: bool,
+    listeners: Vec<Listener>,
+}
+
+impl<M> Thread<M> {
+    pub(crate) fn new(
+        seat: Seat<M>,
+        handle: Handle<M>,
+        thread: usize,
+        event_capacity: usize,
+        count_sources: bool,
+    ) -> Thread<M> {
+        Thread {
+            seat,
+            handle,
+            thread,
+            event_capacity,
+            count_sources,
+            listeners: Vec::new(),
+        }
+    }
+
+    /// 리슨 소켓을 이 스레드의 Poll에 등록한다.
+    pub(crate) fn listen(&mut self, mut listener: Listener) -> io::Result<()> {
+        let token = listener_token(self.listeners.len());
+        listener.register_token(self.seat.poll.registry(), token)?;
+        self.listeners.push(listener);
+        Ok(())
+    }
+
+    /// 이 스레드의 핸들러를 만들고 런타임이 멈출 때까지 루프를 돈다. 돌아갈 때 핸들러가 먼저 버려지고, 그
+    /// 뒤에 소켓 표(열린 소켓을 닫는다), 버퍼 묶음, Poll 순서로 버려진다.
+    pub(crate) fn run<H, F>(self, cpu: Option<usize>, factory: F) -> io::Result<()>
+    where
+        H: Handler<Message = M>,
+        F: FnOnce(&mut Context<'_, M>) -> H,
+    {
+        let Thread {
+            seat,
+            handle,
+            thread,
+            event_capacity,
+            count_sources,
+            listeners,
+        } = self;
+        // 나중에 선언한 것이 먼저 버려진다.
+        let Seat { mut poll, inbox } = seat;
+        let mut events = Events::with_capacity(event_capacity);
+        let mut timers = Timers::default();
+        let pool = Rc::new(Pool::new());
+        let mut socks = Socks::new(poll.registry().try_clone()?, Rc::clone(&pool));
+        let buffers = Buffers { pool };
+        let mut listening: Vec<Listening> = listeners
+            .into_iter()
+            .map(|listener| Listening {
+                listener,
+                paused: false,
+                again: false,
+            })
+            .collect();
+        let mut handler = factory(&mut Context {
+            backend: Backend::Poll(&mut socks),
+            buffers: &buffers,
+            timers: &mut timers,
+            handle: &handle,
+            thread,
+            cpu,
+            count_sources,
+        });
+        // 메시지 큐에 아직 꺼내지 않은 메시지가 있을 수 있는가.
+        let mut mail_pending = false;
+        loop {
+            let busy =
+                socks.busy() || mail_pending || listening.iter().any(|at| at.again && !at.paused);
+            let timeout = driver::poll_timeout(busy, timers.next_deadline());
+            driver::wait(&mut poll, &mut events, timeout)?;
+            #[cfg(test)]
+            POLL_WAKEUPS.with(|wakeups| wakeups.set(wakeups.get() + 1));
+            if handle.is_stopped() {
+                return Ok(());
+            }
+            // 지난 바퀴에 요청한 차례는 이번 바퀴의 after_completions로 온다.
+            let mut delivered = socks.take_turn();
+            let mut cx = Context {
+                backend: Backend::Poll(&mut socks),
+                buffers: &buffers,
+                timers: &mut timers,
+                handle: &handle,
+                thread,
+                cpu,
+                count_sources,
+            };
+
+            // 기한이 된 타이머를 기한 순으로 울린다. 울리는 동안 건 타이머는 다음 바퀴에 울린다.
+            if cx.timers.next_deadline().is_some() {
+                cx.timers.collect_due(Instant::now());
+                while let Some((timer, owner)) = cx.timers.next_due() {
+                    match owner {
+                        Owner::Handler(data) => {
+                            handler.timer(&mut cx, timer, data);
+                            delivered = true;
+                        }
+                        Owner::ListenRetry(at) => {
+                            listening[at].paused = false;
+                            listening[at].again = true;
+                        }
+                        Owner::Turn(_) => unreachable!("the completion loop never sets a turn"),
+                    }
+                }
+            }
+
+            for event in events.iter() {
+                let token = event.token();
+                if token == WAKER {
+                    mail_pending = true;
+                } else if let Some(at) = listener_at(token) {
+                    listening[at].again = true;
+                } else {
+                    cx.socks().event(event);
+                }
+            }
+
+            for (at, listening) in listening.iter_mut().enumerate() {
+                if listening.again && !listening.paused {
+                    delivered |= accept(&mut handler, &mut cx, at, listening);
+                }
+            }
+
+            if mail_pending {
+                let (pending, opened) = open_mail(&inbox, &mut handler, &mut cx);
+                mail_pending = pending;
+                delivered |= opened;
+            }
+
+            cx.socks().read_round();
+
+            for _ in 0..COMPLETION_BATCH {
+                let Some(finished) = cx.socks().pop() else {
+                    break;
+                };
+                handler.completed(&mut cx, finished.token, finished.completion);
+                delivered = true;
+            }
+
+            if delivered {
+                handler.after_completions(&mut cx);
+            }
+        }
+    }
+}
+
+/// 리슨 소켓의 한 차례. 수락할 연결이 없을 때까지 수락하되, 상한만큼 수락했으면 다음 바퀴에 마저 한다. 이
+/// 스레드가 맡을 연결은 소켓 표에 넣어 핸들러에 주고, 아니면 그 스레드의 메시지 큐에 넣는다. 연결 하나에
+/// 그치지 않는 오류가 나면 재시도 타이머를 걸어 그때까지 쉬고 핸들러에 알린다. 핸들러를 불렀으면 `true`다.
+fn accept<H: Handler>(
+    handler: &mut H,
+    cx: &mut Context<'_, H::Message>,
+    at: usize,
+    listening: &mut Listening,
+) -> bool {
+    let index = listening.listener.index();
+    let mut delivered = false;
+    listening.again = false;
+    for _ in 0..ACCEPT_BATCH {
+        match listening
+            .listener
+            .accept_one(cx.handle, cx.thread, cx.count_sources)
+        {
+            Accept::Local(stream, _peer) => {
+                deliver(handler, cx, index, stream);
+                delivered = true;
+            }
+            Accept::Remote {
+                thread,
+                stream,
+                peer,
+            } => listen::hand_over(cx.handle, cx.count_sources, thread, index, stream, peer),
+            Accept::Drained => return delivered,
+            Accept::Skipped => {}
+            Accept::Failed(error) => {
+                let retry_at = Instant::now() + ACCEPT_RETRY_DELAY;
+                cx.timers.set(Some(retry_at), Owner::ListenRetry(at));
+                listening.paused = true;
+                handler.accept_error(cx, index, error);
+                return true;
+            }
+        }
+    }
+    listening.again = true;
+    delivered
+}
+
+/// 이 스레드가 맡은 연결을 소켓 표에 넣고 핸들러에 준다.
+fn deliver<H: Handler>(
+    handler: &mut H,
+    cx: &mut Context<'_, H::Message>,
+    listener: usize,
+    stream: TcpStream,
+) {
+    match cx.adopt(stream.into_mio()) {
+        Ok(sock) => handler.accepted(cx, listener, sock),
+        Err(error) => handler.accept_error(cx, listener, error),
+    }
+}
+
+/// 메시지 큐에서 상한까지 꺼내 핸들러에 준다. 상한을 채워 메시지가 남았을 수 있으면 첫째 값이 `true`이고,
+/// 핸들러를 불렀으면 둘째 값이 `true`다.
+fn open_mail<H: Handler>(
+    inbox: &Receiver<Mail<H::Message>>,
+    handler: &mut H,
+    cx: &mut Context<'_, H::Message>,
+) -> (bool, bool) {
+    let mut opened = false;
+    for _ in 0..INBOX_BATCH {
+        match inbox.try_recv() {
+            Ok(Mail::Accepted {
+                listener, stream, ..
+            }) => {
+                // 보낸 스레드가 이 스레드의 셈에 미리 더해 둔 연결이다. 소켓 표에 넣으면 다시 더해진다.
+                if cx.count_sources {
+                    cx.handle.remove_source(cx.thread);
+                }
+                deliver(handler, cx, listener, stream);
+            }
+            Ok(Mail::Message(message)) => handler.message(cx, message),
+            // 비었다. 보내는 쪽 끝은 이 스레드의 손잡이도 갖고 있으므로 끊기는 일은 없다.
+            Err(_) => return (false, opened),
+        }
+        opened = true;
+    }
+    (true, opened)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::POLL_WAKEUPS;
+    use crate::completion::{Buf, Completion, Context, Handler, Sock};
+    use crate::{Balance, Builder, Runtime};
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::thread;
+    use std::time::Duration;
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    // 한가한 동안 깨도 되는 횟수의 상한. 이유 없는 이벤트 한두 번과 물음 때문에 깬 한 번은 약속에 어긋나지
+    // 않는다. 헛도는 루프는 이 시간에 수천 번 깬다.
+    const IDLE_WAKEUPS: usize = 4;
+
+    type Work = dyn for<'a> FnOnce(&mut Probe, &mut Context<'a, Job>) + Send;
+
+    struct Job(Box<Work>);
+
+    // 받은 연결에 연속 받기를 걸고, 받은 것을 알리는 핸들러. 스레드에서 할 일은 메시지로 보낸다.
+    struct Probe {
+        seen: Sender<Vec<u8>>,
+        held: Vec<Buf>,
+        // 받은 연결.
+        socks: Vec<Sock>,
+    }
+
+    impl Handler for Probe {
+        type Message = Job;
+
+        fn accepted(&mut self, cx: &mut Context<'_, Job>, _listener: usize, sock: Sock) {
+            self.socks.push(sock);
+            cx.recv(sock, 0);
+        }
+
+        fn completed(&mut self, cx: &mut Context<'_, Job>, _token: u64, completion: Completion) {
+            if let Completion::Recv(Ok(Some(buf)), _) = completion {
+                self.seen.send(cx.bytes(&buf).to_vec()).unwrap();
+                cx.release(buf);
+            }
+        }
+
+        fn message(&mut self, cx: &mut Context<'_, Job>, job: Job) {
+            (job.0)(self, cx);
+        }
+    }
+
+    fn start(builder: Builder) -> (Runtime<Job>, Receiver<Vec<u8>>) {
+        let (seen, seen_rx) = mpsc::channel();
+        let runtime = builder
+            .start_completion(move |_cx| Probe {
+                seen: seen.clone(),
+                held: Vec::new(),
+                socks: Vec::new(),
+            })
+            .unwrap();
+        (runtime, seen_rx)
+    }
+
+    fn call<R: Send + 'static>(
+        runtime: &Runtime<Job>,
+        thread: usize,
+        f: impl FnOnce(&mut Probe, &mut Context<'_, Job>) -> R + Send + 'static,
+    ) -> R {
+        let (reply, answer) = mpsc::channel();
+        let job = Job(Box::new(move |probe, cx| reply.send(f(probe, cx)).unwrap()));
+        assert!(runtime.handle().send(thread, job).is_ok());
+        answer.recv_timeout(TIMEOUT).unwrap()
+    }
+
+    // 잠든 스레드가 Poll에서 돌아온 횟수. 먼저 잠들 시간을 준다. 물음 때문에 스레드는 한 번 깬다.
+    fn wakeups(runtime: &Runtime<Job>) -> usize {
+        thread::sleep(Duration::from_millis(50));
+        call(runtime, 0, |_probe, _cx| POLL_WAKEUPS.get())
+    }
+
+    // 받기가 걸린 한가한 연결이 스레드를 깨우지 않는다. Windows에서는 `mio`가 `WouldBlock`마다 등록된 방향을
+    // 모두 다시 켜므로, 런타임이 막힌 쪽을 다시 해 보면 쓰기 이벤트가 끝없이 온다(`crate::Handler::ready`).
+    #[test]
+    fn an_idle_connection_with_a_receive_does_not_spin() {
+        let (runtime, seen) = start(
+            Builder::new()
+                .threads(1)
+                .listen("127.0.0.1:0".parse().unwrap()),
+        );
+        let mut client = TcpStream::connect(runtime.local_addrs()[0]).unwrap();
+        client.write_all(b"x").unwrap();
+        assert_eq!(seen.recv_timeout(TIMEOUT).unwrap(), b"x");
+
+        let before = wakeups(&runtime);
+        thread::sleep(Duration::from_millis(300));
+        let woke = wakeups(&runtime) - before;
+        assert!(woke <= IDLE_WAKEUPS, "woke {woke} times");
+
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+
+    // 풀을 비운 채 받기가 걸린 연결이 있어도 루프는 헛돌지 않는다. 데이터가 오면 그 받기는 버퍼 부족으로
+    // 끝나고(핸들러가 다시 걸지 않는다), 그 뒤에도 헛돌지 않는다. 버퍼를 돌려준 뒤 다시 걸면 그 데이터를 받는다.
+    #[test]
+    fn running_out_of_buffers_with_a_receive_pending_does_not_spin() {
+        let (runtime, seen) = start(
+            Builder::new()
+                .threads(1)
+                .listen("127.0.0.1:0".parse().unwrap()),
+        );
+        call(&runtime, 0, |probe, cx| {
+            while let Some(buf) = cx.alloc() {
+                probe.held.push(buf);
+            }
+        });
+        // 받은 연결에는 곧바로 받기가 걸린다(`Probe::accepted`).
+        let mut client = TcpStream::connect(runtime.local_addrs()[0]).unwrap();
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while call(&runtime, 0, |probe, _cx| probe.socks.is_empty()) {
+            assert!(std::time::Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let before = wakeups(&runtime);
+        thread::sleep(Duration::from_millis(300));
+        let woke = wakeups(&runtime) - before;
+        assert!(woke <= IDLE_WAKEUPS, "woke {woke} times");
+
+        client.write_all(b"x").unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let before = wakeups(&runtime);
+        thread::sleep(Duration::from_millis(300));
+        let woke = wakeups(&runtime) - before;
+        assert!(woke <= IDLE_WAKEUPS, "woke {woke} times");
+        assert!(
+            seen.try_recv().is_err(),
+            "nothing is received without a buffer"
+        );
+
+        call(&runtime, 0, |probe, cx| {
+            for buf in probe.held.drain(..) {
+                cx.release(buf);
+            }
+            cx.recv(probe.socks[0], 0);
+        });
+        assert_eq!(seen.recv_timeout(TIMEOUT).unwrap(), b"x");
+
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+
+    // 스레드마다 센 소켓 수.
+    fn counts(runtime: &Runtime<Job>) -> Vec<usize> {
+        call(runtime, 0, |_probe, cx| {
+            cx.handle
+                .sources()
+                .iter()
+                .map(|count| count.load(Relaxed))
+                .collect()
+        })
+    }
+
+    #[test]
+    fn fewest_sources_counts_sockets_as_they_take_and_leave_a_slot() {
+        let (runtime, _seen) = start(
+            Builder::new()
+                .threads(2)
+                .balance(Balance::FewestSources)
+                .listen("127.0.0.1:0".parse().unwrap()),
+        );
+        let target = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = target.local_addr().unwrap();
+
+        // 연결을 시작하면 더하고, 닫으면 뺀다. 죽은 번호로 다시 닫아도 다시 빼지 않는다.
+        let sock = call(&runtime, 0, move |_probe, cx| cx.connect(addr, 1));
+        assert_eq!(counts(&runtime), [1, 0]);
+        call(&runtime, 0, move |_probe, cx| {
+            cx.close(sock, 2);
+            cx.close(sock, 3);
+        });
+        assert_eq!(counts(&runtime), [0, 0]);
+
+        // 그 자리에서 실패해 처음부터 죽은 번호인 연결은 더하지도 빼지도 않는다.
+        #[cfg(unix)]
+        {
+            let broadcast = "255.255.255.255:80".parse().unwrap();
+            let before_close = call(&runtime, 0, move |_probe, cx| {
+                let dead = cx.connect(broadcast, 4);
+                let counted = cx.handle.sources()[0].load(Relaxed);
+                cx.close(dead, 5);
+                counted
+            });
+            assert_eq!(before_close, 0);
+            assert_eq!(counts(&runtime), [0, 0]);
+        }
+
+        // 붙이면 더하고 떼어 내면 뺀다.
+        let client = TcpStream::connect(addr).unwrap();
+        call(&runtime, 1, move |_probe, cx| {
+            let sock = cx.attach(client).unwrap();
+            assert_eq!(cx.handle.sources()[1].load(Relaxed), 1);
+            drop(cx.detach(sock).unwrap());
+        });
+        assert_eq!(counts(&runtime), [0, 0]);
+
+        // 받은 연결은 맡은 스레드에서 센다. 0번 스레드가 1번에 넘긴 연결도 1번의 셈에 한 번만 든다.
+        let mut clients = Vec::new();
+        for _ in 0..4 {
+            let mut client = TcpStream::connect(runtime.local_addrs()[0]).unwrap();
+            client.write_all(b"x").unwrap();
+            clients.push(client);
+        }
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while counts(&runtime) != [2, 2] {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{:?}",
+                counts(&runtime)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+}

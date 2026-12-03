@@ -4,8 +4,8 @@
 //! 울리고, 기한 전에는 울리지 않으며, 일이 없는 스레드는 가장 가까운 기한까지 잔다.
 
 use crate::rt::executor::{self, Op};
-use crate::rt::slab::Key;
 use crate::rt::task::park;
+use crate::slab::Key;
 use crate::TimerId;
 use std::cell::Cell;
 use std::error::Error;

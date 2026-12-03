@@ -40,10 +40,10 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 // waker의 토큰. 자리 번호 부분이 u32::MAX라서 등록 번호와 겹치지 않는다(sources::Sources::insert).
-const WAKER: Token = Token(usize::MAX);
+pub(crate) const WAKER: Token = Token(usize::MAX);
 
 // 한 주기에 메시지 큐에서 꺼내는 메시지 수의 상한. 메시지가 몰려와도 같은 스레드의 다른 일이 밀리지 않게 한다.
-const INBOX_BATCH: usize = 256;
+pub(crate) const INBOX_BATCH: usize = 256;
 
 // 그룹을 만든 스레드가 한 주기에 큐에 들어간 일을 돌리는 시간의 상한. 이 시간이 지나면 큐에 일이 남아 있어도
 // Poll로 돌아가 새 이벤트와 타이머, 메시지를 살핀다. 방금 준비된 소스는 Poll을 거쳐야 큐에 들어가므로, 일이 드문
@@ -67,8 +67,8 @@ thread_local! {
 
 /// 스레드 하나의 자리: 그 스레드가 쓸 Poll과 메시지 큐의 받는 쪽 끝.
 pub(crate) struct Seat<M> {
-    poll: Poll,
-    inbox: Receiver<Mail<M>>,
+    pub(crate) poll: Poll,
+    pub(crate) inbox: Receiver<Mail<M>>,
 }
 
 /// 스레드 하나의 자리와, 다른 스레드가 그 스레드에 메시지를 넣고 깨우는 데 쓰는 창구를 만든다.
@@ -194,6 +194,9 @@ impl<M> Driver<M> {
                         Owner::Handler(data) => handler.timer(&mut cx, timer, data),
                         // 아래에서 큐에 들어간 일을 돌릴 때 돈다.
                         Owner::Turn(id) => cx.sources.request_turn(id),
+                        Owner::ListenRetry(_) => {
+                            unreachable!("the readiness loop never sets a listen retry")
+                        }
                     }
                 }
             }
@@ -300,7 +303,7 @@ fn dispatch<H: Handler>(
 
 /// Poll에서 기다릴 시간. 차례나 메시지가 남아 있으면(`busy`) 기다리지 않고 살펴보기만 한다. 없으면 가장
 /// 가까운 타이머 기한까지 기다리고, 타이머도 없으면 이벤트가 올 때까지 기한 없이 잔다(`None`).
-fn poll_timeout(busy: bool, next_deadline: Option<Instant>) -> Option<Duration> {
+pub(crate) fn poll_timeout(busy: bool, next_deadline: Option<Instant>) -> Option<Duration> {
     if busy {
         return Some(Duration::ZERO);
     }
@@ -321,7 +324,11 @@ fn wait_until(deadline: Instant, now: Instant) -> Duration {
 }
 
 /// Poll에서 이벤트 묶음을 받는다.
-fn wait(poll: &mut Poll, events: &mut Events, timeout: Option<Duration>) -> io::Result<()> {
+pub(crate) fn wait(
+    poll: &mut Poll,
+    events: &mut Events,
+    timeout: Option<Duration>,
+) -> io::Result<()> {
     after_poll(poll.poll(events, timeout))
 }
 

@@ -51,6 +51,10 @@ impl TcpStream {
         TcpStream { inner }
     }
 
+    pub(crate) fn into_mio(self) -> mio::net::TcpStream {
+        self.inner
+    }
+
     /// 상대의 주소.
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         self.inner.peer_addr()

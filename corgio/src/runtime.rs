@@ -1,8 +1,10 @@
 //! 스레드를 띄우고, 멈추고, 끝나기를 기다린다.
 
 use crate::affinity;
-use crate::builder::Balance;
-use crate::driver::{self, Driver};
+use crate::builder::{Balance, Io};
+use crate::completion;
+use crate::completion::poll::run::Thread;
+use crate::driver::{self, Driver, Seat};
 use crate::handle::Handle;
 use crate::handler::{Context, Handler};
 use crate::listen::{self, Listener};
@@ -25,7 +27,8 @@ pub(crate) struct Config {
     pub(crate) balance: Balance,
 }
 
-/// 돌고 있는 런타임. [`Builder::start`](crate::Builder::start)가 만든다.
+/// 돌고 있는 런타임. [`Builder::start`](crate::Builder::start)나
+/// [`Builder::start_completion`](crate::Builder::start_completion)이 만든다.
 ///
 /// 스레드 수는 시작할 때 정해지고 바뀌지 않는다. 값을 버리면 런타임을 멈추고 모든 스레드가 끝날 때까지
 /// 기다린다.
@@ -34,6 +37,7 @@ pub struct Runtime<M> {
     threads: Vec<JoinHandle<io::Result<()>>>,
     local_addrs: Vec<SocketAddr>,
     cpus: Vec<Option<usize>>,
+    io: Io,
 }
 
 // 스레드가 어떻게 끝나든(멈춤, Poll 오류, 핸들러 패닉) 런타임 전체를 멈춘다. 한 스레드만 죽고 나머지가
@@ -46,6 +50,34 @@ impl<M> Drop for StopOnExit<M> {
     }
 }
 
+/// 스레드마다 자리(Poll, 메시지 큐)를 만들고, 그 창구를 모은 손잡이를 만든다.
+fn seats<M>(threads: usize) -> io::Result<(Vec<Seat<M>>, Handle<M>)> {
+    let mut seats = Vec::with_capacity(threads);
+    let mut remotes = Vec::with_capacity(threads);
+    for _ in 0..threads {
+        let (seat, remote) = driver::seat()?;
+        seats.push(seat);
+        remotes.push(remote);
+    }
+    Ok((seats, Handle::new(remotes)))
+}
+
+/// 리슨 소켓을 묶어 맡을 스레드에 놓고(`listen`), 실제로 묶인 주소를 돌려준다.
+fn bind<T>(
+    addrs: Vec<SocketAddr>,
+    loops: &mut [T],
+    listen: impl Fn(&mut T, Listener) -> io::Result<()>,
+) -> io::Result<Vec<SocketAddr>> {
+    let mut local_addrs = Vec::with_capacity(addrs.len());
+    for (index, addr) in addrs.into_iter().enumerate() {
+        let listener = Listener::bind(index, addr)?;
+        local_addrs.push(listener.local_addr()?);
+        let home = listen::home(index, loops.len());
+        listen(&mut loops[home], listener)?;
+    }
+    Ok(local_addrs)
+}
+
 impl<M: Send + 'static> Runtime<M> {
     pub(crate) fn start<H, F>(config: Config, factory: F) -> io::Result<Runtime<M>>
     where
@@ -53,14 +85,7 @@ impl<M: Send + 'static> Runtime<M> {
         F: Fn(&mut Context<'_, M>) -> H + Send + Sync + 'static,
     {
         // 실패할 수 있는 준비(Poll, waker, 리슨 소켓)는 스레드를 띄우기 전에 여기서 모두 끝낸다.
-        let mut seats = Vec::with_capacity(config.threads);
-        let mut remotes = Vec::with_capacity(config.threads);
-        for _ in 0..config.threads {
-            let (seat, remote) = driver::seat()?;
-            seats.push(seat);
-            remotes.push(remote);
-        }
-        let handle = Handle::new(remotes);
+        let (seats, handle) = seats(config.threads)?;
         let mut drivers: Vec<Driver<M>> = seats
             .into_iter()
             .enumerate()
@@ -76,12 +101,7 @@ impl<M: Send + 'static> Runtime<M> {
             })
             .collect();
 
-        let mut local_addrs = Vec::with_capacity(config.listen.len());
-        for (index, addr) in config.listen.into_iter().enumerate() {
-            let listener = Listener::bind(index, addr)?;
-            local_addrs.push(listener.local_addr()?);
-            drivers[listen::home(index, config.threads)].listen(listener)?;
-        }
+        let local_addrs = bind(config.listen, &mut drivers, Driver::listen)?;
 
         // run을 runtime보다 먼저 만들어, 띄우기가 실패하면 runtime이 스레드를 모두 기다린 뒤에 이 스레드에서
         // factory를 버리게 한다.
@@ -92,8 +112,51 @@ impl<M: Send + 'static> Runtime<M> {
             threads: Vec::with_capacity(config.threads),
             local_addrs,
             cpus: vec![None; config.threads],
+            io: Io::Poll,
         };
         runtime.spawn(config.cpus.as_deref(), drivers, &run)?;
+        Ok(runtime)
+    }
+
+    /// 완료 방식 핸들러로 띄운다. `io`는 고른 길이다(지금은 [`Io::Poll`]뿐이다).
+    pub(crate) fn start_completion<H, F>(
+        config: Config,
+        io: Io,
+        factory: F,
+    ) -> io::Result<Runtime<M>>
+    where
+        H: completion::Handler<Message = M> + 'static,
+        F: Fn(&mut completion::Context<'_, M>) -> H + Send + Sync + 'static,
+    {
+        // 실패할 수 있는 준비(Poll, waker, 리슨 소켓)는 스레드를 띄우기 전에 여기서 모두 끝낸다.
+        let (seats, handle) = seats(config.threads)?;
+        let mut loops: Vec<Thread<M>> = seats
+            .into_iter()
+            .enumerate()
+            .map(|(thread, seat)| {
+                Thread::new(
+                    seat,
+                    handle.clone(),
+                    thread,
+                    config.event_capacity,
+                    config.balance == Balance::FewestSources,
+                )
+            })
+            .collect();
+        let local_addrs = bind(config.listen, &mut loops, Thread::listen)?;
+
+        // run을 runtime보다 먼저 만들어, 띄우기가 실패하면 runtime이 스레드를 모두 기다린 뒤에 이 스레드에서
+        // factory를 버리게 한다.
+        let run = Arc::new(move |thread: Thread<M>, cpu| thread.run(cpu, |cx| factory(cx)));
+        // 여기서부터 실패하면 runtime이 버려지면서 이미 띄운 스레드를 멈추고 기다린다.
+        let mut runtime = Runtime {
+            handle,
+            threads: Vec::with_capacity(config.threads),
+            local_addrs,
+            cpus: vec![None; config.threads],
+            io,
+        };
+        runtime.spawn(config.cpus.as_deref(), loops, &run)?;
         Ok(runtime)
     }
 
@@ -192,6 +255,12 @@ impl<M> Runtime<M> {
         &self.cpus
     }
 
+    /// 이 런타임이 도는 길. [`Builder::start`](crate::Builder::start)로 띄운 준비 방식 런타임은 언제나
+    /// [`Io::Poll`]이다.
+    pub fn io(&self) -> Io {
+        self.io
+    }
+
     /// 모든 스레드에 멈추라고 알린다. [`Handle::stop`]과 같다. 끝나기를 기다리려면 이어서
     /// [`join`](Runtime::join)을 부른다.
     pub fn stop(&self) {
@@ -241,6 +310,7 @@ impl<M> fmt::Debug for Runtime<M> {
             .field("handle", &self.handle)
             .field("local_addrs", &self.local_addrs)
             .field("cpus", &self.cpus)
+            .field("io", &self.io)
             .finish_non_exhaustive()
     }
 }

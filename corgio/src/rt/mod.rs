@@ -97,7 +97,6 @@ mod budget;
 mod executor;
 mod group;
 mod net;
-mod slab;
 pub mod sync;
 mod task;
 #[cfg(test)]

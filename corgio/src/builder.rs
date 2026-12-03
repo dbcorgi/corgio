@@ -1,5 +1,6 @@
 //! 런타임의 설정.
 
+use crate::completion;
 use crate::handler::{Context, Handler};
 use crate::runtime::{Config, Runtime};
 use crate::topology;
@@ -101,6 +102,22 @@ pub enum Balance {
     FewestSources,
 }
 
+/// 완료 방식 런타임([`Builder::start_completion`])이 I/O를 하는 길. [`Builder::io`]로 고르고, 고른 길은
+/// [`Runtime::io`]로 안다.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Io {
+    /// 쓸 수 있는 가장 좋은 길을 고른다. 기본값. 지금은 언제나 [`Io::Poll`]을 고르고, 표준 오류에 아무것도
+    /// 남기지 않는다(고를 것이 하나뿐이다).
+    #[default]
+    Auto,
+    /// io_uring 길. 이 빌드에는 없으므로 [`Builder::start_completion`]이
+    /// [`Unsupported`](io::ErrorKind::Unsupported) 오류를 돌려준다.
+    Uring,
+    /// `mio`(Linux는 epoll, macOS는 kqueue, Windows는 IOCP) 위에서 런타임이 소켓을 대신 읽고 쓰는 길.
+    Poll,
+}
+
 /// 런타임의 설정을 모아 [`start`](Builder::start)로 런타임을 띄운다.
 #[derive(Clone, Debug)]
 pub struct Builder {
@@ -110,11 +127,13 @@ pub struct Builder {
     listen: Vec<SocketAddr>,
     placement: Placement,
     balance: Balance,
+    io: Io,
 }
 
 impl Builder {
     /// 기본 설정: 스레드 수는 [`std::thread::available_parallelism`], 이벤트 버퍼는 1024개,
-    /// 차례 예산은 64 KiB, 리슨 소켓은 없음, CPU에 고정하지 않음, 연결은 스레드에 돌아가며 맡김.
+    /// 차례 예산은 64 KiB, 리슨 소켓은 없음, CPU에 고정하지 않음, 연결은 스레드에 돌아가며 맡김, 완료 방식의
+    /// 길은 [`Io::Auto`].
     pub fn new() -> Builder {
         Builder {
             threads: None,
@@ -123,6 +142,7 @@ impl Builder {
             listen: Vec::new(),
             placement: Placement::Unpinned,
             balance: Balance::RoundRobin,
+            io: Io::Auto,
         }
     }
 
@@ -171,6 +191,13 @@ impl Builder {
         self
     }
 
+    /// 완료 방식 런타임이 I/O를 하는 길. 기본값은 [`Io::Auto`]다. [`start`](Builder::start)는 이 값을 보지
+    /// 않는다.
+    pub fn io(mut self, io: Io) -> Builder {
+        self.io = io;
+        self
+    }
+
     /// 스레드를 띄워 런타임을 시작한다.
     ///
     /// `factory`는 스레드마다 그 스레드에서 한 번씩 불려 그 스레드의 핸들러를 만든다. 그래서 핸들러는
@@ -193,6 +220,43 @@ impl Builder {
         H: Handler + 'static,
         F: Fn(&mut Context<'_, H::Message>) -> H + Send + Sync + 'static,
     {
+        let (config, unread) = self.config()?;
+        let runtime = Runtime::start(config, factory)?;
+        report_unread(unread);
+        Ok(runtime)
+    }
+
+    /// 완료 방식 핸들러([`completion::Handler`])로 스레드를 띄워 런타임을 시작한다. 설정과 `factory`의 뜻은
+    /// [`start`](Builder::start)와 같다. 차례 예산은 쓰지 않는다.
+    ///
+    /// 길은 [`io`](Builder::io)로 정한다. [`Io::Auto`]와 [`Io::Poll`]은 poll 길로 돈다.
+    ///
+    /// # Errors
+    ///
+    /// [`start`](Builder::start)와 같다. 더해서 [`Io::Uring`]을 고르면 이 빌드에 io_uring 길이 없으므로
+    /// [`Unsupported`](io::ErrorKind::Unsupported)를 돌려준다.
+    pub fn start_completion<H, F>(self, factory: F) -> io::Result<Runtime<H::Message>>
+    where
+        H: completion::Handler + 'static,
+        F: Fn(&mut completion::Context<'_, H::Message>) -> H + Send + Sync + 'static,
+    {
+        let io =
+            match self.io {
+                Io::Auto | Io::Poll => Io::Poll,
+                Io::Uring => return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "io_uring is not available in this build (Linux with the uring feature only)",
+                )),
+            };
+        let (config, unread) = self.config()?;
+        let runtime = Runtime::start_completion(config, io, factory)?;
+        report_unread(unread);
+        Ok(runtime)
+    }
+
+    // 설정을 검사해 런타임을 띄울 설정으로 바꾼다. 자동 배치에서 CPU 배치를 읽지 못했으면 그 원인도
+    // 돌려준다(오류가 아니다).
+    fn config(self) -> io::Result<(Config, Option<io::Error>)> {
         // 자동 배치에서 CPU 배치를 읽지 못한 원인.
         let mut unread = None;
         let (threads, cpus) = match self.placement {
@@ -237,11 +301,14 @@ impl Builder {
             cpus,
             balance: self.balance,
         };
-        let runtime = Runtime::start(config, factory)?;
-        if let Some(error) = unread {
-            eprintln!("corgio: threads are not pinned: cannot read the CPU topology ({error})");
-        }
-        Ok(runtime)
+        Ok((config, unread))
+    }
+}
+
+// 자동 배치에서 CPU 배치를 읽지 못했으면 표준 오류에 한 줄을 찍는다.
+fn report_unread(unread: Option<io::Error>) {
+    if let Some(error) = unread {
+        eprintln!("corgio: threads are not pinned: cannot read the CPU topology ({error})");
     }
 }
 

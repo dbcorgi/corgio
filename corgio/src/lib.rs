@@ -16,6 +16,9 @@
 //! - `tls12`, `logging`: TLS 1.2와 `rustls`의 로그를 켠다. TLS 모듈을 켜지는 않는다.
 //! - `tls`: 백엔드 없이 `tls` 모듈만 켠다. 백엔드는 프로그램이 정해 둔다(`tls` 모듈 문서).
 //!
+//! 완료(completion) 방식 핸들러는 [`completion`] 모듈에 있고 [`Builder::start_completion`]으로 띄운다. 준비
+//! 방식을 지우기 전까지만 따로 두는 임시 모듈이다.
+//!
 //! # 모델
 //!
 //! - 스레드 N개를 시작할 때 모두 만들고, 도는 동안 늘리거나 줄이지 않는다.
@@ -136,6 +139,7 @@ compile_error!("corgio supports Unix (epoll, kqueue) and Windows (IOCP) only");
 
 mod affinity;
 mod builder;
+pub mod completion;
 mod driver;
 mod handle;
 mod handler;
@@ -147,13 +151,14 @@ mod raw;
 pub mod rt;
 mod runtime;
 mod shares;
+mod slab;
 mod sources;
 mod timers;
 #[cfg(feature = "tls")]
 pub mod tls;
 mod topology;
 
-pub use builder::{Balance, Builder, Numa, Placement};
+pub use builder::{Balance, Builder, Io, Numa, Placement};
 pub use handle::{Handle, SendError};
 pub use handler::{Context, Handler};
 pub use interest::Interest;
