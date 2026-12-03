@@ -17,9 +17,16 @@
 //! 취소된 요청의 오류는 OS의 `ECANCELED`(Windows에서는 `ERROR_OPERATION_ABORTED`)이고, 버퍼가 모자라 끝난
 //! 받기의 오류는 `ENOBUFS`(Windows에서는 `WSAENOBUFS`)다. [`std::io::Error::raw_os_error`]로 견준다. 닫았거나
 //! 떼어 낸 [`Sock`]으로 한 요청은 패닉하지 않고 [`NotFound`](std::io::ErrorKind::NotFound)로 끝난다.
+//!
+//! **그룹과 몫.** 스레드가 맡은 소켓을 그룹([`crate::Group`])으로 묶고, 받는 바이트를 그룹의 몫(1부터
+//! [`crate::MAX_SHARE`]까지, 기본 그룹은 처음에 [`crate::DEFAULT_SHARE`])대로 나눌 수 있다. 준비 방식과 달리
+//! 나누는 것은 핸들러 호출 시간이 아니라 받은 바이트이고, 받기가 걸린 소켓이 있는 그룹이 둘 이상일 때만
+//! 나눈다. 그런 그룹이 하나 이하인 스레드는 그룹이 없는 것과 같은 길로 돈다. 자세한 약속은 [`Context`]의
+//! 「그룹과 몫」에 있다.
 
 mod buf;
 mod context;
+mod flows;
 pub(crate) mod poll;
 
 pub use buf::{Buf, Buffers};

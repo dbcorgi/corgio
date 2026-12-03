@@ -6,11 +6,18 @@
 //! (`crate::Handler::ready`의 「막힌 쪽은 다시 해 보지 않는다」) 때문에 이 규칙을 런타임이 지킨다.
 //!
 //! 요청이 그 자리에서 끝나더라도 완료는 줄에 넣기만 하고, 루프가 요청 메서드가 돌아간 뒤에 전한다.
+//!
+//! 소켓마다 그룹이 하나 있고(처음에는 기본 그룹), 받기가 걸린 동안 그 소켓은 그룹의 흐름 하나다
+//! (`completion::flows`). 받기를 끄는 곳은 [`Entry::take_recv`] 하나뿐이고, 흐름은 거기서만 뺀다. 흐름 있는
+//! 그룹이 하나 이하이면 읽을 줄의 소켓마다 버퍼 하나씩 읽고, 둘 이상이면 읽을 줄을 그룹 큐에 넣어 몫대로
+//! 꺼내 읽는다([`Socks::read_round`]).
 
 use crate::completion::buf::{Buf, BUF_SIZE};
 use crate::completion::context::Completion;
+use crate::completion::flows::{Flows, G};
 use crate::completion::poll::pool::Pool;
 use crate::completion::{canceled, no_buffers, not_found, Sock};
+use crate::shares::Group;
 use crate::slab::Slab;
 use mio::event::Event;
 use mio::net::TcpStream;
@@ -48,10 +55,11 @@ struct Sending {
 
 struct Entry {
     stream: TcpStream,
+    group: Group,
     readable: bool,
     writable: bool,
     read_closed: bool,
-    // 이번 바퀴에 읽을 소켓 줄에 들어 있다.
+    // 읽을 소켓 줄(`reads`)이나 그룹 큐에 들어 있다. 둘 가운데 한 곳에 한 번만 든다.
     queued: bool,
     // 맺기를 기다리는 connect의 토큰.
     connect: Option<u64>,
@@ -59,13 +67,23 @@ struct Entry {
     send: Option<Sending>,
 }
 
+impl Entry {
+    // 걸린 받기를 끈다. 받기를 끄는 곳은 여기뿐이고, 걸려 있었으면 그 그룹의 흐름을 뺀다.
+    fn take_recv(&mut self, flows: &mut Flows) -> Option<Recv> {
+        let recv = self.recv.take()?;
+        flows.end(self.group);
+        Some(recv)
+    }
+}
+
 pub(crate) struct Socks {
     registry: Registry,
     table: Slab<Entry>,
     pool: Rc<Pool>,
+    flows: Flows,
     // 전할 완료. 넣은 순서대로 전한다.
     finished: VecDeque<Finished>,
-    // 이번 바퀴에 버퍼 하나씩 읽을 소켓.
+    // 이번 바퀴에 읽을 소켓. 몫을 나누는 바퀴에서는 바퀴 처음에 그룹 큐로 옮긴다.
     reads: Vec<Sock>,
     // 이번 바퀴에 읽는 중인 줄. `reads`와 바꿔 쓰고 비워 두어, 바퀴마다 할당하지 않는다.
     reading: Vec<Sock>,
@@ -79,6 +97,7 @@ impl Socks {
             registry,
             table: Slab::new(),
             pool,
+            flows: Flows::new(),
             finished: VecDeque::new(),
             reads: Vec::new(),
             reading: Vec::new(),
@@ -86,9 +105,10 @@ impl Socks {
         }
     }
 
-    /// 기다리지 않고 다음 바퀴를 돌아야 하는가: 전할 완료나 읽을 소켓이 남았거나 차례를 요청했다.
+    /// 기다리지 않고 다음 바퀴를 돌아야 하는가: 전할 완료나 읽을 소켓(읽을 줄이나 그룹 큐)이 남았거나 차례를
+    /// 요청했다.
     pub(crate) fn busy(&self) -> bool {
-        self.turn || !self.finished.is_empty() || !self.reads.is_empty()
+        self.turn || !self.finished.is_empty() || !self.reads.is_empty() || self.flows.queued() > 0
     }
 
     pub(crate) fn request_turn(&mut self) {
@@ -120,10 +140,12 @@ impl Socks {
         Some(finished)
     }
 
-    // 소켓을 표에 넣고 읽기·쓰기 에지로 등록한다. `ready`면 읽기와 쓰기를 처음부터 해 볼 만한 것으로 친다.
+    // 소켓을 표에 넣고 읽기·쓰기 에지로 등록하고 기본 그룹에 넣는다. `ready`면 읽기와 쓰기를 처음부터 해 볼
+    // 만한 것으로 친다.
     fn insert(&mut self, stream: TcpStream, ready: bool, connect: Option<u64>) -> io::Result<Sock> {
         let key = self.table.insert(Entry {
             stream,
+            group: Group::default(),
             readable: ready,
             writable: ready,
             read_closed: false,
@@ -143,6 +165,9 @@ impl Socks {
             self.table.remove(key);
             return Err(error);
         }
+        self.flows
+            .join(Group::default())
+            .expect("the default group is alive");
         Ok(sock)
     }
 
@@ -182,11 +207,44 @@ impl Socks {
             return (Err(busy), false);
         }
         let mut entry = self.table.remove(sock.key()).expect("live socket");
+        self.flows.leave(entry.group);
         let detached = self
             .registry
             .deregister(&mut entry.stream)
             .map(|()| entry.stream.into());
         (detached, true)
+    }
+
+    /// 몫이 `share`인 그룹을 만든다.
+    pub(crate) fn create_group(&mut self, share: u32) -> io::Result<Group> {
+        self.flows.create(share)
+    }
+
+    pub(crate) fn set_share(&mut self, group: Group, share: u32) -> io::Result<()> {
+        self.flows.set_share(group, share)
+    }
+
+    pub(crate) fn remove_group(&mut self, group: Group) -> io::Result<()> {
+        self.flows.remove(group)
+    }
+
+    /// 소켓을 `group`으로 옮긴다. 받기가 걸려 있거나 읽을 줄·그룹 큐에 남아 있으면 그 그룹의 흐름 수와 큐가
+    /// 어긋나므로 `ResourceBusy`다.
+    pub(crate) fn set_group(&mut self, sock: Sock, group: Group) -> io::Result<()> {
+        let entry = self.table.get_mut(sock.key()).ok_or_else(not_found)?;
+        if entry.group == group {
+            return Ok(());
+        }
+        if entry.recv.is_some() || entry.queued {
+            return Err(io::Error::new(
+                ErrorKind::ResourceBusy,
+                "socket has a pending receive or is waiting to be read",
+            ));
+        }
+        self.flows.join(group)?;
+        self.flows.leave(entry.group);
+        entry.group = group;
+        Ok(())
     }
 
     pub(crate) fn recv(&mut self, sock: Sock, token: u64, once: bool) {
@@ -198,6 +256,7 @@ impl Socks {
             "a receive is already pending on this socket"
         );
         entry.recv = Some(Recv { token, once });
+        self.flows.start(entry.group);
         if entry.readable && !entry.queued {
             entry.queued = true;
             self.reads.push(sock);
@@ -208,7 +267,7 @@ impl Socks {
         let Some(entry) = self.table.get_mut(sock.key()) else {
             return self.push(token, Completion::Done(Err(not_found())));
         };
-        match entry.recv.take() {
+        match entry.take_recv(&mut self.flows) {
             Some(recv) => {
                 self.push(recv.token, Completion::Recv(Err(canceled()), false));
                 self.push(token, Completion::Done(Ok(())));
@@ -260,9 +319,10 @@ impl Socks {
             self.push(token, Completion::Done(Err(not_found())));
             return false;
         };
-        if let Some(recv) = entry.recv.take() {
+        if let Some(recv) = entry.take_recv(&mut self.flows) {
             self.push(recv.token, Completion::Recv(Err(canceled()), false));
         }
+        self.flows.leave(entry.group);
         if let Some(send) = entry.send.take() {
             // 결과를 이미 줄에 넣은 보내기는 그 완료가 마지막 완료다.
             if !send.finished {
@@ -383,9 +443,22 @@ impl Socks {
         });
     }
 
-    /// 읽을 줄의 소켓마다 버퍼 하나씩 읽는다. 받기가 이어지고 아직 읽어 볼 만한 소켓은 다음 바퀴의 줄에 다시
-    /// 넣는다.
+    /// 이번 바퀴의 받기. 흐름 있는 그룹이 하나 이하이면 읽을 줄의 소켓마다 버퍼 하나씩 읽고, 둘 이상이면
+    /// 몫대로 나눠 읽는다([`share_round`](Socks::share_round)). 받기가 이어지고 아직 읽어 볼 만한 소켓은 다음
+    /// 바퀴의 줄에 다시 넣는다.
+    ///
+    /// 나누다가 나누지 않게 됐는데 그룹 큐에 소켓이 남아 있으면, 매기지 않고 모두 꺼내 읽을 줄 앞에 둔다.
+    /// 걸린 받기는 그대로 둔다.
     pub(crate) fn read_round(&mut self) {
+        if self.flows.shared() {
+            return self.share_round();
+        }
+        if self.flows.queued() > 0 {
+            let mut front = Vec::with_capacity(self.flows.queued() + self.reads.len());
+            self.flows.drain(&mut front);
+            front.append(&mut self.reads);
+            self.reads = front;
+        }
         std::mem::swap(&mut self.reads, &mut self.reading);
         // 도는 동안 `queue_read`가 `self.reads`에 넣으므로 줄을 잠시 꺼내 둔다. 빈 `Vec`는 할당하지 않는다.
         let mut reading = std::mem::take(&mut self.reading);
@@ -397,64 +470,110 @@ impl Socks {
             if entry.recv.is_none() || !entry.readable {
                 continue;
             }
-            self.read_one(sock);
+            self.read_one(sock, BUF_SIZE);
             self.queue_read(sock);
         }
         reading.clear();
         self.reading = reading;
     }
 
-    // 버퍼 하나만큼 읽는다.
-    fn read_one(&mut self, sock: Sock) {
+    // 몫을 나누는 바퀴. 읽을 줄의 소켓을 그 그룹 큐에 넣고, 이번 바퀴에 내줄 바이트(`flows::R`)가 남은 동안
+    // 몫대로 하나씩 꺼내 `G`바이트까지 읽어 읽은 바이트를 그 그룹에 매긴다. 다 읽은 소켓은 이번 바퀴의 그룹
+    // 큐가 아니라 다음 바퀴의 읽을 줄에 넣으므로, 바퀴는 처음에 큐에 있던 것까지만 돈다. 큐에 남은 소켓은 다음
+    // 바퀴에 먼저 나온다.
+    fn share_round(&mut self) {
+        for &sock in &self.reads {
+            let Some(entry) = self.table.get_mut(sock.key()) else {
+                continue;
+            };
+            if entry.recv.is_none() || !entry.readable {
+                entry.queued = false;
+                continue;
+            }
+            // `queued`는 그대로 둔다. 이제 그룹 큐에 들어 있다.
+            self.flows.push(entry.group, sock);
+        }
+        self.reads.clear();
+        #[cfg(test)]
+        let mut round = 0;
+        self.flows.begin_round();
+        while let Some(sock) = self.flows.next() {
+            #[cfg(test)]
+            super::run::SHARE_POPS.with(|pops| pops.set(pops.get() + 1));
+            let Some(entry) = self.table.get_mut(sock.key()) else {
+                continue;
+            };
+            entry.queued = false;
+            if entry.recv.is_none() || !entry.readable {
+                continue;
+            }
+            let read = self.read_one(sock, G.min(BUF_SIZE));
+            self.flows.charge(read);
+            #[cfg(test)]
+            {
+                round += read;
+            }
+            self.queue_read(sock);
+        }
+        #[cfg(test)]
+        super::run::ROUND_BYTES_MAX.with(|max| max.set(max.get().max(round)));
+    }
+
+    // `limit`바이트(버퍼 하나 이하)까지 읽고 읽은 바이트 수를 돌려준다. 받은 것이 없으면(막혔다, EOF, 오류,
+    // 버퍼가 없다) 0이다.
+    fn read_one(&mut self, sock: Sock, limit: usize) -> usize {
         let Some(bid) = self.pool.take() else {
             // 읽어 볼 만하다는 표시는 그대로 둔다. 버퍼가 돌아온 뒤 다시 걸면 곧바로 읽는다.
             let entry = self.table.get_mut(sock.key()).expect("live socket");
-            let recv = entry.recv.take().expect("pending receive");
-            return self.push(recv.token, Completion::Recv(Err(no_buffers()), false));
+            let recv = entry.take_recv(&mut self.flows).expect("pending receive");
+            self.push(recv.token, Completion::Recv(Err(no_buffers()), false));
+            return 0;
         };
         let entry = self.table.get_mut(sock.key()).expect("live socket");
         let read = {
             let mut storage = self.pool.storage(bid).borrow_mut();
-            (&entry.stream).read(&mut storage[..])
+            (&entry.stream).read(&mut storage[..limit])
         };
-        let completion = match read {
+        let (completion, read) = match read {
             Ok(0) => {
                 self.pool.give(bid);
-                let recv = entry.recv.take().expect("pending receive");
-                Some((recv.token, Completion::Recv(Ok(None), false)))
+                let recv = entry.take_recv(&mut self.flows).expect("pending receive");
+                (Some((recv.token, Completion::Recv(Ok(None), false))), 0)
             }
             Ok(n) => {
                 // 짧게 읽었으면 소켓이 비었다. 다만 상대가 보내기를 끝냈으면 다음 읽기가 EOF를 알려야 하므로
                 // 표시를 남긴다. Windows에서는 `WouldBlock`을 받아야 `mio`가 이벤트를 다시 켜므로, 짧게
                 // 읽어도 표시를 남기고 다음 읽기의 `WouldBlock`에서 내린다.
-                if n < BUF_SIZE && !entry.read_closed && !cfg!(windows) {
+                if n < limit && !entry.read_closed && !cfg!(windows) {
                     entry.readable = false;
                 }
                 let recv = entry.recv.as_ref().expect("pending receive");
-                let token = recv.token;
-                let more = !recv.once;
+                let (token, more) = (recv.token, !recv.once);
                 if !more {
-                    entry.recv = None;
+                    entry.take_recv(&mut self.flows);
                 }
-                Some((token, Completion::Recv(Ok(Some(Buf::new(bid, n))), more)))
+                let buf = Buf::new(bid, n);
+                (Some((token, Completion::Recv(Ok(Some(buf)), more))), n)
             }
             Err(error) => {
                 self.pool.give(bid);
-                match error.kind() {
+                let completion = match error.kind() {
                     ErrorKind::WouldBlock => {
                         entry.readable = false;
                         None
                     }
                     ErrorKind::Interrupted => None,
                     _ => {
-                        let recv = entry.recv.take().expect("pending receive");
+                        let recv = entry.take_recv(&mut self.flows).expect("pending receive");
                         Some((recv.token, Completion::Recv(Err(error), false)))
                     }
-                }
+                };
+                (completion, 0)
             }
         };
         if let Some((token, completion)) = completion {
             self.push(token, completion);
         }
+        read
     }
 }

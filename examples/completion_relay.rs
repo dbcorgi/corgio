@@ -2,11 +2,16 @@
 //! 프로토콜은 해석하지 않고, 클라이언트와 대상 서버 사이에서 바이트만 양쪽으로 옮긴다.
 //!
 //! ```sh
-//! completion_relay -pair LISTEN=TARGET [-pair ...] -threads N [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats]
+//! completion_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats]
 //!                  [-cpus LIST | -auto fill|interleave] [-balance fewest]
 //! ```
 //!
-//! `redis_relay`와 같은 뜻의 인자를 받는다. TLS와 `-pair`의 `@SHARE`(그룹 몫)는 아직 없다.
+//! `redis_relay`와 같은 뜻의 인자를 받는다. TLS는 아직 없다.
+//!
+//! `-pair` 하나(대상 하나)가 스레드마다 그룹 하나다. 연결의 두 소켓은 받기를 걸기 전에 그 연결이 들어온
+//! `-pair`의 그룹에 넣는다. 그래서 한 스레드가 여러 대상의 연결을 맡으면, 받는 바이트가 `@SHARE`로 준
+//! 몫(1~`MAX_SHARE`, 주지 않으면 `DEFAULT_SHARE`)에 비례해 나뉜다(`corgio::completion::Context`의 「그룹과
+//! 몫」). 대상이 하나면 받기가 걸린 그룹이 그 `-pair`의 그룹 하나뿐이라 몫을 나누지 않는 길로 돈다.
 //!
 //! 연결 하나는 소켓 둘(클라이언트 쪽, 대상 쪽)과 방향 둘로 이뤄진다. `s`쪽 방향은 `socks[s]`에서 받아
 //! `socks[1 - s]`로 보낸다. 대상과 맺어지면 두 소켓에 연속 받기를 걸고, 받은 버퍼를 그대로 반대쪽에 보낸다.
@@ -28,7 +33,7 @@
 //! 자리를 새 연결이 다시 써도 세대가 달라 옛 완료가 새 연결로 가지 않는다.
 
 use corgio::completion::{Buf, Completion, Context, Handler, Sock};
-use corgio::{Balance, Builder, Numa, Placement, TimerId};
+use corgio::{Balance, Builder, Group, Numa, Placement, TimerId, DEFAULT_SHARE, MAX_SHARE};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -130,6 +135,8 @@ struct Slot {
 struct Relay {
     // 리슨 소켓 번호별 대상 주소.
     targets: Arc<[SocketAddr]>,
+    // 리슨 소켓 번호별로 이 스레드의 그룹.
+    groups: Vec<Group>,
     counters: Arc<[Counters]>,
     slots: Vec<Slot>,
     // 비어 있는 자리.
@@ -163,7 +170,13 @@ impl Relay {
         });
         let generation = self.slots[slot].generation;
         let target = self.targets[listener];
+        let group = self.groups[listener];
+        // 받기는 대상과 맺어진 뒤에 건다. 그 전에 두 소켓을 그룹에 넣는다.
+        cx.set_group(client, group)
+            .expect("a new socket moves before any receive");
         let backend = cx.connect(target, token(slot, generation, CONNECT, BACKEND));
+        // 그 자리에서 실패한 연결은 죽은 번호라 `NotFound`이고, 그 실패는 `Done(Err)`로 따로 온다.
+        let _ = cx.set_group(backend, group);
         let timer = cx.set_timer_after(self.connect_timeout, slot);
         self.slots[slot].conn = Some(Conn {
             pair: listener,
@@ -515,8 +528,8 @@ fn stats(counters: &[Counters]) -> ! {
 }
 
 struct Args {
-    // (듣는 주소, 대상 주소)
-    pairs: Vec<(String, String)>,
+    // (듣는 주소, 대상 주소, 몫)
+    pairs: Vec<(String, String, u32)>,
     threads: usize,
     connect_timeout: Duration,
     idle_timeout: Option<Duration>,
@@ -527,9 +540,10 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: completion_relay -pair LISTEN=TARGET [-pair ...] -threads N \
+        "usage: completion_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N \
          [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats] \
          [-cpus LIST | -auto fill|interleave] [-balance fewest]\n\
+         SHARE: share of the pair's group on every thread, 1..={MAX_SHARE} (default {DEFAULT_SHARE})\n\
          -stats: every second, per -pair in the order given, handler_ms = time the handler spent on \
          that pair's connections summed over all threads, handler_pct = its part of the total\n\
          -cpus: comma-separated CPU numbers (e.g. 0,1,2,3); thread i is pinned to the i-th CPU\n\
@@ -539,6 +553,23 @@ fn usage() -> ! {
          (default: threads in turn)"
     );
     std::process::exit(2)
+}
+
+// `-pair`의 값 `LISTEN=TARGET[@SHARE]`를 (듣는 주소, 대상 주소, 몫)으로 읽는다. 몫은 라이브러리가 받는
+// 범위여야 하고, 주지 않으면 기본 그룹의 처음 몫과 같다. 맞지 않으면 `None`이다.
+fn pair_arg(value: &str) -> Option<(String, String, u32)> {
+    let (pair, share) = match value.rsplit_once('@') {
+        Some((pair, share)) => (pair, share.parse().ok()),
+        None => (value, Some(DEFAULT_SHARE)),
+    };
+    match (pair.split_once('='), share) {
+        (Some((listen, target)), Some(share))
+            if !listen.is_empty() && !target.is_empty() && (1..=MAX_SHARE).contains(&share) =>
+        {
+            Some((listen.to_string(), target.to_string(), share))
+        }
+        _ => None,
+    }
 }
 
 fn parse() -> Args {
@@ -571,15 +602,7 @@ fn parse() -> Args {
         match arg.as_str() {
             "-pair" => {
                 let value = args.next().unwrap_or_else(|| usage());
-                // 그룹 몫(@SHARE)은 아직 받지 않는다.
-                match value.split_once('=') {
-                    Some((listen, target))
-                        if !listen.is_empty() && !target.is_empty() && !target.contains('@') =>
-                    {
-                        pairs.push((listen.to_string(), target.to_string()));
-                    }
-                    _ => usage(),
-                }
+                pairs.push(pair_arg(&value).unwrap_or_else(|| usage()));
             }
             "-threads" => threads = args.next().and_then(|s| s.parse().ok()).filter(|&n| n >= 1),
             "-connect-timeout-ms" => connect_timeout_ms = number(args.next()),
@@ -627,9 +650,11 @@ fn pinned(cpus: &[Option<usize>]) -> String {
         .join(",")
 }
 
-// 스레드 하나의 프록시를 만든다.
+// 스레드 하나의 프록시를 만든다. 대상(`-pair`)마다 몫이 `shares`인 그룹을 이 스레드에 만든다.
 fn relay(
+    cx: &mut Context<'_, ()>,
     targets: &Arc<[SocketAddr]>,
+    shares: &[u32],
     counters: &Arc<[Counters]>,
     connect_timeout: Duration,
     idle_timeout: Option<Duration>,
@@ -637,6 +662,11 @@ fn relay(
 ) -> Relay {
     Relay {
         targets: Arc::clone(targets),
+        // 몫은 인자를 읽을 때 범위를 확인했다.
+        groups: shares
+            .iter()
+            .map(|&share| cx.create_group(share).expect("share in range"))
+            .collect(),
         counters: Arc::clone(counters),
         slots: Vec::new(),
         free: Vec::new(),
@@ -654,9 +684,11 @@ fn main() -> io::Result<()> {
         .placement(args.placement.clone())
         .balance(args.balance);
     let mut targets = Vec::with_capacity(args.pairs.len());
-    for (listen, target) in &args.pairs {
+    let mut shares = Vec::with_capacity(args.pairs.len());
+    for (listen, target, share) in &args.pairs {
         builder = builder.listen(resolve(listen)?);
         targets.push(resolve(target)?);
+        shares.push(*share);
     }
     let targets: Arc<[SocketAddr]> = targets.into();
     let counters: Arc<[Counters]> = (0..args.threads)
@@ -664,16 +696,26 @@ fn main() -> io::Result<()> {
         .collect();
     let runtime = {
         let (targets, counters) = (Arc::clone(&targets), Arc::clone(&counters));
+        let shares = shares.clone();
         let (connect_timeout, idle_timeout, stats) =
             (args.connect_timeout, args.idle_timeout, args.stats);
-        builder.start_completion(move |_cx| {
-            relay(&targets, &counters, connect_timeout, idle_timeout, stats)
+        builder.start_completion(move |cx| {
+            relay(
+                cx,
+                &targets,
+                &shares,
+                &counters,
+                connect_timeout,
+                idle_timeout,
+                stats,
+            )
         })?
     };
-    for (addr, target) in runtime.local_addrs().iter().zip(targets.iter()) {
+    let pairs = targets.iter().zip(&shares);
+    for (addr, (target, share)) in runtime.local_addrs().iter().zip(pairs) {
         eprintln!(
-            "completion_relay threads={} listen={addr} target={target} connect_timeout={:?} \
-             idle_timeout={:?} io={:?} cpus={} balance={:?}",
+            "completion_relay threads={} listen={addr} target={target} share={share} \
+             connect_timeout={:?} idle_timeout={:?} io={:?} cpus={} balance={:?}",
             args.threads,
             args.connect_timeout,
             args.idle_timeout,
@@ -710,12 +752,22 @@ mod tests {
     }
 
     fn start_on(target: SocketAddr, threads: usize) -> corgio::Runtime<()> {
-        let targets: Arc<[SocketAddr]> = vec![target].into();
-        let counters: Arc<[Counters]> = (0..threads).map(|_| Counters::new(1)).collect();
-        Builder::new()
-            .threads(threads)
-            .listen("127.0.0.1:0".parse().unwrap())
-            .start_completion(move |_cx| relay(&targets, &counters, TIMEOUT, None, false))
+        start_pairs(&[(target, DEFAULT_SHARE)], threads)
+    }
+
+    // `-pair`마다 (대상, 몫)을 주어 띄운다. main이 만드는 것과 같고 `-stats`는 끈다.
+    fn start_pairs(pairs: &[(SocketAddr, u32)], threads: usize) -> corgio::Runtime<()> {
+        let targets: Arc<[SocketAddr]> = pairs.iter().map(|&(target, _)| target).collect();
+        let shares: Vec<u32> = pairs.iter().map(|&(_, share)| share).collect();
+        let counters: Arc<[Counters]> = (0..threads).map(|_| Counters::new(pairs.len())).collect();
+        let mut builder = Builder::new().threads(threads);
+        for _ in pairs {
+            builder = builder.listen("127.0.0.1:0".parse().unwrap());
+        }
+        builder
+            .start_completion(move |cx| {
+                relay(cx, &targets, &shares, &counters, TIMEOUT, None, false)
+            })
             .unwrap()
     }
 
@@ -934,6 +986,80 @@ mod tests {
         client.read_exact(&mut reply).unwrap();
         assert_eq!(&reply, b"done");
 
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+
+    // `-pair` 값의 `@SHARE`는 `redis_relay`와 같은 뜻이다: 없으면 `DEFAULT_SHARE`, 1~`MAX_SHARE`만 받는다.
+    #[test]
+    fn a_pair_takes_an_optional_share_in_range() {
+        let pair = |listen: &str, target: &str, share| {
+            Some((listen.to_string(), target.to_string(), share))
+        };
+        assert_eq!(pair_arg("a:1=b:2"), pair("a:1", "b:2", DEFAULT_SHARE));
+        assert_eq!(pair_arg("a:1=b:2@300"), pair("a:1", "b:2", 300));
+        assert_eq!(
+            pair_arg(&format!("a:1=b:2@{MAX_SHARE}")),
+            pair("a:1", "b:2", MAX_SHARE)
+        );
+        for refused in [
+            "a:1=b:2@0",
+            &format!("a:1=b:2@{}", MAX_SHARE + 1),
+            "a:1=b:2@x",
+            "a:1=b:2@",
+            "a:1=",
+            "=b:2@100",
+            "a:1",
+        ] {
+            assert_eq!(pair_arg(refused), None, "{refused}");
+        }
+    }
+
+    // 첫 바이트로 `tag`를 보내고 그 뒤로는 받은 것을 그대로 돌려보내는 대상. 연결마다 스레드 하나다.
+    fn tagged_backend(tag: u8) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(conn) = conn else { return };
+                thread::spawn(move || {
+                    let (mut reader, mut writer) = (&conn, &conn);
+                    let _ = writer.write_all(&[tag]);
+                    let _ = io::copy(&mut reader, &mut writer);
+                    let _ = conn.shutdown(std::net::Shutdown::Write);
+                });
+            }
+        });
+        addr
+    }
+
+    // `-pair` 둘을 몫을 달리해 한 스레드에 두고, 두 대상의 연결이 함께 바이트를 옮긴다. 두 그룹에 받기가
+    // 걸려 몫을 나누는 길로 돌아도 연결은 저마다 제 `-pair`의 대상에 닿고 바이트를 하나도 잃지 않는다.
+    // 연결은 `-pair`마다 하나다. 이 프로세스는 연결 하나에 fd 넷을 쓰고, 함께 도는 위 시험이 macOS의 기본 fd
+    // 한도(256) 가까이 쓴다.
+    #[test]
+    fn two_pairs_with_shares_reach_their_own_targets_and_keep_every_byte() {
+        const LEN: usize = 8 * 1024 * 1024;
+        let pairs = [(tagged_backend(b'a'), 100), (tagged_backend(b'b'), 300)];
+        let runtime = start_pairs(&pairs, 1);
+        let clients: Vec<_> = runtime
+            .local_addrs()
+            .iter()
+            .enumerate()
+            .map(|(at, &addr)| {
+                thread::spawn(move || {
+                    let stream = std::net::TcpStream::connect_timeout(&addr, TIMEOUT).unwrap();
+                    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+                    let mut tag = [0];
+                    (&stream).read_exact(&mut tag).unwrap();
+                    assert_eq!(tag[0], b"ab"[at], "pair {at} reached another target");
+                    round_trip(stream, at, LEN)
+                })
+            })
+            .collect();
+        for client in clients {
+            client.join().unwrap().unwrap();
+        }
         runtime.stop();
         runtime.join().unwrap();
     }

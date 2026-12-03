@@ -2,8 +2,9 @@
 //!
 //! 한 바퀴는 이렇다: Poll에서 이벤트 묶음을 받고(전할 완료, 읽을 소켓, 요청한 차례, 메시지, 수락할 연결이
 //! 남았으면 기다리지 않는다), 멈춤을 보고, 기한이 된 타이머를 울리고, 이벤트로 소켓의 표시를 올려 걸린 요청을
-//! 나아가게 하고, 리슨 소켓에서 수락하고, 메시지를 상한까지 꺼내고, 받기가 걸린 소켓마다 버퍼 하나씩 읽고,
-//! 완료를 상한까지 전한 뒤, 그 바퀴에 핸들러에 무엇이든 전했으면 `after_completions`를 부른다.
+//! 나아가게 하고, 리슨 소켓에서 수락하고, 메시지를 상한까지 꺼내고, 받기가 걸린 소켓을 읽고(소켓마다 버퍼
+//! 하나까지, 받기가 걸린 그룹이 둘 이상이면 몫대로), 완료를 상한까지 전한 뒤, 그 바퀴에 핸들러에 무엇이든
+//! 전했으면 `after_completions`를 부른다.
 //!
 //! 기다리기와 메시지 상한은 준비 방식 루프의 것(`driver::wait`, `driver::poll_timeout`, `INBOX_BATCH`)을 그대로
 //! 쓴다. 멈춤 표시는 Poll에서 돌아온 직후에만 본다.
@@ -30,6 +31,10 @@ const COMPLETION_BATCH: usize = 256;
 thread_local! {
     /// 이 스레드의 완료 poll 루프가 Poll에서 돌아온 횟수. 헛돌지 않는지 테스트가 본다.
     pub(crate) static POLL_WAKEUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 몫을 나누는 바퀴에서 그룹 큐가 소켓을 꺼낸 횟수. 나누지 않아야 할 때 나누지 않는지 테스트가 본다.
+    pub(crate) static SHARE_POPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// 몫을 나누는 바퀴 하나에 받은 바이트의 최댓값. 바퀴의 상한이 걸리는지 테스트가 본다.
+    pub(crate) static ROUND_BYTES_MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // 리슨 소켓의 토큰. 자리 번호 부분이 u32::MAX라 소켓 번호(`Sock`)와 겹치지 않고, 세대 부분이 이 스레드의 리슨
@@ -511,5 +516,377 @@ mod tests {
 
         runtime.stop();
         runtime.join().unwrap();
+    }
+}
+
+// 그룹과 받기 흐름: 흐름 있는 그룹이 하나 이하인 동안은 그룹 큐를 건드리지 않고, 받기가 끝나는 모든 길에서
+// 흐름이 꼭 한 번 빠지며, 몫을 나누는 바퀴는 상한을 넘게 받지 않는다.
+#[cfg(test)]
+mod group_tests {
+    use super::{ROUND_BYTES_MAX, SHARE_POPS};
+    use crate::completion::flows::{G, R};
+    use crate::completion::{Buf, Completion, Context, Handler, Sock};
+    use crate::{Builder, Group, Runtime, DEFAULT_SHARE};
+    use std::io::{self, Write};
+    use std::net::{Shutdown, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::mpsc::{self, Receiver, Sender};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const TIMEOUT: Duration = Duration::from_secs(10);
+    // A와 B의 받기 토큰.
+    const A: u64 = 1;
+    const B: u64 = 2;
+
+    type Work = dyn for<'a> FnOnce(&mut Grouped, &mut Context<'a, Job>) + Send;
+
+    struct Job(Box<Work>);
+
+    #[derive(Debug)]
+    enum Seen {
+        Accepted(Sock),
+        // (토큰, 받은 바이트 수나 EOF(`None`)나 오류, `more`)
+        Recv(u64, io::Result<Option<usize>>, bool),
+        Done(u64, io::Result<()>),
+    }
+
+    // 받은 연결을 알리기만 하는 핸들러. 받기와 그룹은 테스트가 메시지로 건다. 받은 버퍼는 곧바로 돌려준다.
+    struct Grouped {
+        seen: Sender<Seen>,
+        held: Vec<Buf>,
+    }
+
+    impl Handler for Grouped {
+        type Message = Job;
+
+        fn accepted(&mut self, _cx: &mut Context<'_, Job>, _listener: usize, sock: Sock) {
+            self.seen.send(Seen::Accepted(sock)).unwrap();
+        }
+
+        fn completed(&mut self, cx: &mut Context<'_, Job>, token: u64, completion: Completion) {
+            let seen = match completion {
+                Completion::Recv(result, more) => {
+                    let result = result.map(|buf| {
+                        buf.map(|buf| {
+                            let len = buf.len();
+                            cx.release(buf);
+                            len
+                        })
+                    });
+                    Seen::Recv(token, result, more)
+                }
+                Completion::Sent(_) => unreachable!("nothing is sent"),
+                Completion::Done(result) => Seen::Done(token, result),
+            };
+            // 테스트가 받는 쪽을 먼저 놓았으면(바퀴 상한 테스트의 끝) 버린다.
+            let _ = self.seen.send(seen);
+        }
+
+        fn message(&mut self, cx: &mut Context<'_, Job>, job: Job) {
+            (job.0)(self, cx);
+        }
+    }
+
+    struct Server {
+        runtime: Runtime<Job>,
+        seen: Receiver<Seen>,
+    }
+
+    impl Server {
+        fn start() -> Server {
+            let (seen, seen_rx) = mpsc::channel();
+            let runtime = Builder::new()
+                .threads(1)
+                .listen("127.0.0.1:0".parse().unwrap())
+                .start_completion(move |_cx| Grouped {
+                    seen: seen.clone(),
+                    held: Vec::new(),
+                })
+                .unwrap();
+            Server {
+                runtime,
+                seen: seen_rx,
+            }
+        }
+
+        fn call<T: Send + 'static>(
+            &self,
+            f: impl FnOnce(&mut Grouped, &mut Context<'_, Job>) -> T + Send + 'static,
+        ) -> T {
+            let (reply, answer) = mpsc::channel();
+            let job = Job(Box::new(move |g, cx| reply.send(f(g, cx)).unwrap()));
+            assert!(self.runtime.handle().send(0, job).is_ok());
+            answer.recv_timeout(TIMEOUT).unwrap()
+        }
+
+        fn next(&self) -> Seen {
+            self.seen.recv_timeout(TIMEOUT).unwrap()
+        }
+
+        // 연결하고, 런타임이 받은 그 소켓을 `group`에 넣는다.
+        fn accept(&self, group: Group) -> (TcpStream, Sock) {
+            let client = TcpStream::connect(self.runtime.local_addrs()[0]).unwrap();
+            client.set_write_timeout(Some(TIMEOUT)).unwrap();
+            let sock = match self.next() {
+                Seen::Accepted(sock) => sock,
+                other => panic!("expected an accepted connection, got {other:?}"),
+            };
+            self.call(move |_g, cx| cx.set_group(sock, group)).unwrap();
+            (client, sock)
+        }
+
+        // `token`의 받기로 `len`바이트를 다 받을 때까지 기다린다. 다른 것이 오면 실패한다.
+        fn receive(&self, token: u64, len: usize) {
+            let mut got = 0;
+            while got < len {
+                match self.next() {
+                    Seen::Recv(t, Ok(Some(n)), true) if t == token => got += n,
+                    other => panic!("expected bytes for {token}, got {other:?}"),
+                }
+            }
+            assert_eq!(got, len);
+        }
+
+        fn share_pops(&self) -> usize {
+            self.call(|_g, _cx| SHARE_POPS.get())
+        }
+
+        fn stop(self) {
+            self.runtime.stop();
+            self.runtime.join().unwrap();
+        }
+    }
+
+    // 이 테스트가 잡는 결함: 만든 그룹 수나 기본 그룹을 흐름 있는 그룹 수에 넣어, 대상 하나인 relay가 몫을
+    // 나누는 길로 감.
+    #[test]
+    fn one_group_with_receives_never_touches_the_group_queues() {
+        const LEN: usize = 4 * 1024 * 1024;
+        let server = Server::start();
+        let groups =
+            server.call(|_g, cx| [100, 200, 300].map(|share| cx.create_group(share).unwrap()));
+        let mut writers = Vec::new();
+        let accepted = [server.accept(groups[0]), server.accept(groups[0])];
+        for (token, (mut client, sock)) in accepted.into_iter().enumerate() {
+            server.call(move |_g, cx| cx.recv(sock, token as u64));
+            writers.push(thread::spawn(move || {
+                client.write_all(&vec![1; LEN]).unwrap();
+                client
+            }));
+        }
+        let mut got = [0; 2];
+        while got != [LEN; 2] {
+            match server.next() {
+                Seen::Recv(t, Ok(Some(n)), true) => got[t as usize] += n,
+                other => panic!("{other:?}"),
+            }
+        }
+        for writer in writers {
+            drop(writer.join().unwrap());
+        }
+        assert_eq!(server.share_pops(), 0);
+        server.stop();
+    }
+
+    // A만 받을 때 그룹 큐를 거치지 않는지(흐름 있는 그룹이 A 하나뿐인지) 본다.
+    fn alone(server: &Server, client: &mut TcpStream) {
+        let before = server.share_pops();
+        client.write_all(&[2; 256 * 1024]).unwrap();
+        server.receive(A, 256 * 1024);
+        assert_eq!(
+            server.share_pops(),
+            before,
+            "still dividing after B's receive ended"
+        );
+    }
+
+    // B에 받기가 걸린 동안 A가 받으면 그룹 큐를 거치는지(흐름 있는 그룹이 둘인지) 본다.
+    fn divided(server: &Server, client: &mut TcpStream) {
+        let before = server.share_pops();
+        client.write_all(&[3; 256 * 1024]).unwrap();
+        server.receive(A, 256 * 1024);
+        assert!(
+            server.share_pops() > before,
+            "not dividing with two groups receiving"
+        );
+    }
+
+    // B의 소켓을 닫고 같은 번호로 다시 닫는다. 둘째는 `NotFound`다. 받기가 끝난 소켓을 닫아도, 다시 닫아도
+    // 흐름은 다시 빠지지 않는다(두 번 빼면 런타임 스레드가 디버그 단언으로 멈춘다).
+    fn close_twice(server: &Server, sock: Sock) {
+        server.call(move |_g, cx| {
+            cx.close(sock, 10);
+            cx.close(sock, 11);
+        });
+        match server.next() {
+            Seen::Done(10, Ok(())) => {}
+            other => panic!("{other:?}"),
+        }
+        match server.next() {
+            Seen::Done(11, Err(error)) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn ended(seen: Seen) -> io::Result<Option<usize>> {
+        match seen {
+            Seen::Recv(B, result, false) => result,
+            other => panic!("expected B's receive to end, got {other:?}"),
+        }
+    }
+
+    // 이 테스트가 잡는 결함: 받기가 끝나는 어느 한 길에서 흐름을 빼지 않아 몫을 나누는 길에 영원히 남음, 같은
+    // 받기를 두 번 빼서 셈이 어긋남.
+    #[test]
+    fn every_way_a_receive_ends_takes_its_flow_away_once() {
+        let server = Server::start();
+        let [group_a, group_b] =
+            server.call(|_g, cx| [DEFAULT_SHARE; 2].map(|share| cx.create_group(share).unwrap()));
+        let (mut client_a, sock_a) = server.accept(group_a);
+        server.call(move |_g, cx| cx.recv(sock_a, A));
+        alone(&server, &mut client_a);
+
+        // EOF.
+        let (client, sock) = server.accept(group_b);
+        server.call(move |_g, cx| cx.recv(sock, B));
+        divided(&server, &mut client_a);
+        client.shutdown(Shutdown::Write).unwrap();
+        assert!(matches!(ended(server.next()), Ok(None)));
+        alone(&server, &mut client_a);
+        close_twice(&server, sock);
+
+        // 오류(리셋).
+        let (client, sock) = server.accept(group_b);
+        server.call(move |_g, cx| cx.recv(sock, B));
+        divided(&server, &mut client_a);
+        socket2::SockRef::from(&client)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+        assert!(ended(server.next()).is_err());
+        alone(&server, &mut client_a);
+        close_twice(&server, sock);
+
+        // 버퍼 부족.
+        let (mut client, sock) = server.accept(group_b);
+        server.call(move |_g, cx| cx.recv(sock, B));
+        divided(&server, &mut client_a);
+        server.call(|g, cx| {
+            while let Some(buf) = cx.alloc() {
+                g.held.push(buf);
+            }
+        });
+        client.write_all(b"x").unwrap();
+        let error = ended(server.next()).unwrap_err();
+        let no_buffers = crate::completion::no_buffers();
+        assert_eq!(error.raw_os_error(), no_buffers.raw_os_error(), "{error}");
+        server.call(|g, cx| {
+            for buf in g.held.drain(..) {
+                cx.release(buf);
+            }
+        });
+        alone(&server, &mut client_a);
+        close_twice(&server, sock);
+
+        // 한 번 받기의 끝.
+        let (mut client, sock) = server.accept(group_b);
+        server.call(move |_g, cx| cx.recv_once(sock, B));
+        divided(&server, &mut client_a);
+        client.write_all(b"y").unwrap();
+        assert!(matches!(ended(server.next()), Ok(Some(1))));
+        alone(&server, &mut client_a);
+        close_twice(&server, sock);
+
+        // 취소.
+        let (_client, sock) = server.accept(group_b);
+        server.call(move |_g, cx| cx.recv(sock, B));
+        divided(&server, &mut client_a);
+        server.call(move |_g, cx| cx.cancel_recv(sock, 20));
+        assert!(ended(server.next()).is_err());
+        assert!(matches!(server.next(), Seen::Done(20, Ok(()))));
+        alone(&server, &mut client_a);
+        close_twice(&server, sock);
+
+        // 받기가 걸린 채 닫기. 다시 닫으면 `NotFound`다.
+        let (_client, sock) = server.accept(group_b);
+        server.call(move |_g, cx| cx.recv(sock, B));
+        divided(&server, &mut client_a);
+        server.call(move |_g, cx| cx.close(sock, 30));
+        assert!(ended(server.next()).is_err());
+        assert!(matches!(server.next(), Seen::Done(30, Ok(()))));
+        alone(&server, &mut client_a);
+        server.call(move |_g, cx| cx.close(sock, 31));
+        assert!(matches!(server.next(), Seen::Done(31, Err(_))));
+
+        server.stop();
+    }
+
+    // 같은 몫의 그룹 둘을 두고, 그룹마다 `busy[i]`개의 쉬지 않고 쓰는 연결과 `idle[i]`개의 아무것도 보내지
+    // 않는 연결에 받기를 걸어 잠시 돌린다. 그동안 그룹 큐가 소켓을 꺼낸 수와 한 바퀴에 받은 바이트의 최댓값을
+    // 돌려준다.
+    fn busy_rounds(busy: [usize; 2], idle: [usize; 2]) -> (usize, usize) {
+        let server = Server::start();
+        let groups =
+            server.call(|_g, cx| [DEFAULT_SHARE; 2].map(|share| cx.create_group(share).unwrap()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut writers = Vec::new();
+        let mut silent = Vec::new();
+        let pouring = (0..2).flat_map(|at| vec![groups[at]; busy[at]]);
+        let pouring: Vec<_> = pouring.map(|group| server.accept(group)).collect();
+        for at in 0..2 {
+            for _ in 0..idle[at] {
+                let (client, sock) = server.accept(groups[at]);
+                server.call(move |_g, cx| cx.recv(sock, u64::MAX >> 16));
+                silent.push(client);
+            }
+        }
+        for (token, (mut client, sock)) in pouring.into_iter().enumerate() {
+            server.call(move |_g, cx| cx.recv(sock, token as u64));
+            let stop = Arc::clone(&stop);
+            writers.push(thread::spawn(move || {
+                let chunk = vec![4; G];
+                while !stop.load(Relaxed) && client.write_all(&chunk).is_ok() {}
+            }));
+        }
+        // 받은 완료를 비우며 잠시 돌린다.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while Instant::now() < deadline {
+            match server.seen.recv_timeout(Duration::from_millis(10)) {
+                Ok(Seen::Recv(_, Ok(Some(_)), true)) | Err(_) => {}
+                Ok(other) => panic!("{other:?}"),
+            }
+        }
+        let (pops, max) = server.call(|_g, _cx| (SHARE_POPS.get(), ROUND_BYTES_MAX.get()));
+        stop.store(true, Relaxed);
+        let Server { runtime, seen } = server;
+        drop(seen);
+        runtime.stop();
+        runtime.join().unwrap();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        (pops, max)
+    }
+
+    // 이 테스트가 잡는 결함: 몫을 나누는 바퀴에 상한이 실제 루프에서 걸리지 않음.
+    #[test]
+    fn a_dividing_round_receives_at_most_r_and_one_read() {
+        // 그룹마다 연결 8개. 모두 버퍼 하나씩 읽으면 한 바퀴가 R의 두 배다.
+        let (pops, max) = busy_rounds([8, 8], [0, 0]);
+        assert!(pops > 0, "never divided");
+        assert!(max <= R + G, "a round received {max} bytes");
+    }
+
+    // 이 테스트가 잡는 결함: 받기만 걸리고 받을 것이 없는 그룹의 몫만큼 한 바퀴의 바이트를 비워 둠.
+    #[test]
+    fn a_group_alone_with_data_gets_the_whole_round() {
+        // A의 연결 8개가 한 바퀴(R = 버퍼 8개)를 채운다. B에는 받기만 걸려 있다.
+        // 쓰는 스레드가 늦으면 어느 바퀴에서도 8개가 모두 꽉 차지 않을 수 있다. 그래서 R이 아니라
+        // B의 몫(R의 절반)을 비워 두는 결함이 넘지 못하는 값(R/2 + G)을 넘는지 본다.
+        let (pops, max) = busy_rounds([8, 0], [0, 1]);
+        assert!(pops > 0, "never divided");
+        assert!(max > R / 2 + G, "a round received only {max} bytes");
     }
 }

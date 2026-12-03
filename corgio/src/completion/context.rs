@@ -4,6 +4,7 @@ use crate::completion::buf::{Buf, Buffers};
 use crate::completion::poll::socks::Socks;
 use crate::completion::{check_token, Sock};
 use crate::handle::Handle;
+use crate::shares::Group;
 use crate::timers::{Owner, TimerId, Timers};
 use std::cell::{Ref, RefMut};
 use std::fmt;
@@ -107,6 +108,32 @@ pub(crate) enum Backend<'a> {
 /// # Panics
 ///
 /// 요청 메서드는 토큰이 [`MAX_TOKEN`](crate::completion::MAX_TOKEN)보다 크면 패닉한다.
+///
+/// # 그룹과 몫
+///
+/// 한 스레드가 맡은 소켓을 그룹([`Group`])으로 묶어, 받는 바이트를 그룹의 몫대로 나눌 수 있다
+/// ([`create_group`](Context::create_group), [`set_share`](Context::set_share),
+/// [`remove_group`](Context::remove_group), [`set_group`](Context::set_group)).
+///
+/// 1. **소켓과 그룹.** 소켓은 이 스레드의 표에 들 때([`Handler::accepted`]로 받은 연결, 그 자리에서 실패하지
+///    않은 [`connect`](Context::connect), [`attach`](Context::attach)) 기본 그룹([`Group::default`])에 들고,
+///    [`close`](Context::close)나 [`detach`](Context::detach)로 자리를 떠날 때 그 그룹에서 나간다. 받기를 걸기
+///    전에 [`set_group`](Context::set_group)으로 옮긴다.
+/// 2. **흐름.** 받기([`recv`](Context::recv), [`recv_once`](Context::recv_once))가 걸린 소켓은 그 받기가 끝날
+///    때까지(EOF, 오류, 버퍼 부족, 한 번 받기의 끝, 취소, 닫기) 그 그룹의 흐름 하나다. 흐름이 하나라도 있는
+///    그룹을 「흐름 있는 그룹」이라 한다. 기본 그룹도 같다. 만든 그룹 수는 상관없다.
+/// 3. **읽는 방식.** 흐름 있는 그룹이 하나 이하이면 몫을 보지 않고, 루프 한 바퀴에 받기가 걸린 소켓마다 버퍼
+///    하나씩 읽는다. 둘 이상이면 한 바퀴에 읽는 바이트를 512 KiB 남짓(마지막 받기 하나만큼 넘을 수 있다)까지
+///    두고, 그 바이트를 그룹의 몫대로 나눠 읽는다. 소켓 하나는 한 바퀴에 많아야 버퍼 하나를 읽는다. 이번
+///    바퀴에 읽지 못한 소켓은 다음 바퀴에 먼저 읽는다. 어느 방식이든 핸들러가 받는 완료의 모양은 같고, 방식이
+///    바뀐다고 걸린 연속 받기가 끝나지 않는다.
+/// 4. **나누는 것.** 받은 바이트다. 몫을 나누는 동안 읽을 것이 있는 그룹이 여럿이면 받는 바이트가 몫에
+///    비례하고, 하나뿐이면 그 그룹이 다 받는다. 쉬던 그룹은 몫을 모아 두지 못한다.
+///    다만 한 바퀴에 소켓 하나는 버퍼 하나(64 KiB)까지만 읽는다. 그래서 몫은 읽을 소켓이 한 바퀴의 상한을
+///    채울 만큼(512 KiB ÷ 64 KiB = 8개) 넘을 때 작동하고, 바쁜 소켓이 그 그룹 몫의 바이트를 채울 만큼 없는
+///    그룹은 몫보다 덜 받을 수 있다.
+/// 5. **나누지 않는 것.** 핸들러 호출에 걸린 시간은 재지 않는다. 바이트 하나에 드는 일이 무거운 그룹(TLS를
+///    쓴다)은 몫보다 CPU를 더 쓴다. 보내기, 타이머, 메시지, 수락은 몫과 상관없이 전해진다.
 pub struct Context<'a, M> {
     pub(crate) backend: Backend<'a>,
     pub(crate) buffers: &'a Buffers,
@@ -307,6 +334,55 @@ impl<M> Context<'_, M> {
         let sock = self.socks().attach(stream)?;
         self.add_source();
         Ok(sock)
+    }
+
+    /// 몫이 `share`인 그룹을 이 스레드에 만든다. 몫은 1부터 [`MAX_SHARE`](crate::MAX_SHARE)까지다. 그룹
+    /// 번호는 그것을 만든 스레드에서만 뜻이 있다. 나누는 것은 받은 바이트다([`Context`]의 「그룹과 몫」).
+    /// 한 바퀴에 소켓 하나는 버퍼 하나까지만 읽으므로, 바쁜 소켓이 적은 그룹은 몫보다 덜 받을 수 있다.
+    ///
+    /// # Errors
+    ///
+    /// 몫이 범위 밖이면 [`InvalidInput`](io::ErrorKind::InvalidInput)이고 그룹을 만들지 않는다.
+    pub fn create_group(&mut self, share: u32) -> io::Result<Group> {
+        self.socks().create_group(share)
+    }
+
+    /// 그룹의 몫을 바꾼다. 이 뒤에 매기는 바이트부터 새 몫으로 나눈다. 기본 그룹([`Group::default`])도 바꿀
+    /// 수 있다.
+    ///
+    /// # Errors
+    ///
+    /// 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound), 몫이 범위 밖이면
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput)이고 아무것도 바꾸지 않는다.
+    pub fn set_share(&mut self, group: Group, share: u32) -> io::Result<()> {
+        self.socks().set_share(group, share)
+    }
+
+    /// 그룹을 없앤다. 이 뒤 `group`은 죽은 번호다.
+    ///
+    /// # Errors
+    ///
+    /// 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound), 기본 그룹이면
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput), 그 그룹에 소켓이 남아 있으면
+    /// [`ResourceBusy`](io::ErrorKind::ResourceBusy)이고 아무것도 바꾸지 않는다. 소켓은
+    /// [`close`](Context::close)나 [`detach`](Context::detach)로 자리를 떠나거나
+    /// [`set_group`](Context::set_group)으로 옮겨야 그룹을 떠난다.
+    pub fn remove_group(&mut self, group: Group) -> io::Result<()> {
+        self.socks().remove_group(group)
+    }
+
+    /// 소켓을 `group`으로 옮긴다. 같은 그룹이면 아무 일도 하지 않는다. 소켓은 처음에 기본 그룹에 들어 있다.
+    /// 받기를 걸기 전에 부른다.
+    ///
+    /// # Errors
+    ///
+    /// 죽은 번호의 소켓이나 그룹이면 [`NotFound`](io::ErrorKind::NotFound), 그 소켓에 받기가 걸려 있거나 이번
+    /// 바퀴에 읽을 소켓으로 남아 있으면(받기를 취소한 바로 뒤일 수 있다)
+    /// [`ResourceBusy`](io::ErrorKind::ResourceBusy)이고 아무것도 바꾸지 않는다. 받기가 걸린 소켓을 옮기면
+    /// 그룹마다의 흐름 수가 어긋나고, 옛 그룹의 큐에 남은 소켓은 그 그룹을 없앨 때 버려지기 때문이다.
+    /// 받기가 걸린 소켓을 죽은 그룹으로 옮기려 하면 `ResourceBusy`다.
+    pub fn set_group(&mut self, sock: Sock, group: Group) -> io::Result<()> {
+        self.socks().set_group(sock, group)
     }
 
     /// `deadline`에 한 번 울릴 타이머를 이 스레드에 건다. 뜻과 보장은 준비 방식
