@@ -1,21 +1,12 @@
 //! 리슨 소켓: 연결을 수락해 스레드에 나눠 준다.
 
 use crate::handle::{Handle, Mail};
-use crate::handler::{Context, Handler};
-use crate::net::TcpStream;
-use crate::raw::RawSource;
-use crate::sources::Id;
-use crate::timers::{Owner, TimerId};
-use mio::net::TcpListener;
+use mio::net::{TcpListener, TcpStream};
 use mio::{Interest, Registry, Token};
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
-#[cfg(unix)]
-use std::os::fd::AsRawFd;
-#[cfg(windows)]
-use std::os::windows::io::AsRawSocket;
 use std::sync::atomic::Ordering;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 // 리슨 소켓이 한 차례에 수락하는 연결 수의 상한. 연결이 몰려와도 같은 스레드의 다른 일이 밀리지 않게 한다.
 pub(crate) const ACCEPT_BATCH: usize = 64;
@@ -183,13 +174,9 @@ fn is_per_connection(error: &io::Error) -> bool {
 /// 한 번 수락한 결과([`Listener::accept_one`]).
 pub(crate) enum Accept {
     /// 이 스레드가 맡을 연결.
-    Local(TcpStream, SocketAddr),
+    Local(TcpStream),
     /// `thread`번 스레드에 넘길 연결.
-    Remote {
-        thread: usize,
-        stream: TcpStream,
-        peer: SocketAddr,
-    },
+    Remote { thread: usize, stream: TcpStream },
     /// 수락할 연결이 더 없다(WouldBlock).
     Drained,
     /// 신호로 끊겼거나 연결 하나에 그치는 오류가 나서 그 연결을 건너뛰었다. 곧바로 다시 수락해도 된다.
@@ -202,8 +189,6 @@ pub(crate) struct Listener {
     // Builder::listen을 부른 순서.
     index: usize,
     inner: TcpListener,
-    // 수락에 실패한 뒤 걸어 둔 재시도 타이머. 이 타이머가 걸려 있는 동안에는 수락하지 않는다.
-    retry: Option<TimerId>,
 }
 
 impl Listener {
@@ -212,7 +197,6 @@ impl Listener {
         Ok(Listener {
             index,
             inner: TcpListener::bind(addr)?,
-            retry: None,
         })
     }
 
@@ -225,70 +209,9 @@ impl Listener {
         self.index
     }
 
-    #[cfg(unix)]
-    pub(crate) fn raw(&self) -> RawSource {
-        self.inner.as_raw_fd()
-    }
-
-    #[cfg(windows)]
-    pub(crate) fn raw(&self) -> RawSource {
-        self.inner.as_raw_socket()
-    }
-
-    pub(crate) fn register(&mut self, registry: &Registry, id: Id) -> io::Result<()> {
-        self.register_token(registry, id.token())
-    }
-
-    /// 리슨 소켓을 이 토큰의 읽기로 등록한다. 완료 방식 poll 길은 `Id`가 아닌 자기 토큰을 쓴다.
+    /// 리슨 소켓을 이 토큰의 읽기로 등록한다.
     pub(crate) fn register_token(&mut self, registry: &Registry, token: Token) -> io::Result<()> {
         registry.register(&mut self.inner, token, Interest::READABLE)
-    }
-
-    /// 리슨 소켓의 한 차례. 수락할 연결이 없을 때까지(WouldBlock) 수락하되, 상한만큼 수락했으면 다음 차례를
-    /// 요청하고 물러난다. 수락한 연결은 맡을 스레드를 정해, 이 스레드 것이면 바로 핸들러에 주고 아니면
-    /// 그 스레드의 메시지 큐에 넣는다. 소켓 수를 셀 때는 메시지 큐에 넣기 전에 그 스레드의 셈에 더해 두어,
-    /// 받는 스레드가 아직 꺼내지 않은 연결도 다음 연결을 고를 때 셈에 들게 한다.
-    ///
-    /// 연결 하나에 그치지 않는 오류가 나면 핸들러에 알리고, 재시도 타이머를 걸어 그때까지 수락을 쉰다.
-    /// 타이머가 울리면 이 리슨 소켓에 차례가 와서 다시 수락한다.
-    pub(crate) fn turn<H: Handler>(
-        &mut self,
-        id: Id,
-        handler: &mut H,
-        cx: &mut Context<'_, H::Message>,
-    ) {
-        // 쉬는 중에 온 준비 이벤트다. 대기열의 연결은 재시도 타이머가 울리면 수락한다.
-        if self
-            .retry
-            .is_some_and(|retry| cx.timers.owner(retry).is_some())
-        {
-            return;
-        }
-        for _ in 0..ACCEPT_BATCH {
-            match self.accept_one(cx.handle, cx.thread, cx.count_sources) {
-                Accept::Local(stream, peer) => deliver(handler, cx, self.index, stream, peer),
-                Accept::Remote {
-                    thread,
-                    stream,
-                    peer,
-                } => hand_over(
-                    cx.handle,
-                    cx.count_sources,
-                    thread,
-                    self.index,
-                    stream,
-                    peer,
-                ),
-                Accept::Drained => return,
-                Accept::Skipped => {}
-                Accept::Failed(error) => {
-                    let retry_at = Instant::now() + ACCEPT_RETRY_DELAY;
-                    self.retry = Some(cx.timers.set(Some(retry_at), Owner::Turn(id)));
-                    return handler.accept_error(cx, self.index, error);
-                }
-            }
-        }
-        cx.request_turn(id);
     }
 
     /// 연결을 하나 수락하고 맡을 스레드를 고른다. 런타임이 받은 연결의 순번으로 돌아가며 고르고(`assign`),
@@ -303,8 +226,7 @@ impl Listener {
         count_sources: bool,
     ) -> Accept {
         match self.inner.accept() {
-            Ok((stream, peer)) => {
-                let stream = TcpStream::from_mio(stream);
+            Ok((stream, _peer)) => {
                 let start = assign(handle.next_accepted(), handle.threads());
                 let chosen = if count_sources {
                     // 다른 스레드가 읽는 동안 바꾼 값은 그대로 받아들인다(값은 대략이다).
@@ -316,12 +238,11 @@ impl Listener {
                     start
                 };
                 if chosen == thread {
-                    Accept::Local(stream, peer)
+                    Accept::Local(stream)
                 } else {
                     Accept::Remote {
                         thread: chosen,
                         stream,
-                        peer,
                     }
                 }
             }
@@ -343,36 +264,13 @@ pub(crate) fn hand_over<M>(
     thread: usize,
     listener: usize,
     stream: TcpStream,
-    peer: SocketAddr,
 ) {
     if count_sources {
         handle.add_source(thread);
     }
-    let posted = handle.post(
-        thread,
-        Mail::Accepted {
-            listener,
-            stream,
-            peer,
-        },
-    );
+    let posted = handle.post(thread, Mail::Accepted { listener, stream });
     if posted.is_err() && count_sources {
         handle.remove_source(thread);
-    }
-}
-
-/// 받은 연결을 그것을 맡은 스레드의 핸들러에 준다. `mio`가 받은 연결은 처음부터 논블로킹이라
-/// 여기서는 `TCP_NODELAY`만 켠다.
-pub(crate) fn deliver<H: Handler>(
-    handler: &mut H,
-    cx: &mut Context<'_, H::Message>,
-    listener: usize,
-    stream: TcpStream,
-    peer: SocketAddr,
-) {
-    match stream.set_nodelay(true) {
-        Ok(()) => handler.accepted(cx, listener, stream, peer),
-        Err(error) => handler.accept_error(cx, listener, error),
     }
 }
 

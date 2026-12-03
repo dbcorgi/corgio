@@ -1,9 +1,7 @@
-//! 번호로 찾는 칸 배열. `rt`가 태스크와 타이머를, 완료 방식 poll 길이 소켓 표(`completion::Sock`)를 여기에
-//! 둔다.
+//! 번호로 찾는 칸 배열. poll 길이 소켓 표(`Sock`)를 여기에 둔다.
 //!
 //! 번호에는 자리 번호와 세대를 싣는다. 값을 꺼내면 그 자리의 세대가 올라가므로, 이미 꺼낸 값의 번호가
-//! 뒤늦게 와도(끝난 태스크의 waker, 다른 스레드에서 오는 중이던 깨움) 세대가 맞지 않아 아무것도 찾지
-//! 못한다. `corgio`의 `Id`와 같은 방식이다.
+//! 뒤늦게 와도(닫은 소켓의 번호) 세대가 맞지 않아 아무것도 찾지 못한다.
 
 // 번호 = 세대(위 32비트) | 자리 번호(아래 32비트).
 const _: () = assert!(usize::BITS == 64);
@@ -101,26 +99,6 @@ impl<T> Slab<T> {
         self.free.push(key.slot());
         Some(value)
     }
-
-    /// 들어 있는 값의 수.
-    #[cfg(all(test, feature = "rt"))]
-    pub(crate) fn len(&self) -> usize {
-        self.slots.len() - self.free.len()
-    }
-
-    /// 들어 있는 값을 모두 꺼낸다. 꺼낸 값의 번호는 모두 죽는다.
-    #[cfg(feature = "rt")]
-    pub(crate) fn drain(&mut self) -> Vec<T> {
-        let mut values = Vec::new();
-        for (at, slot) in self.slots.iter_mut().enumerate() {
-            if let Some(value) = slot.value.take() {
-                slot.generation = slot.generation.wrapping_add(1);
-                self.free.push(at);
-                values.push(value);
-            }
-        }
-        values
-    }
 }
 
 #[cfg(test)]
@@ -140,21 +118,5 @@ mod tests {
         assert_eq!(slab.remove(old), None);
         assert_eq!(slab.get_mut(new), Some(&mut 'b'));
         assert_eq!(Key::from_usize(new.as_usize()), new);
-    }
-
-    #[test]
-    #[cfg(feature = "rt")]
-    fn drained_keys_are_dead_and_their_slots_are_reused() {
-        let mut slab = Slab::new();
-        let a = slab.insert(1);
-        let b = slab.insert(2);
-        assert_ne!(a.slot(), b.slot());
-        assert_eq!(slab.drain(), [1, 2]);
-        assert_eq!(slab.get_mut(a), None);
-        assert_eq!(slab.get_mut(b), None);
-
-        let c = slab.insert(3);
-        assert!(c != a && c != b);
-        assert!(c.slot() <= 1);
     }
 }

@@ -4,11 +4,11 @@
 //! 않도록 이 파일에는 테스트를 하나만 둔다.
 
 // 유닉스에서만 한다. Windows에는 기다리는 스레드의 시스템 콜을 끊는 신호(EINTR)가 없다. 끊긴 poll을 다루는
-// 코드는 `src/driver.rs`의 테스트(`interrupted_poll_ends_the_wait_instead_of_repeating_it`)가 OS를 가리지
-// 않고 보고, 타이머가 제때 울리는지는 `tests/timer.rs`가 Windows에서도 본다.
+// 코드는 `src/poll/wait.rs`의 테스트(`interrupted_poll_ends_the_wait_instead_of_repeating_it`)가 OS를 가리지
+// 않고 보고, 타이머가 제때 울리는지는 `tests/runtime/timer.rs`가 Windows에서도 본다.
 #![cfg(unix)]
 
-use corgio::{Builder, Context, Handler, Id, Ready, TimerId};
+use corgio::{Builder, Completion, Context, Handler, Sock, TimerId};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::thread;
@@ -35,7 +35,10 @@ struct Alarm {
 impl Handler for Alarm {
     type Message = Duration;
 
-    fn ready(&mut self, _cx: &mut Context<'_, Duration>, _id: Id, _ready: Ready) {}
+    fn accepted(&mut self, _cx: &mut Context<'_, Duration>, _listener: usize, _sock: Sock) {}
+
+    fn completed(&mut self, _cx: &mut Context<'_, Duration>, _token: u64, _completion: Completion) {
+    }
 
     fn message(&mut self, cx: &mut Context<'_, Duration>, delay: Duration) {
         cx.set_timer_after(delay, 0);

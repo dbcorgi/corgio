@@ -1,18 +1,17 @@
-//! `corgio::tls`의 통합 테스트. 테스트 파일 하나가 한 가지 짝을 본다: 런타임의 서버와 블로킹
-//! 클라이언트(`server`), 런타임의 클라이언트와 블로킹 서버(`client`), 런타임끼리(`pair`), 평문에서
-//! TLS로 넘어가기와 TLS에서 빠져나오기(`midstream`), 이벤트가 다시 오지 않는 경우들(`interest`). `direct`는
-//! 런타임 없이 스트림을 직접 불러, 소켓이 막히거나 닫혔을 때 스트림이 돌려주는 값을 본다.
+//! TLS 스트림(`corgio::tls`) 통합 테스트. 런타임 쪽 스트림은 핸들러 [`common::Host`]가 돌리고, 상대는 런타임
+//! 밖의 블로킹 소켓과 `rustls::StreamOwned`다. 파일 하나가 한 가지를 본다: 주고받기(`exchange`), 받기 흐름과
+//! 버퍼(`flow`), 끝과 오류(`ending`), 시작(`start`).
 //!
-//! 인증서는 테스트할 때마다 새로 만든다. 블로킹 상대의 소켓에는 제한 시간이 걸려 있고 런타임의 결과는
-//! 제한 시간을 두고 기다리므로, 런타임이 답하지 않으면 테스트는 멈춰 서지 않고 실패한다.
+//! 옛 준비 방식 TLS 테스트에서 옮긴 것은 핸들러 [`peer::Peer`]가 돌린다: 핸드셰이크(`handshake`), 핸드셰이크와
+//! 맺어진 뒤 사이(`midstream`), 양쪽 모두 런타임(`pair`).
 
 mod common;
-mod dial;
-mod echo;
+mod peer;
 
-mod client;
-mod direct;
-mod interest;
+mod ending;
+mod exchange;
+mod flow;
+mod handshake;
 mod midstream;
 mod pair;
-mod server;
+mod start;

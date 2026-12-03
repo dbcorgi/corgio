@@ -1,11 +1,10 @@
 //! 스레드 밖에서 스레드로 들어가는 길: 스레드마다 하나인 메시지 큐와 waker, 그리고 멈춤 표시.
 
-use crate::net::TcpStream;
+use mio::net::TcpStream;
 use mio::Waker;
 use std::error::Error;
 use std::fmt;
 use std::io;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -13,11 +12,7 @@ use std::sync::Arc;
 /// 메시지 큐에 들어가는 것.
 pub(crate) enum Mail<M> {
     /// 리슨 소켓을 가진 스레드가 수락해서 이 스레드에 맡긴 연결. 아직 어느 Poll에도 등록된 적이 없다.
-    Accepted {
-        listener: usize,
-        stream: TcpStream,
-        peer: SocketAddr,
-    },
+    Accepted { listener: usize, stream: TcpStream },
     /// [`Handle::send`]로 보낸 메시지.
     Message(M),
 }

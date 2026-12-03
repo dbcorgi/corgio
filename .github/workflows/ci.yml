@@ -8,7 +8,7 @@ on:
 env:
   CARGO_TERM_COLOR: always
   # Windows x86-64에서 aws-lc-sys를 NASM 없이 빌드한다(미리 어셈블한 목적 파일을 쓴다). 테스트의
-  # rcgen이 rustls의 aws-lc-rs 기능 없이 aws-lc-sys를 끌어오는 조합(기능 없음, rt, ring)에 필요하다.
+  # rcgen이 rustls의 aws-lc-rs 기능 없이 aws-lc-sys를 끌어오는 조합(기능 없음, ring)에 필요하다.
   # 다른 OS에서는 쓰이지 않는다.
   AWS_LC_SYS_PREBUILT_NASM: 1
 
@@ -36,8 +36,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy -p corgio --all-targets --locked -- -D warnings
-      - run: cargo clippy -p corgio --all-targets --locked --features rt -- -D warnings
-      - run: cargo clippy -p corgio --all-targets --locked --features rt,aws-lc-rs,tls12,logging -- -D warnings
+      - run: cargo clippy -p corgio --all-targets --locked --features aws-lc-rs,tls12,logging -- -D warnings
 
   test:
     strategy:
@@ -51,8 +50,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo test -p corgio --locked --no-fail-fast
-      - run: cargo test -p corgio --locked --no-fail-fast --features rt
-      - run: cargo test -p corgio --locked --no-fail-fast --features rt,aws-lc-rs,tls12,logging
+      - run: cargo test -p corgio --locked --no-fail-fast --features aws-lc-rs,tls12,logging
 
   # 다른 암호화 백엔드(ring)로 TLS를 빌드하고 테스트한다. 앞의 것은 tls12·logging 없이 TLS 1.3만 쓰는 경로다.
   test-ring:
@@ -66,7 +64,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test -p corgio --locked --features ring
-      - run: cargo test -p corgio --locked --features rt,ring,tls12,logging
+      - run: cargo test -p corgio --locked --features ring,tls12,logging
 
   # Cargo.toml의 rust-version(최소 지원 Rust 버전)으로 컴파일되는지 본다. 의존성이 올라가며 이 버전이
   # 조용히 깨지는 것을 막는다.
@@ -82,8 +80,7 @@ jobs:
       - run: rustup toolchain install 1.88 --profile minimal && rustup default 1.88
       - run: cargo check --workspace --all-targets --locked
       - run: cargo check -p corgio --all-targets --locked
-      - run: cargo check -p corgio --all-targets --locked --features rt
-      - run: cargo check -p corgio --all-targets --locked --features rt,aws-lc-rs,tls12,logging
+      - run: cargo check -p corgio --all-targets --locked --features aws-lc-rs,tls12,logging
 
   # 공개 API에 mio의 타입이 없는지 본다. --no-deps로 만든 문서는 시그니처의 외부 타입을 링크 없이 그려
   # 잡히지 않으므로, 의존성까지 문서를 만들고 corgio의 문서에서 mio의 문서로 가는 링크가 없는지 본다.
@@ -93,7 +90,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo doc -p corgio --locked --features rt,aws-lc-rs,tls12,logging
+      - run: cargo doc -p corgio --locked --features aws-lc-rs,tls12,logging
       - run: |
           if grep -rlE 'href="[^"]*\.\./mio/' target/doc/corgio; then
             echo "the public API of corgio links to mio (files above)"

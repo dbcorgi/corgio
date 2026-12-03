@@ -12,17 +12,14 @@
 //! 번지지 않도록 이 파일에는 테스트를 하나만 둔다.
 
 // 유닉스에서만 한다. Windows에는 프로세스가 스스로 낮출 수 있는 소켓 핸들 한도가 없어, 수락이 자원 부족으로
-// 실패하는 상황을 테스트에서 만들 수 없다. 쉬었다가 다시 수락하는 길(재시도 타이머와 차례)은 OS를 가리지 않는
+// 실패하는 상황을 테스트에서 만들 수 없다. 쉬었다가 다시 수락하는 길(재시도 타이머)은 OS를 가리지 않는
 // 코드라 Linux와 macOS의 이 테스트가 보고, Windows에서 어느 오류가 쉬는 쪽인지는 `src/listen.rs`의 테스트가 본다.
 #![cfg(unix)]
 
-mod common;
-
-use corgio::net::TcpStream;
-use corgio::{Builder, Context, Handler, Id, Ready};
+use corgio::{Buf, Builder, Completion, Context, Handler, Sock};
 use std::fs::File;
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::SocketAddr;
+use std::io::{self, ErrorKind, Read};
+use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -31,22 +28,27 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 // 대기열에 쌓아 둘 연결 수. macOS에서는 수락에 실패할 때마다 하나씩 줄어드므로 넉넉히 둔다.
 const CLIENTS: usize = 16;
 
-// 맡은 연결에 인사를 보내고 닫는 핸들러. 수락 오류는 테스트에 알린다.
+// 닫기 요청의 토큰에 더하는 비트. 보내기 토큰(연결 자리)과 겹치지 않는다.
+const CLOSE: u64 = 1 << 40;
+
+// 맡은 연결에 인사를 보내고 닫는 핸들러. 수락 오류는 테스트에 알리고, 메시지를 받으면 답한다.
 struct Greeter {
     errors: mpsc::Sender<io::Error>,
+    replies: mpsc::Sender<()>,
+    // 보내는 중인 연결과 그 버퍼. 자리 번호가 보내기 토큰이다.
+    sending: Vec<Option<(Sock, Buf)>>,
 }
 
 impl Handler for Greeter {
     type Message = ();
 
-    fn accepted(
-        &mut self,
-        _cx: &mut Context<'_, ()>,
-        _listener: usize,
-        mut stream: TcpStream,
-        _peer: SocketAddr,
-    ) {
-        assert_eq!(stream.write(b"hi").unwrap(), 2);
+    fn accepted(&mut self, cx: &mut Context<'_, ()>, _listener: usize, sock: Sock) {
+        let mut buf = cx.alloc().expect("a free buffer");
+        cx.spare(&mut buf)[..2].copy_from_slice(b"hi");
+        buf.fill(2);
+        let token = self.sending.len() as u64;
+        cx.send(sock, &buf, token);
+        self.sending.push(Some((sock, buf)));
     }
 
     fn accept_error(&mut self, _cx: &mut Context<'_, ()>, listener: usize, error: io::Error) {
@@ -54,7 +56,30 @@ impl Handler for Greeter {
         self.errors.send(error).unwrap();
     }
 
-    fn ready(&mut self, _cx: &mut Context<'_, ()>, _id: Id, _ready: Ready) {}
+    fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, completion: Completion) {
+        if token & CLOSE != 0 {
+            return;
+        }
+        let (sock, buf) = self.sending[token as usize].take().unwrap();
+        let Completion::Sent(result) = completion else {
+            panic!("expected Sent, got {completion:?}");
+        };
+        assert_eq!(result.unwrap(), 2);
+        cx.release(buf);
+        cx.close(sock, token | CLOSE);
+    }
+
+    fn message(&mut self, _cx: &mut Context<'_, ()>, _ping: ()) {
+        self.replies.send(()).unwrap();
+    }
+}
+
+// 런타임에 연결한다. 연결, 읽기, 쓰기에 모두 제한 시간이 걸려 있어, 넘기면 그 호출이 오류로 끝난다.
+fn connect(addr: SocketAddr) -> TcpStream {
+    let stream = TcpStream::connect_timeout(&addr, TIMEOUT).unwrap();
+    stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+    stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+    stream
 }
 
 // 이 프로세스가 열어 둘 수 있는 파일 디스크립터 수의 한도(soft limit)를 낮춘다.
@@ -81,7 +106,7 @@ enum Outcome {
     Dropped,
 }
 
-fn outcome(mut client: std::net::TcpStream) -> Outcome {
+fn outcome(mut client: TcpStream) -> Outcome {
     let mut reply = Vec::new();
     match client.read_to_end(&mut reply) {
         Ok(_) if reply == b"hi" => Outcome::Greeted,
@@ -97,14 +122,22 @@ fn outcome(mut client: std::net::TcpStream) -> Outcome {
 #[test]
 fn accepting_resumes_after_running_out_of_file_descriptors() {
     let (errors, error_reports) = mpsc::channel();
+    let (replies, reply_reports) = mpsc::channel();
     let runtime = Builder::new()
         .threads(1)
         .listen("127.0.0.1:0".parse().unwrap())
         .start(move |_cx| Greeter {
             errors: errors.clone(),
+            replies: replies.clone(),
+            sending: Vec::new(),
         })
         .unwrap();
     let addr = runtime.local_addrs()[0];
+    // 스레드가 루프를 돌기 시작할 때까지 기다린다. `start`는 스레드가 자리를 다 잡기 전에 돌아오고, 스레드는
+    // 루프에 들기 전에 디스크립터를 하나 더 연다(Poll 등록 창구의 복제). 그 전에 디스크립터를 다 써 버리면 스레드가
+    // 그 자리에서 오류로 끝난다.
+    runtime.handle().send(0, ()).unwrap();
+    reply_reports.recv_timeout(TIMEOUT).unwrap();
 
     // 클라이언트 소켓 몫으로 디스크립터를 따로 쥐어 두고, 남은 디스크립터를 모두 써 버린다.
     lower_fd_limit(64);
@@ -126,7 +159,7 @@ fn accepting_resumes_after_running_out_of_file_descriptors() {
     let exhausted_at = Instant::now();
     let mut clients = Vec::with_capacity(CLIENTS);
     drop(spares.pop());
-    clients.push(common::connect(addr));
+    clients.push(connect(addr));
 
     // 연결은 대기열에 들어갔지만 런타임에는 그것을 수락할 디스크립터가 없다.
     let error = error_reports.recv_timeout(TIMEOUT).unwrap();
@@ -137,7 +170,7 @@ fn accepting_resumes_after_running_out_of_file_descriptors() {
     // 소켓을 만드는 사이에 런타임이 그 디스크립터로 연결을 수락해 버릴 수 있다.
     while let Some(spare) = spares.pop() {
         drop(spare);
-        clients.push(common::connect(addr));
+        clients.push(connect(addr));
     }
 
     // 모자란 동안에는 0.5초마다 한 번씩만 다시 수락해 본다. 새 연결이 오지 않아도 다시 수락해 보고,
@@ -147,7 +180,7 @@ fn accepting_resumes_after_running_out_of_file_descriptors() {
     let at_most = (exhausted_at.elapsed().as_millis() / 500) as usize + 1;
     assert!((1..=at_most).contains(&retries), "{retries} retries");
 
-    // 디스크립터를 돌려준다. 새 연결도, 새 준비 이벤트도 없다. 런타임이 스스로 대기열의 연결을 수락해야 한다.
+    // 디스크립터를 돌려준다. 새 연결도, 리슨 소켓의 새 이벤트도 없다. 런타임이 스스로 대기열의 연결을 수락해야 한다.
     drop(fillers);
     let outcomes: Vec<Outcome> = clients.into_iter().map(outcome).collect();
     let greeted = outcomes.iter().filter(|o| **o == Outcome::Greeted).count();

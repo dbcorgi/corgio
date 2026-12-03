@@ -1,120 +1,51 @@
-//! 사용자가 구현하는 [`Handler`]와, 호출마다 빌려주는 [`Context`].
+//! [`Handler`]와, 핸들러가 요청을 넣는 [`Context`], 요청의 결과 [`Completion`].
 
+use crate::buf::{Buf, Buffers};
 use crate::handle::Handle;
-use crate::interest::Interest;
-use crate::net::TcpStream;
-use crate::raw::sealed::Token;
-use crate::raw::{RawSource, Source};
+use crate::poll::socks::Socks;
 use crate::shares::Group;
-use crate::sources::{Id, Kind, Ready, Sources};
+use crate::sock::{check_token, Sock};
 use crate::timers::{Owner, TimerId, Timers};
-use mio::Registry;
+use std::cell::{Ref, RefMut};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-/// 스레드 하나의 일을 맡는 쪽. 스레드마다 값이 하나씩 만들어지고, 모든 메서드는 그 스레드에서만 불린다.
-///
-/// 그래서 핸들러와 그 안의 연결 상태는 `Send`일 필요가 없고 잠금도 필요 없다. 대신 메서드가 돌아올
-/// 때까지 그 스레드의 다른 연결은 모두 기다리므로, 메서드 안에서 막히는 호출(블로킹 I/O, 긴 계산,
-/// 잠금 대기)을 하면 안 된다.
-///
-/// # 소스의 주인
-///
-/// 소켓 같은 소스는 핸들러가 갖는다. 런타임은 소스를 맡지 않고 번호([`Id`])만 내주며, 그 번호로 이벤트를
-/// 전한다. 소스를 버리기 전에는 [`Context::deregister`]로 등록을 해제해야 한다.
-///
-/// # 에지 트리거
-///
-/// 준비 이벤트는 상태가 바뀔 때 온다(Windows에서는 같은 상태로 다시 올 수도 있다. [`ready`](Handler::ready)의
-/// 설명을 본다). [`ready`](Handler::ready)를 받은 핸들러는 읽기나 쓰기가
-/// [`WouldBlock`](io::ErrorKind::WouldBlock)으로 끝날 때까지 계속하거나, 그 전에 물러난다면
-/// [`Context::request_turn`]으로 다음 차례를 요청해야 한다. 둘 다 하지 않고 돌아가면 소켓에 데이터가
-/// 남아 있어도 다음 이벤트가 오지 않는다.
-///
-/// `WouldBlock`을 받은 방향은 그 방향의 이벤트가 올 때까지 다시 해 보지 않는다. Windows에서는 이것을
-/// 지키지 않으면 스레드가 헛돈다. 이유와 OS별 차이는 [`ready`](Handler::ready)의 "막힌 쪽은 다시 해
-/// 보지 않는다"에 적혀 있다.
-///
-/// # 차례 예산
-///
-/// 한 연결이 스레드를 오래 붙들지 않도록, 한 번의 호출에서는 [`Context::turn_budget`] 바이트까지만
-/// 처리하고 [`Context::request_turn`]으로 물러난다. 요청된 차례는 그 호출이 돌아간 뒤에
-/// [`turn`](Handler::turn)으로 꼭 한 번 돌아온다. 같은 그룹에서 먼저 큐에 들어간 소스의 일이 그보다 먼저
-/// 돌고, 다른 그룹의 일과는 몫에 따라 번갈아 돈다. 예산을 지키는 일은 핸들러의 몫이다.
-///
-/// # 그룹과 몫
-///
-/// 소스는 그룹([`Group`])에 넣을 수 있다([`Context::register_in`]). 그룹을 만든 스레드에서는 준비
-/// 이벤트와 요청된 차례가 곧바로 전해지지 않고 그 소스의 그룹 큐에 들어갔다가 전해지며, 여러 그룹의 큐에 일이
-/// 들어 있으면 스레드가 [`ready`](Handler::ready)와 [`turn`](Handler::turn)에 쓰는 시간이 그룹의 몫에
-/// 비례해 나뉜다. 몫에 대해 무엇을 약속하는지는 [`Group`]에 적혀 있다.
-///
-/// 그룹을 만든 스레드는 큐에 들어간 일을 한 번에 0.5밀리초까지만, 그리고 시작할 때 큐에 들어 있던 수만큼만 돌린
-/// 뒤 Poll로 돌아가 새 이벤트를 큐에 넣고 기한이 된 타이머, 메시지, 멈춤 표시를 살핀다. 시간은 일 하나가
-/// 끝날 때마다 재므로, 돌고 있던 일 하나(같은 소스의 `turn`과 `ready`가 붙어 있으면 두 호출)는
-/// 0.5밀리초를 넘겨서도 끝까지 돈다. 첫 그룹을 만든 호출이 돌아간 뒤에 도는 일부터 이렇게 한다.
-///
-/// 그룹을 만들지 않은 스레드(그룹이 기본 그룹 하나뿐인 스레드)에서는 나눌 것이 없다. 준비 이벤트는
-/// Poll에서 받은 자리에서 전해지고, 요청된 차례는 한 주기에 한 번씩 큐에 들어간 순서대로 돈다. 시간은 재지
-/// 않는다.
+/// 요청 하나의 결과. 요청 메서드마다 어느 것이 오는지 그 메서드의 문서에 적혀 있다.
+#[derive(Debug)]
+pub enum Completion {
+    /// 받기([`Context::recv`], [`Context::recv_once`])의 결과. `Ok(Some(buf))`면 받은 바이트가 든 버퍼이고, 다
+    /// 쓴 뒤 [`Context::release`]로 돌려준다. `Ok(None)`이면 상대가 보내기를 끝냈다(EOF). 둘째 값(`more`)이
+    /// 거짓이면 그 받기 요청은 끝났다.
+    Recv(io::Result<Option<Buf>>, bool),
+    /// 보내기([`Context::send`])의 결과. 보낸 바이트 수이고, 버퍼의 쓰는 범위보다 적을 수 있다. 이 완료를
+    /// 받은 뒤부터 그 버퍼를 돌려주거나 다시 보낼 수 있다.
+    Sent(io::Result<usize>),
+    /// 그 밖의 요청([`Context::connect`], [`Context::cancel_recv`], [`Context::shutdown_write`],
+    /// [`Context::close`])의 결과.
+    Done(io::Result<()>),
+}
+
+/// 스레드 하나의 사용자 코드.
+/// [`Builder::start`](crate::Builder::start)에 준 함수가 스레드마다 하나 만들고, 메서드는 모두 그 스레드의
+/// 루프에서 불린다. 그래서 `Send`가 아니어도 된다.
 ///
 /// # 전달에 대한 약속
 ///
-/// 위의 두 가지 스레드는 이벤트와 차례를 다르게 전한다. 스레드는 그룹을 만들면 앞의 방식으로, 만든 그룹을
-/// 모두 없애면 뒤의 방식으로 바뀐다. 어느 쪽에서든, 그리고 바뀌는 도중에도 지켜지는 약속은 셋이다.
-///
-/// - 살아 있는 등록에 온 준비 이벤트는 그 번호의 [`ready`](Handler::ready)로 전해진다. 따로 전해지거나,
-///   같은 번호에 나중에 전해지는 이벤트에 합쳐진다. 등록을 해제한 번호로는 전해지지 않고, 그 번호에 와 있던
-///   이벤트는 버려진다.
-/// - 요청된 차례는 그 등록이 살아 있는 동안 [`turn`](Handler::turn)으로 꼭 한 번 전해진다.
-/// - 기한이 된 타이머, 메시지, 멈춤([`Handle::stop`])은 이벤트와 차례가 아무리 쌓여 있어도 밀리지 않는다.
-///
-/// 런타임이 멈추면 아직 전하지 않은 것은 버려진다([`Handle::stop`]).
-///
-/// 그 밖의 것은 약속이 아니다. 두 가지 스레드에서 서로 다르고 앞으로 바뀔 수 있으니, 여기에 기대는
-/// 핸들러를 쓰면 안 된다.
-///
-/// - 준비 이벤트가 Poll에서 받은 그 주기에 전해지는지. 그룹을 만든 스레드에서는 그룹의 몫과 큐 순서에
-///   따라 뒤의 주기로 밀릴 수 있다.
-/// - 한 소스의 읽기 이벤트와 쓰기 이벤트가 한 번에 오는지 따로 오는지. 그룹을 만든 스레드에서는 큐에 들어 있는
-///   동안 온 이벤트가 하나로 합쳐진다.
-/// - 같은 번호의 `turn`과 `ready`가 잇달아 불리는지. 그룹을 만든 스레드에서는 차례가 큐에 들어 있는 동안
-///   이벤트가 오면 런타임이 `turn`을 부르고 곧바로 `ready`를 부른다. 그룹을 만들지 않은 스레드에서는 둘이
-///   따로, 대개 `ready`가 먼저 불린다.
-/// - 요청된 차례가 오기 전에 스레드가 Poll을 거치는지([`Context::request_turn`]).
-///
-/// # 오류와 패닉
-///
-/// 메서드는 오류를 돌려주지 않는다. 연결에서 난 I/O 오류는 그 연결의 주인인 핸들러가 처리한다(대개
-/// 등록을 해제하고 닫는다). 핸들러가 패닉하면 그 스레드가 끝나고 런타임 전체가 멈추며,
-/// [`Runtime::join`](crate::Runtime::join)이 그 패닉을 다시 일으킨다.
+/// - 요청마다 마지막 완료가 꼭 하나 온다: `more`가 거짓인 [`Completion::Recv`], 또는 [`Completion::Sent`],
+///   [`Completion::Done`].
+/// - 완료는 요청 메서드가 돌아간 뒤에 전해진다. 요청 메서드 안에서 핸들러가 다시 불리는 일은 없다.
+/// - 루프 한 바퀴에 전하는 완료는 256개까지이고, 남은 것은 기다리지 않고 다음 바퀴에 전한다. 기한이 된
+///   타이머, 메시지, 멈춤은 완료가 아무리 쌓여도 밀리지 않는다.
 pub trait Handler {
-    /// 다른 스레드나 런타임 밖에서 이 핸들러로 보내는 메시지. [`Handle::send`]로 보낸다.
-    ///
-    /// 소켓을 다른 스레드로 넘길 때도 이 길을 쓴다. 한 번 등록했던 소켓은 그 Poll에 묶인 것으로
-    /// 봐야 하므로, 등록을 해제하고 [`std::net::TcpStream`]으로 바꿔 메시지에 싣고, 받은 스레드에서
-    /// [`TcpStream::from_std`]로 다시 감싸 등록한다. `from_std`는 소켓의 모드를 바꾸지 않으므로,
-    /// 런타임 밖에서 만든 소켓을 실어 보낼 때는 먼저 논블로킹으로 바꿔 둔다.
+    /// [`Handle::send`](crate::Handle::send)로 이 스레드에 보내는 메시지의 타입.
     type Message: Send + 'static;
 
-    /// 리슨 소켓이 수락한 연결이 이 스레드에 맡겨졌다.
-    ///
-    /// `listener`는 [`Builder::listen`](crate::Builder::listen)을 부른 순서(0부터)이고, `peer`는 상대 주소다.
-    /// `stream`은 논블로킹이고 `TCP_NODELAY`가 켜져 있으며 아직 등록되지 않았다. 이벤트를 받으려면
-    /// [`Context::register`]로 등록한다.
-    ///
-    /// 기본 구현은 연결을 버린다(닫는다).
-    fn accepted(
-        &mut self,
-        cx: &mut Context<'_, Self::Message>,
-        listener: usize,
-        stream: TcpStream,
-        peer: SocketAddr,
-    ) {
-        let _ = (cx, listener, stream, peer);
-    }
+    /// `listener`번 리슨 소켓([`Builder::listen`](crate::Builder::listen)을 부른 순서, 0부터)으로 받은 연결
+    /// `sock`을 이 스레드가 맡았다. `TCP_NODELAY`는 켜져 있다. 닫는 것은 핸들러의 몫이다([`Context::close`]).
+    /// 상대 주소는 [`Context::peer_addr`]로 얻는다.
+    fn accepted(&mut self, cx: &mut Context<'_, Self::Message>, listener: usize, sock: Sock);
 
     /// `listener`번 리슨 소켓에서 연결을 수락하지 못했다. 두 경우에 불린다.
     ///
@@ -124,8 +55,8 @@ pub trait Handler {
     ///   수락해 볼 때마다, 곧 0.5초에 한 번씩 불린다. 수락에 실패한 그 연결이 어떻게 되는지는 OS에 달렸다.
     ///   파일 디스크립터가 모자랄 때 Linux는 연결을 대기열에 그대로 두지만, macOS는 그 연결을 버린다.
     ///   Windows에서 어떻게 되는지는 확인하지 못했다.
-    /// - 수락한 연결에 `TCP_NODELAY`를 켜지 못했다. 그 연결을 맡은 스레드에서 불리고, 그 연결만 버려진다.
-    ///   수락을 쉬지는 않는다.
+    /// - 받은 연결을 이 스레드의 소켓 표에 넣지 못했다(`TCP_NODELAY`, 등록 실패). 그 연결을 맡은 스레드에서
+    ///   불리고, 그 연결만 버려진다. 수락을 쉬지는 않는다.
     ///
     /// 수락하려던 연결 하나에 그치는 수락 오류(수락하기 전에 상대가 끊은 연결 등)에는 불리지 않는다. 런타임은
     /// 그 연결을 건너뛰고 쉬지 않고 다음 연결을 수락한다.
@@ -140,56 +71,24 @@ pub trait Handler {
         let _ = (cx, listener, error);
     }
 
-    /// 등록한 소스가 준비됐다. `ready`는 읽어 볼 차례인지, 써 볼 차례인지를 알려 준다.
-    ///
-    /// 에지 트리거이므로 [트레이트 설명](Handler#에지-트리거)의 의무를 지켜야 한다. 이벤트는 이유 없이
-    /// 올 수도 있으니, 해 본 읽기나 쓰기가 `WouldBlock`이면 오류로 보지 말고 다음 이벤트를 기다린다.
-    ///
-    /// # 막힌 쪽은 다시 해 보지 않는다
-    ///
-    /// 읽기가 `WouldBlock`을 돌려줬으면 [`Ready::is_readable`]인 이벤트가 올 때까지 다시 읽지 않고, 쓰기가
-    /// `WouldBlock`을 돌려줬으면 [`Ready::is_writable`]인 이벤트가 올 때까지 다시 쓰지 않는다. 이벤트가
-    /// 알려 주지 않은 방향을 "혹시나" 해 보지 않는다는 뜻이다. 소켓마다 방향별로 "해 볼 만한가"를 적어
-    /// 두면 된다: `WouldBlock`을 받으면 내리고, 그 방향의 이벤트가 오면 올린다(`examples/redis_relay.rs`).
-    /// 읽기만 등록해 둔 소켓에는 쓰기 이벤트가 오지 않으므로, 그런 소켓의 이벤트에는 언제나 읽어 봐도 된다.
-    ///
-    /// OS마다 이것을 어겼을 때 생기는 일이 다르다.
-    ///
-    /// - Linux(epoll)와 macOS(kqueue): 이벤트는 상태가 바뀔 때만 온다. 막힌 쪽을 다시 해 보면 헛된 시스템 콜
-    ///   하나로 끝난다.
-    /// - Windows(IOCP): `mio`가 에지 트리거를 흉내 낸다. 이벤트를 한 번 전한 방향은 꺼 두었다가
-    ///   (`mio` 1.2.5 `src/sys/windows/selector.rs`의 `SockState::feed_event`), 그 소켓의 읽기나 쓰기가
-    ///   `WouldBlock`을 돌려주면 그 소켓에 등록된 방향을 **모두** 다시 켠다
-    ///   (`src/sys/windows/mod.rs`의 `IoSourceState::do_io`). 다시 켠 방향이 그때 준비돼 있으면 이벤트가
-    ///   곧바로 또 온다. 그래서 읽기와 쓰기를 함께 등록한 소켓에서 읽기가 `WouldBlock`으로 끝나면, 소켓에
-    ///   쓸 자리가 있는 한 쓰기 이벤트가 한 번 더 온다. 그 이벤트에 또 읽어 `WouldBlock`을 받으면 쓰기 이벤트가
-    ///   또 오고, 이것이 끝없이 되풀이된다(한가한 연결 하나에 0.5초 동안 수만 번). 같은 식으로, 쓰기가
-    ///   막힌 소켓에 읽지 않은 데이터가 남아 있으면 쓰기를 다시 해 볼 때마다 읽기 이벤트가 다시 온다.
-    ///   규칙을 지키는 핸들러에게는 `WouldBlock`마다 이벤트가 한 번 더 올 뿐이고, 그 이벤트에는 할 일이 없다.
-    ///
-    /// # 차례에 이어서 올 때
-    ///
-    /// 그룹을 만든 스레드에서, 이 소스에 요청된 차례가 큐에 들어 있는 동안 이벤트가 왔으면 런타임은 그 소스의
-    /// [`turn`](Handler::turn)을 부르고 곧바로 이어서 이 메서드를 부른다. 두 메서드가 똑같이 차례
-    /// 예산만큼 읽고 쓰는 핸들러라면 그 소스는 이때 예산의 두 배까지 일한다. 그러지 않으려면 바로 앞의
-    /// 호출이 같은 번호의 `turn`이었을 때는 여기서 읽고 쓰지 말고 [`Context::request_turn`]으로 미룬다.
-    /// 미룬 일은 다음 차례에 하므로 이벤트를 잃지 않는다. `examples/redis_relay.rs`가 그렇게 한다.
-    ///
-    /// 둘이 붙어 오는지는 약속이 아니다([트레이트 설명](Handler#전달에-대한-약속)). 그룹을 만들지 않은
-    /// 스레드에서는 붙어 오지 않으므로, 그런 스레드만 쓰는 핸들러는 이 일을 하지 않아도 된다.
-    fn ready(&mut self, cx: &mut Context<'_, Self::Message>, id: Id, ready: Ready);
+    /// `token`을 실어 넣은 요청의 결과가 왔다.
+    fn completed(
+        &mut self,
+        cx: &mut Context<'_, Self::Message>,
+        token: u64,
+        completion: Completion,
+    );
 
-    /// [`Context::request_turn`]으로 요청한 차례가 돌아왔다.
-    ///
-    /// 그룹을 만든 스레드에서는 이 호출에 곧바로 이어서 같은 번호의 [`ready`](Handler::ready)가 불릴 수
-    /// 있다(그 메서드의 "차례에 이어서 올 때").
+    /// 루프 한 바퀴에서 핸들러에 무엇이든(완료, 수락, 메시지, 타이머) 전했거나 [`Context::request_turn`]이
+    /// 있었으면, 그 바퀴의 끝에서 한 번 불린다. 바퀴마다 한 번이면 되는 일(모아 둔 일 처리, 버퍼를 기다리던
+    /// 받기 다시 걸기)을 여기서 한다.
     ///
     /// 기본 구현은 아무 일도 하지 않는다.
-    fn turn(&mut self, cx: &mut Context<'_, Self::Message>, id: Id) {
-        let _ = (cx, id);
+    fn after_completions(&mut self, cx: &mut Context<'_, Self::Message>) {
+        let _ = cx;
     }
 
-    /// [`Handle::send`]로 이 스레드에 보낸 메시지가 도착했다.
+    /// [`Handle::send`](crate::Handle::send)로 이 스레드에 보낸 메시지가 도착했다.
     ///
     /// 기본 구현은 메시지를 버린다.
     fn message(&mut self, cx: &mut Context<'_, Self::Message>, message: Self::Message) {
@@ -201,9 +100,8 @@ pub trait Handler {
     ///
     /// 불릴 때 `timer`는 이미 죽은 번호다. 다시 울리게 하려면 새로 건다.
     ///
-    /// 지금 런타임은 이벤트 루프 한 주기에서 기한이 된 타이머, 준비 이벤트, 메시지, 요청된 차례의 순서로
-    /// 일한다. 그룹을 만든 스레드에서는 준비 이벤트가 요청된 차례와 함께 맨 뒤에 돈다. 이 순서는 약속이
-    /// 아니다. 약속하는 것은 기한이 된 타이머가 다른 일에 밀리지 않는다는 것뿐이다.
+    /// 지금 런타임은 루프 한 바퀴에서 기한이 된 타이머를 다른 일(이벤트, 수락, 메시지, 완료)보다 먼저 울린다.
+    /// 이 순서는 약속이 아니다. 약속하는 것은 기한이 된 타이머가 다른 일에 밀리지 않는다는 것뿐이다.
     ///
     /// 기본 구현은 아무 일도 하지 않는다.
     fn timer(&mut self, cx: &mut Context<'_, Self::Message>, timer: TimerId, data: usize) {
@@ -211,238 +109,314 @@ pub trait Handler {
     }
 }
 
-/// 핸들러 호출마다 빌려주는 그 스레드의 창구: 소스 등록, 그룹과 몫, 차례 요청, 타이머, 스레드 정보,
-/// 메시지 손잡이.
+/// 요청을 실제로 하는 길.
+pub(crate) enum Backend<'a> {
+    /// epoll·kqueue·IOCP 위에서 런타임이 읽고 쓰는 길.
+    Poll(&'a mut Socks),
+}
+
+/// 핸들러가 런타임에 요청을 넣는 곳. 핸들러의 메서드마다 그 스레드의 것이 넘어온다.
+///
+/// 요청 메서드(`connect`, `recv`, `recv_once`, `cancel_recv`, `send`, `shutdown_write`, `close`)는 모두 사용자
+/// 토큰을 받아 그 요청의 완료와 함께 [`Handler::completed`]에 돌려준다.
+///
+/// # Panics
+///
+/// 요청 메서드는 토큰이 [`MAX_TOKEN`](crate::MAX_TOKEN)보다 크면 패닉한다.
+///
+/// # 그룹과 몫
+///
+/// 한 스레드가 맡은 소켓을 그룹([`Group`])으로 묶어, 받는 바이트를 그룹의 몫대로 나눌 수 있다
+/// ([`create_group`](Context::create_group), [`set_share`](Context::set_share),
+/// [`remove_group`](Context::remove_group), [`set_group`](Context::set_group)).
+///
+/// 1. **소켓과 그룹.** 소켓은 이 스레드의 표에 들 때([`Handler::accepted`]로 받은 연결, 그 자리에서 실패하지
+///    않은 [`connect`](Context::connect), [`attach`](Context::attach)) 기본 그룹([`Group::default`])에 들고,
+///    [`close`](Context::close)나 [`detach`](Context::detach)로 자리를 떠날 때 그 그룹에서 나간다. 받기를 걸기
+///    전에 [`set_group`](Context::set_group)으로 옮긴다.
+/// 2. **흐름.** 받기([`recv`](Context::recv), [`recv_once`](Context::recv_once))가 걸린 소켓은 그 받기가 끝날
+///    때까지(EOF, 오류, 버퍼 부족, 한 번 받기의 끝, 취소, 닫기) 그 그룹의 흐름 하나다. 흐름이 하나라도 있는
+///    그룹을 「흐름 있는 그룹」이라 한다. 기본 그룹도 같다. 만든 그룹 수는 상관없다.
+/// 3. **읽는 방식.** 흐름 있는 그룹이 하나 이하이면 몫을 보지 않고, 루프 한 바퀴에 받기가 걸린 소켓마다 버퍼
+///    하나씩 읽는다. 둘 이상이면 한 바퀴에 읽는 바이트를 512 KiB 남짓(마지막 받기 하나만큼 넘을 수 있다)까지
+///    두고, 그 바이트를 그룹의 몫대로 나눠 읽는다. 소켓 하나는 한 바퀴에 많아야 버퍼 하나를 읽는다. 이번
+///    바퀴에 읽지 못한 소켓은 다음 바퀴에 먼저 읽는다. 어느 방식이든 핸들러가 받는 완료의 모양은 같고, 방식이
+///    바뀐다고 걸린 연속 받기가 끝나지 않는다.
+/// 4. **나누는 것.** 받은 바이트다. 몫을 나누는 동안 읽을 것이 있는 그룹이 여럿이면 받는 바이트가 몫에
+///    비례하고, 하나뿐이면 그 그룹이 다 받는다. 쉬던 그룹은 몫을 모아 두지 못한다.
+///    다만 한 바퀴에 소켓 하나는 버퍼 하나(64 KiB)까지만 읽는다. 그래서 몫은 읽을 소켓이 한 바퀴의 상한을
+///    채울 만큼(512 KiB ÷ 64 KiB = 8개) 넘을 때 작동하고, 바쁜 소켓이 그 그룹 몫의 바이트를 채울 만큼 없는
+///    그룹은 몫보다 덜 받을 수 있다.
+/// 5. **나누지 않는 것.** 핸들러 호출에 걸린 시간은 재지 않는다. 바이트 하나에 드는 일이 무거운 그룹(TLS를
+///    쓴다)은 몫보다 CPU를 더 쓴다. 보내기, 타이머, 메시지, 수락은 몫과 상관없이 전해진다.
 pub struct Context<'a, M> {
-    pub(crate) registry: &'a Registry,
-    pub(crate) sources: &'a mut Sources,
+    pub(crate) backend: Backend<'a>,
+    pub(crate) buffers: &'a Buffers,
     pub(crate) timers: &'a mut Timers,
     pub(crate) handle: &'a Handle<M>,
     pub(crate) thread: usize,
     pub(crate) cpu: Option<usize>,
-    pub(crate) turn_budget: usize,
-    // 이 스레드에 등록된 소켓 수를 세는가(Balance::FewestSources).
+    // 이 스레드의 소켓 수를 세는가(Balance::FewestSources).
     pub(crate) count_sources: bool,
 }
 
 impl<M> Context<'_, M> {
-    /// 소스를 이 스레드의 Poll에 등록해 기본 그룹([`Group::default`])에 넣고 그 번호를 돌려준다.
-    /// 이 뒤로 `interest`에 든 준비 이벤트가 그 번호와 함께 [`Handler::ready`]로 온다.
-    ///
-    /// 소스는 등록을 해제할 때까지 살아 있어야 하고, 이 스레드를 떠나면 안 된다. 다른 스레드로 넘길 때는
-    /// 등록을 해제한 뒤 넘기고, 받은 스레드에서 다시 등록한다([`Handler::Message`]). 유닉스에서는 이것을
-    /// 어기고 다른 스레드에 또 등록해도 디버그 빌드에서 잡히지 않는다. 런타임의 검사는 스레드마다 따로라
-    /// 다른 스레드의 등록을 보지 못하고, 파일 디스크립터를 그대로 등록하므로 `mio` 소켓이 디버그 빌드에서
-    /// 하던 검사(다른 Poll에 다시 등록하면 오류)도 없다.
-    ///
-    /// 등록할 수 있는 것은 [`Source`]에 적혀 있다. 유닉스에서는 파일 디스크립터가 있는 것이면 되고,
-    /// Windows에서는 [`net`](crate::net)의 소켓뿐이다. 런타임은 OS가 등록된 소스에 준 번호(유닉스의 파일
-    /// 디스크립터, Windows의 소켓 핸들)를 적어 두고, 번호와 소스가 짝이 맞는지를 그것으로 본다. 등록을
-    /// 해제하지 않고 소스를 닫으면 그 번호가 등록된 채로 남아, OS가 같은 번호를 준 다음 소스의 등록이
-    /// `AlreadyExists`로 거절된다.
-    ///
-    /// # Errors
-    ///
-    /// 이 소스가 이 스레드에 이미 등록돼 있으면 [`AlreadyExists`](io::ErrorKind::AlreadyExists)를
-    /// 돌려주고 앞의 등록은 건드리지 않는다. Poll의 등록이 실패하면 그 오류를 돌려준다. 어느 쪽이든
-    /// 번호는 만들어지지 않는다.
-    pub fn register<S>(&mut self, source: &mut S, interest: Interest) -> io::Result<Id>
-    where
-        S: Source + ?Sized,
-    {
-        self.register_in(Group::default(), source, interest)
+    pub(crate) fn socks(&mut self) -> &mut Socks {
+        let Backend::Poll(socks) = &mut self.backend;
+        socks
     }
 
-    /// 소스를 이 스레드의 Poll에 등록해 `group`에 넣는다. 그 밖에는 [`register`](Context::register)와
-    /// 같다. 이 소스의 준비 이벤트와 요청된 차례는 그 그룹의 몫 안에서 전해진다. 소스의 그룹은 등록을 해제할
-    /// 때까지 바뀌지 않는다.
-    ///
-    /// # Errors
-    ///
-    /// [`register`](Context::register)의 오류에 더해, `group`이 죽은 번호면
-    /// [`NotFound`](io::ErrorKind::NotFound)를 돌려준다. 이때도 번호는 만들어지지 않는다.
-    pub fn register_in<S>(
-        &mut self,
-        group: Group,
-        source: &mut S,
-        interest: Interest,
-    ) -> io::Result<Id>
-    where
-        S: Source + ?Sized,
-    {
-        let id = self
-            .sources
-            .insert(Kind::Source, source.raw_source(Token), group)?;
-        if let Err(error) = source.register(self.registry, id.token(), interest.to_mio(), Token) {
-            self.sources.remove(id);
-            return Err(error);
-        }
+    fn socks_ref(&self) -> &Socks {
+        let Backend::Poll(socks) = &self.backend;
+        socks
+    }
+
+    fn add_source(&self) {
         if self.count_sources {
             self.handle.add_source(self.thread);
         }
-        Ok(id)
     }
 
-    /// 몫이 `share`인 그룹을 이 스레드에 만든다. 몫은 1부터 [`MAX_SHARE`](crate::MAX_SHARE)(10000)까지의
-    /// 정수이고, 다른 그룹의 몫과 견준 비율만 뜻이 있다. 기본 그룹의 처음 몫은
-    /// [`DEFAULT_SHARE`](crate::DEFAULT_SHARE)(100)다. 무엇을 어떻게 나누는지는 [`Group`]에 적혀 있다.
-    ///
-    /// 그룹이 기본 그룹 말고도 있는 동안, 스레드는 준비 이벤트를 큐에 넣고 큐에서 일을 하나 꺼내 전할
-    /// 때마다 시계를 한 번 읽는다. 이 호출이 돌아간 뒤에 도는 일부터 그렇게 한다. 그 스레드의 모든
-    /// 소스가, 기본 그룹에 남은 소스도 이때부터 달리 전해진다
-    /// ([`Handler`](Handler#전달에-대한-약속)). 다음에 일할 그룹을 고르는 데 드는 일은 큐에 일이 들어 있는
-    /// 그룹 수의 로그에 비례한다.
-    ///
-    /// # Errors
-    ///
-    /// 몫이 범위 밖이면 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려주고 그룹을 만들지 않는다.
-    pub fn create_group(&mut self, share: u32) -> io::Result<Group> {
-        self.sources.shares.create(share)
-    }
-
-    /// 그룹의 몫을 바꾼다. 시간은 일이 끝날 때 그때의 몫으로 셈하므로, 지금 돌고 있는 일(이 호출을 한
-    /// 핸들러 호출)이 그 그룹의 것이면 그 일부터 새 몫으로 셈한다. 이미 셈한 시간은 다시 셈하지 않는다.
-    /// 기본 그룹의 몫도 바꿀 수 있다.
-    ///
-    /// # Errors
-    ///
-    /// `group`이 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)를, 몫이 범위
-    /// (1~[`MAX_SHARE`](crate::MAX_SHARE)) 밖이면 [`InvalidInput`](io::ErrorKind::InvalidInput)을
-    /// 돌려주고 아무것도 바꾸지 않는다.
-    pub fn set_share(&mut self, group: Group, share: u32) -> io::Result<()> {
-        self.sources.shares.set_share(group, share)
-    }
-
-    /// 그룹을 없앤다. 이 호출이 돌아오면 `group`은 죽은 번호다. 그 그룹에 등록한 소스의 등록을 모두 해제한
-    /// 뒤에 불러야 한다.
-    ///
-    /// # Errors
-    ///
-    /// `group`이 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)를, 기본 그룹이면
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput)을, 그 그룹에 등록된 소스나
-    /// [`create_token`](Context::create_token)으로 만든 자리가 남아 있으면
-    /// [`ResourceBusy`](io::ErrorKind::ResourceBusy)를 돌려주고 아무것도 바꾸지 않는다.
-    pub fn remove_group(&mut self, group: Group) -> io::Result<()> {
-        self.sources.shares.remove(group)
-    }
-
-    /// 등록한 소스가 받을 준비 이벤트의 종류를 바꾼다. 번호는 그대로다. `interest`는 앞의 것을 대신한다.
-    ///
-    /// # Errors
-    ///
-    /// `id`가 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)를 돌려주고 소스는 건드리지 않는다.
-    /// `source`가 `id`로 등록한 소스가 아니면 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려주고
-    /// 아무것도 바꾸지 않는다. Poll의 재등록이 실패하면 그 오류를 돌려준다.
-    pub fn reregister<S>(&mut self, id: Id, source: &mut S, interest: Interest) -> io::Result<()>
-    where
-        S: Source + ?Sized,
-    {
-        self.check(id, source.raw_source(Token))?;
-        source.reregister(self.registry, id.token(), interest.to_mio(), Token)
-    }
-
-    /// 소스의 등록을 해제한다. 이 호출이 돌아오면 `id`는 죽은 번호이고, 그 번호의 이벤트와 차례는 이미
-    /// 받아 둔 것이 있어도 핸들러에 오지 않는다. 소스를 버리기(닫기) 전에 불러야 한다.
-    ///
-    /// # Errors
-    ///
-    /// `id`가 이미 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)를 돌려주고 소스는 건드리지 않는다.
-    /// `source`가 `id`로 등록한 소스가 아니면 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려주고
-    /// 아무것도 바꾸지 않는다(번호는 살아 있다). Poll의 등록 해제가 실패하면 그 오류를 돌려준다.
-    /// 이때는 번호가 죽는다.
-    pub fn deregister<S>(&mut self, id: Id, source: &mut S) -> io::Result<()>
-    where
-        S: Source + ?Sized,
-    {
-        self.check(id, source.raw_source(Token))?;
-        self.sources.remove(id);
-        // Poll의 해제가 실패해도 번호는 죽으므로, 셈에서는 여기서 뺀다.
+    fn remove_source(&self) {
         if self.count_sources {
             self.handle.remove_source(self.thread);
         }
-        source.deregister(self.registry, Token)
     }
 
-    /// 소스 없이 차례만 받는 자리를 `group`에 만들고 그 번호를 돌려준다. 기본 그룹에 두려면
-    /// [`Group::default`]를 준다.
-    ///
-    /// 이 번호는 Poll에 등록되지 않으므로 준비 이벤트를 받지 않는다. 받는 것은
-    /// [`request_turn`](Context::request_turn)으로 요청한 차례뿐이고, 그 차례는 소스의 차례와 똑같이
-    /// `group`의 큐에 들어갔다가 [`Handler::turn`]으로 전해진다. 그룹을 만든 스레드에서는 그 호출에 걸린
-    /// 시간이 `group`에 매겨진다([`Group`]). 소켓에 묶이지 않은 일(자기 실행 큐를 가진 층이 태스크를
-    /// 돌리는 일 등)을 그룹의 몫 안에서 돌릴 때 쓴다.
-    ///
-    /// 파일 디스크립터나 소켓 핸들 같은 OS 자원을 쓰지 않는다. 자리 번호([`Id::slot`])는 소스의
-    /// 번호와 같은 표에서 나오므로, 살아 있는 번호끼리는 소스든 이 자리든 자리 번호가 겹치지 않는다.
-    /// 이 자리가 남아 있는 그룹은 소스가 남아 있는 그룹과 마찬가지로 없앨 수 없다
-    /// ([`remove_group`](Context::remove_group)).
-    ///
-    /// # Errors
-    ///
-    /// `group`이 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)를 돌려주고 번호를 만들지 않는다.
-    pub fn create_token(&mut self, group: Group) -> io::Result<Id> {
-        self.sources.insert_token(group)
+    /// 받은 연결을 이 스레드의 소켓 표에 넣는다(`TCP_NODELAY`, 등록). 넣으면 소켓 수에 더한다.
+    pub(crate) fn adopt(&mut self, stream: mio::net::TcpStream) -> io::Result<Sock> {
+        let sock = self.socks().adopt(stream)?;
+        self.add_source();
+        Ok(sock)
     }
 
-    /// [`create_token`](Context::create_token)으로 만든 자리를 없앤다. 이 호출이 돌아오면 `id`는 죽은
-    /// 번호이고, 요청해 둔 차례가 있어도 전해지지 않는다.
+    /// `addr`에 논블로킹으로 연결을 시작하고 그 소켓의 번호를 돌려준다. 연결이 맺어지거나 실패하면
+    /// [`Completion::Done`]이 온다. 맺어지면 `TCP_NODELAY`를 켠다(켜지 못하면 그 오류가 `Done(Err)`로 온다).
     ///
-    /// # Errors
+    /// 소켓을 만들지 못하면(그 자리에서 실패하면) 처음부터 죽은 번호를 돌려주고, 그 오류가 `Done(Err)`로 온다.
+    /// 맺기에 실패한 소켓(`Done(Err)`가 온 살아 있는 번호)은 핸들러가 [`close`](Context::close)한다.
     ///
-    /// `id`가 죽은 번호이거나 소스를 등록해 받은 번호면 [`NotFound`](io::ErrorKind::NotFound)를
-    /// 돌려주고 아무것도 바꾸지 않는다.
-    pub fn remove_token(&mut self, id: Id) -> io::Result<()> {
-        if self.sources.get(id) != Some(Kind::Token) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "token id is not live",
-            ));
+    /// 맺어지기 전에도 받기와 보내기를 걸 수 있지만, 보내기는 맺어지기 전에 실패할 수 있다. 맺어졌는지는
+    /// `Done(Ok)`로 안다.
+    pub fn connect(&mut self, addr: SocketAddr, token: u64) -> Sock {
+        check_token(token);
+        let (sock, created) = self.socks().connect(addr, token);
+        if created {
+            self.add_source();
         }
-        self.sources.remove(id);
-        Ok(())
+        sock
     }
 
-    /// `id`의 다음 차례를 요청한다. 지금 도는 핸들러 호출이 돌아간 뒤에 [`Handler::turn`]이 그 번호로
-    /// 꼭 한 번 불린다. 차례가 오기 전에 또 요청해도 한 번만 불린다. 그 전에 등록을 해제하면 불리지 않는다.
+    /// 연속 받기를 건다. 받을 때마다 `Recv(Ok(Some(buf)), true)`가 오고, `more`가 거짓인 완료(EOF는
+    /// `Recv(Ok(None), false)`, 오류, 취소)가 오면 끝난다. 런타임은 루프 한 바퀴에 소켓 하나에서 버퍼 하나만
+    /// 읽는다.
     ///
-    /// 차례는 그 소스의 그룹 큐에 들어간다. 같은 그룹에서 먼저 큐에 들어간 소스들의 일이 먼저 돈다. 다른 그룹의
-    /// 일과 어느 쪽이 먼저인지는 몫이 정한다([`Group`]). 그래서 그룹 큐에 들어간 소스가 이것뿐이면 다른
-    /// 그룹의 일을 사이에 두지 않고 잇달아 올 수도 있다.
+    /// 읽을 때 남은 버퍼가 없으면 `Recv(Err(ENOBUFS), false)`로 끝난다. 런타임은 소켓에 읽을 것이 남았다는
+    /// 표시를 그대로 두므로, 버퍼가 돌아온 뒤 다시 걸면 새 데이터가 오지 않아도 곧바로 받는다. 버퍼가 없는 채로
+    /// 곧바로 다시 걸면 바퀴마다 `ENOBUFS`로 헛돈다.
     ///
-    /// 차례가 오기 전에 스레드가 Poll을 거치는지는 약속하지 않는다. 지금은 이렇다. 그룹을 만들지 않은
-    /// 스레드에서 [`Handler::turn`] 안에서 요청한 차례는 Poll을 한 번 거친 뒤에 온다. 그 밖의 호출 안에서
-    /// 요청한 차례는 같은 주기의 끝에 올 수 있다. 그룹을 만든 스레드에서는 어디서 요청했든 같은 주기에 올 수
-    /// 있다. 어느 때든 스레드의 나머지 일(타이머, 메시지, 새 준비 이벤트를 받는 일)은 밀리지 않는다
-    /// ([트레이트 설명](Handler#그룹과-몫)).
+    /// # Panics
     ///
-    /// 그룹을 만든 스레드에서, 차례가 큐에 들어 있는 동안 같은 소스에 준비 이벤트가 오면 둘은 한 번에
-    /// 전해진다. 런타임이 `turn`을 부르고 곧바로 `ready`를 부른다([`Handler::ready`]).
+    /// 그 소켓에 받기가 이미 걸려 있으면 패닉한다.
+    pub fn recv(&mut self, sock: Sock, token: u64) {
+        check_token(token);
+        self.socks().recv(sock, token, false);
+    }
+
+    /// 한 번 받기를 건다. 버퍼 하나를 받으면 `Recv(Ok(Some(buf)), false)`로 끝난다. 그 밖에는
+    /// [`recv`](Context::recv)와 같다.
     ///
-    /// 차례 예산을 다 써서 물러날 때 쓴다. 죽은 번호면 아무 일도 하지 않는다.
-    /// [`create_token`](Context::create_token)으로 만든 번호에도 똑같이 쓴다.
-    pub fn request_turn(&mut self, id: Id) {
-        self.sources.request_turn(id);
+    /// # Panics
+    ///
+    /// 그 소켓에 받기가 이미 걸려 있으면 패닉한다.
+    pub fn recv_once(&mut self, sock: Sock, token: u64) {
+        check_token(token);
+        self.socks().recv(sock, token, true);
+    }
+
+    /// 그 소켓에 걸린 받기를 취소한다. 걸린 받기는 `Recv(Err(ECANCELED), false)`로 끝나고, 이 요청은
+    /// `Done(Ok(()))`로 끝난다. 걸린 받기가 없으면 이 요청이 `Done(Err(NotFound))`로 끝난다.
+    pub fn cancel_recv(&mut self, sock: Sock, token: u64) {
+        check_token(token);
+        self.socks().cancel_recv(sock, token);
+    }
+
+    /// `buf`의 쓰는 범위를 보낸다. 보낸 수가 [`Completion::Sent`]로 온다(덜 보낼 수 있다). 그 완료가 올
+    /// 때까지 버퍼는 「보내는 중」이라 돌려줄 수 없다. 소켓에 쓸 자리가 있으면 그 자리에서 쓰고, 없으면 쓸
+    /// 자리가 날 때 쓴다. 죽은 번호면 `Sent(Err(NotFound))`이고 버퍼는 보내는 중이 되지 않는다.
+    ///
+    /// # Panics
+    ///
+    /// 그 소켓에 보내기가 이미 걸려 있으면(앞 보내기의 `Sent`를 받기 전이면) 패닉한다. 소켓마다 진행 중인
+    /// 보내기는 하나다. 같은 버퍼가 이미 보내는 중이어도 패닉한다.
+    pub fn send(&mut self, sock: Sock, buf: &Buf, token: u64) {
+        check_token(token);
+        self.socks().send(sock, buf, token);
+    }
+
+    /// 보내기를 끝낸다(`shutdown(Write)`, FIN). 결과가 [`Completion::Done`]으로 온다.
+    ///
+    /// # Panics
+    ///
+    /// 그 소켓에 보내기가 걸려 있으면 패닉한다.
+    pub fn shutdown_write(&mut self, sock: Sock, token: u64) {
+        check_token(token);
+        self.socks().shutdown_write(sock, token);
+    }
+
+    /// 소켓을 닫는다. 걸린 요청을 모두 `ECANCELED`로 끝내고, 등록을 해제하고, 소켓을 닫은 뒤 `Done(Ok(()))`가
+    /// 온다. 완료는 이 순서로 온다. 번호는 이 자리에서 죽는다. 죽은 번호면 `Done(Err(NotFound))`다.
+    pub fn close(&mut self, sock: Sock, token: u64) {
+        check_token(token);
+        if self.socks().close(sock, token) {
+            self.remove_source();
+        }
+    }
+
+    /// 다음 바퀴를 기다리지 않게 하고, 다음 바퀴에 [`Handler::after_completions`]를 꼭 부르게 한다. 할 일을
+    /// 나눠 할 때 쓴다. 버퍼가 없을 때 다시 해 보려고 쓰면 헛돈다. 버퍼는 다음 완료를 받은 뒤에 다시 해 본다.
+    pub fn request_turn(&mut self) {
+        self.socks().request_turn();
+    }
+
+    /// 보낼 바이트를 담을 빈 버퍼를 꺼낸다. 남은 버퍼가 없으면 `None`이다([`Buffers::alloc`]).
+    pub fn alloc(&mut self) -> Option<Buf> {
+        self.buffers.alloc()
+    }
+
+    /// 버퍼 뒤쪽 빈 곳([`Buffers::spare`]). 서로 다른 버퍼는 함께 빌릴 수 있고, 같은 버퍼를 겹쳐 빌리면
+    /// 패닉한다([`Buffers`]의 「빌림」).
+    pub fn spare(&self, buf: &mut Buf) -> RefMut<'_, [u8]> {
+        self.buffers.spare(buf)
+    }
+
+    /// 버퍼의 쓰는 범위([`Buffers::bytes`]).
+    pub fn bytes(&self, buf: &Buf) -> Ref<'_, [u8]> {
+        self.buffers.bytes(buf)
+    }
+
+    /// 버퍼를 돌려준다([`Buffers::release`]).
+    ///
+    /// # Panics
+    ///
+    /// 그 버퍼가 보내는 중이면 패닉한다.
+    pub fn release(&mut self, buf: Buf) {
+        self.buffers.release(buf);
+    }
+
+    /// 남은 버퍼 수.
+    pub fn free_buffers(&self) -> usize {
+        self.buffers.free()
+    }
+
+    /// 이 스레드의 버퍼를 콜백 밖에서 다루는 손잡이.
+    pub fn buffers(&self) -> Buffers {
+        self.buffers.clone()
+    }
+
+    /// 상대의 주소. 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)다.
+    pub fn peer_addr(&self, sock: Sock) -> io::Result<SocketAddr> {
+        self.socks_ref().peer_addr(sock)
+    }
+
+    /// 이쪽의 주소. 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)다.
+    pub fn local_addr(&self, sock: Sock) -> io::Result<SocketAddr> {
+        self.socks_ref().local_addr(sock)
+    }
+
+    /// 소켓을 이 스레드의 표에서 떼어 표준 라이브러리의 연결로 돌려준다. 등록을 해제하고 번호는 죽는다.
+    /// 소켓은 논블로킹 그대로다. 다른 스레드로 메시지에 실어 보내 [`attach`](Context::attach)로 붙인다.
+    ///
+    /// # Errors
+    ///
+    /// 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound), 걸린 요청(받기, 보내기, 맺는 중인 연결)이 있으면
+    /// [`ResourceBusy`](io::ErrorKind::ResourceBusy)이고, 아무것도 바꾸지 않는다. 등록 해제가 실패하면 소켓은
+    /// 닫히고 번호는 죽으며 그 오류를 돌려준다.
+    pub fn detach(&mut self, sock: Sock) -> io::Result<std::net::TcpStream> {
+        let (detached, removed) = self.socks().detach(sock);
+        if removed {
+            self.remove_source();
+        }
+        detached
+    }
+
+    /// 표준 라이브러리의 연결을 이 스레드의 표에 붙이고 번호를 돌려준다. 논블로킹으로 바꾼다.
+    ///
+    /// # Errors
+    ///
+    /// 논블로킹으로 바꾸지 못했거나 등록하지 못하면 그 오류를 돌려준다. 그때 소켓은 닫힌다.
+    pub fn attach(&mut self, stream: std::net::TcpStream) -> io::Result<Sock> {
+        let sock = self.socks().attach(stream)?;
+        self.add_source();
+        Ok(sock)
+    }
+
+    /// 몫이 `share`인 그룹을 이 스레드에 만든다. 몫은 1부터 [`MAX_SHARE`](crate::MAX_SHARE)까지다. 그룹
+    /// 번호는 그것을 만든 스레드에서만 뜻이 있다. 나누는 것은 받은 바이트다([`Context`]의 「그룹과 몫」).
+    /// 한 바퀴에 소켓 하나는 버퍼 하나까지만 읽으므로, 바쁜 소켓이 적은 그룹은 몫보다 덜 받을 수 있다.
+    ///
+    /// # Errors
+    ///
+    /// 몫이 범위 밖이면 [`InvalidInput`](io::ErrorKind::InvalidInput)이고 그룹을 만들지 않는다.
+    pub fn create_group(&mut self, share: u32) -> io::Result<Group> {
+        self.socks().create_group(share)
+    }
+
+    /// 그룹의 몫을 바꾼다. 이 뒤에 매기는 바이트부터 새 몫으로 나눈다. 기본 그룹([`Group::default`])도 바꿀
+    /// 수 있다.
+    ///
+    /// # Errors
+    ///
+    /// 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound), 몫이 범위 밖이면
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput)이고 아무것도 바꾸지 않는다.
+    pub fn set_share(&mut self, group: Group, share: u32) -> io::Result<()> {
+        self.socks().set_share(group, share)
+    }
+
+    /// 그룹을 없앤다. 이 뒤 `group`은 죽은 번호다.
+    ///
+    /// # Errors
+    ///
+    /// 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound), 기본 그룹이면
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput), 그 그룹에 소켓이 남아 있으면
+    /// [`ResourceBusy`](io::ErrorKind::ResourceBusy)이고 아무것도 바꾸지 않는다. 소켓은
+    /// [`close`](Context::close)나 [`detach`](Context::detach)로 자리를 떠나거나
+    /// [`set_group`](Context::set_group)으로 옮겨야 그룹을 떠난다.
+    pub fn remove_group(&mut self, group: Group) -> io::Result<()> {
+        self.socks().remove_group(group)
+    }
+
+    /// 소켓을 `group`으로 옮긴다. 같은 그룹이면 아무 일도 하지 않는다. 소켓은 처음에 기본 그룹에 들어 있다.
+    /// 받기를 걸기 전에 부른다.
+    ///
+    /// # Errors
+    ///
+    /// 죽은 번호의 소켓이나 그룹이면 [`NotFound`](io::ErrorKind::NotFound), 그 소켓에 받기가 걸려 있거나 이번
+    /// 바퀴에 읽을 소켓으로 남아 있으면(받기를 취소한 바로 뒤일 수 있다)
+    /// [`ResourceBusy`](io::ErrorKind::ResourceBusy)이고 아무것도 바꾸지 않는다. 받기가 걸린 소켓을 옮기면
+    /// 그룹마다의 흐름 수가 어긋나고, 옛 그룹의 큐에 남은 소켓은 그 그룹을 없앨 때 버려지기 때문이다.
+    /// 받기가 걸린 소켓을 죽은 그룹으로 옮기려 하면 `ResourceBusy`다.
+    pub fn set_group(&mut self, sock: Sock, group: Group) -> io::Result<()> {
+        self.socks().set_group(sock, group)
     }
 
     /// `deadline`에 한 번 울릴 타이머를 이 스레드에 건다. 울리면 [`Handler::timer`]가 돌려받은 번호와
     /// `data`로 불린다. 타이머는 건 스레드에서만 울리고, 다른 스레드의 타이머를 만지는 길은 없다.
     ///
-    /// `data`는 런타임이 뜻을 모르고 그대로 돌려주는 값이다(`mio`의 `Token`과 같은 구실이다). 타이머가
-    /// 무엇의 것인지(연결 표의 자리 번호 등)를 실어 두면, 핸들러가 번호에서 상태를 찾는 표를 따로 둘
-    /// 필요가 없다. 옮겨도([`reset_timer`](Context::reset_timer)) 값은 그대로다.
+    /// `data`는 런타임이 뜻을 모르고 그대로 돌려주는 값이다. 타이머가 무엇의 것인지(연결 표의 자리 번호
+    /// 등)를 실어 두면, 핸들러가 번호에서 상태를 찾는 표를 따로 둘 필요가 없다. 옮겨도
+    /// ([`reset_timer`](Context::reset_timer)) 값은 그대로다.
     ///
     /// # 보장
     ///
     /// - 많아야 한 번 울린다. 울리거나 취소되면 번호는 죽는다.
-    /// - 기한 전에는 울리지 않는다. 얼마나 늦게 울리는지는 약속하지 않는다. 다만 스레드는 이벤트 루프의
-    ///   한 주기를 돌 때마다 기한이 된 타이머를 살피므로, 이벤트나 요청된 차례로 바쁜 스레드에서도 타이머가
-    ///   밀리지 않는다. 늦어지는 폭은 그 스레드가 한 주기에 하는 일만큼이다. 그룹을 만든 스레드에서는
-    ///   한 주기가 기한이 된 다른 타이머, 메시지 한 묶음(256개까지), 큐에 들어간 일 0.5밀리초어치(돌고 있던
-    ///   일 하나는 끝까지 돈다)를 넘지 않는다.
+    /// - 기한 전에는 울리지 않는다. 얼마나 늦게 울리는지는 약속하지 않는다. 다만 스레드는 루프 한 바퀴를
+    ///   돌 때마다 기한이 된 타이머를 살피므로, 완료나 요청한 차례로 바쁜 스레드에서도 타이머가 밀리지
+    ///   않는다. 늦어지는 폭은 그 스레드가 한 바퀴에 하는 일만큼이다.
     /// - [`cancel_timer`](Context::cancel_timer)가 `true`를 돌려준 타이머는 울리지 않는다.
     /// - 핸들러의 어느 메서드 안에서 걸거나 옮겨도 지켜진다. [`Handler::timer`] 안에서도 그렇다. 이미
     ///   지난 기한으로 건 타이머는 스레드의 다른 일이 돌 기회를 가진 뒤에 울린다.
-    /// - 같은 주기에 기한이 된 타이머들은 기한이 이른 것부터 울린다. 기한이 같은 타이머 사이의 순서는
+    /// - 같은 바퀴에 기한이 된 타이머들은 기한이 이른 것부터 울린다. 기한이 같은 타이머 사이의 순서는
     ///   약속하지 않는다.
     ///
     /// 타이머가 걸려 있지 않은 스레드는 일이 없으면 기한 없이 잔다. 걸려 있으면 가장 가까운 기한까지만
@@ -478,7 +452,7 @@ impl<M> Context<'_, M> {
         self.owns(timer) && self.timers.reset(timer, deadline)
     }
 
-    /// 이 스레드의 번호. 0부터 [`threads`](Context::threads) - 1까지다.
+    /// 이 스레드의 번호. 0부터 [`threads`](Context::threads) 미만이다.
     pub fn thread(&self) -> usize {
         self.thread
     }
@@ -488,38 +462,14 @@ impl<M> Context<'_, M> {
         self.handle.threads()
     }
 
-    /// 이 스레드가 고정된 CPU. 고정하지 않았거나 고정에 실패했으면 `None`이다. 핸들러를 만드는 함수가
-    /// 불릴 때 이미 고정돼 있다. CPU 번호를 매기는 법은 [`Placement`](crate::Placement)에 적혀 있다.
+    /// 이 스레드가 고정된 CPU. 고정하지 않았거나 고정에 실패했으면 `None`이다.
     pub fn cpu(&self) -> Option<usize> {
         self.cpu
     }
 
-    /// 한 번의 호출에서 한 연결이 처리할 바이트 수의 상한. [`Builder::turn_budget`](crate::Builder::turn_budget)으로
-    /// 정한 값이다.
-    pub fn turn_budget(&self) -> usize {
-        self.turn_budget
-    }
-
-    /// 어느 스레드에든 메시지를 보낼 수 있는 손잡이. 복제해서 핸들러에 두거나 다른 스레드로 넘길 수 있다.
+    /// 스레드에 메시지를 보내고 런타임을 멈추는 손잡이.
     pub fn handle(&self) -> &Handle<M> {
         self.handle
-    }
-
-    // 핸들러가 등록한 살아 있는 번호이고, 그 번호로 등록한 소스의 OS 번호가 `raw`인지 본다.
-    fn check(&self, id: Id, raw: RawSource) -> io::Result<()> {
-        if self.sources.get(id) != Some(Kind::Source) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                "source id is not registered",
-            ));
-        }
-        if self.sources.raw(id) != Some(raw) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "source is not the one registered under this id",
-            ));
-        }
-        Ok(())
     }
 
     // 핸들러가 건, 아직 울리지 않은 타이머인지 본다. 런타임이 안에서 쓰는 타이머는 핸들러가 만지지 못한다.
@@ -534,7 +484,6 @@ impl<M> fmt::Debug for Context<'_, M> {
             .field("thread", &self.thread)
             .field("threads", &self.threads())
             .field("cpu", &self.cpu)
-            .field("turn_budget", &self.turn_budget)
             .finish_non_exhaustive()
     }
 }

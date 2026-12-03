@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+### 완료 방식만 남김(호환이 깨지는 변경)
+
+- 준비(readiness) 방식 공개 API를 지웠다: `Interest`, `Source`(유닉스 fd 등록 포함), `Id`, `Ready`, 준비 방식
+  `Handler`(`ready`, `turn`)와 `Context`(`register`, `register_in`, `reregister`, `deregister`, `create_token`,
+  `request_turn(Id)`, `turn_budget` 등), `corgio::net` 모듈 전체(`TcpStream`, `UdpSocket`), 옛
+  `tls::TlsStream`의 `handshake`·`ready`·`interest`·`socket`·`socket_mut`·`Read`/`Write` 구현, 옛
+  `StartError::into_socket`. UDP와 유닉스 fd 등록은 더 없다.
+- 완료(completion) 방식이 크레이트 뿌리로 왔다. 임시 모듈 `corgio::completion`은 없어졌다.
+
+  | 옛 경로 | 새 경로 |
+  |---|---|
+  | `corgio::completion::{Handler, Context, Completion}` | `corgio::{Handler, Context, Completion}` |
+  | `corgio::completion::{Buf, Buffers, Sock, MAX_TOKEN}` | `corgio::{Buf, Buffers, Sock, MAX_TOKEN}` |
+  | `corgio::completion::tls::{TlsStream, StartError, Progress}` | `corgio::tls::{TlsStream, StartError, Progress}` |
+  | `Builder::start_completion` | `Builder::start` |
+
+- `Builder::turn_budget`을 지웠다. 차례 예산을 쓰던 준비 방식 `Context::turn_budget`과 `corgio::rt`가 없어졌다.
+- `corgio::rt`와 `rt` 기능을 지웠다. 나중에 별도 크레이트 `corgio-async`로 다시 얹는다.
+- `corgio::tls::TlsStream`은 완료 방식 판이다. 핸들러가 지킬 것은 넷이다: 만든 뒤 `start`를 한 번 부르고 스트림
+  토큰의 완료를 `on_recv`·`on_sent`·`on_done`에 넘긴다, `established_now`면 그 자리에서 읽고 쓴다,
+  `readable`이면 `WouldBlock`까지 읽고 `resume`한다, `needs_buffers`면 버퍼가 돌아온 뒤 `resume`한다.
+  `DEFAULT_BUFFER_LIMIT`과 `rustls` 다시 내보내기는 그대로다.
+- `examples/redis_relay`는 완료 방식 판이다(옛 `completion_relay`). 인자와 출력은 옛 `completion_relay`와 같고,
+  시작 줄과 사용법의 이름만 `redis_relay`가 됐다. 준비 방식 판은 커밋 `3ea9efb`에 남아 있다.
+
 실험용 프록시 바이너리(`ownpool`)를 걷어 내고 라이브러리의 뼈대를 세웠다.
 
 ### 바꾼 것

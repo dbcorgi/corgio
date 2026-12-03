@@ -2,12 +2,11 @@
 
 use crate::affinity;
 use crate::builder::{Balance, Io};
-use crate::completion;
-use crate::completion::poll::run::Thread;
-use crate::driver::{self, Driver, Seat};
 use crate::handle::Handle;
 use crate::handler::{Context, Handler};
 use crate::listen::{self, Listener};
+use crate::poll::run::Thread;
+use crate::poll::wait::{self, Seat};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -20,15 +19,13 @@ use std::thread::{self, JoinHandle};
 pub(crate) struct Config {
     pub(crate) threads: usize,
     pub(crate) event_capacity: usize,
-    pub(crate) turn_budget: usize,
     pub(crate) listen: Vec<SocketAddr>,
     // 스레드마다 고정할 CPU. 고정하지 않으면 None.
     pub(crate) cpus: Option<Vec<usize>>,
     pub(crate) balance: Balance,
 }
 
-/// 돌고 있는 런타임. [`Builder::start`](crate::Builder::start)나
-/// [`Builder::start_completion`](crate::Builder::start_completion)이 만든다.
+/// 돌고 있는 런타임. [`Builder::start`](crate::Builder::start)가 만든다.
 ///
 /// 스레드 수는 시작할 때 정해지고 바뀌지 않는다. 값을 버리면 런타임을 멈추고 모든 스레드가 끝날 때까지
 /// 기다린다.
@@ -55,7 +52,7 @@ fn seats<M>(threads: usize) -> io::Result<(Vec<Seat<M>>, Handle<M>)> {
     let mut seats = Vec::with_capacity(threads);
     let mut remotes = Vec::with_capacity(threads);
     for _ in 0..threads {
-        let (seat, remote) = driver::seat()?;
+        let (seat, remote) = wait::seat()?;
         seats.push(seat);
         remotes.push(remote);
     }
@@ -79,54 +76,11 @@ fn bind<T>(
 }
 
 impl<M: Send + 'static> Runtime<M> {
-    pub(crate) fn start<H, F>(config: Config, factory: F) -> io::Result<Runtime<M>>
+    /// 핸들러로 스레드를 띄운다. `io`는 고른 길이다(지금은 [`Io::Poll`]뿐이다).
+    pub(crate) fn start<H, F>(config: Config, io: Io, factory: F) -> io::Result<Runtime<M>>
     where
         H: Handler<Message = M> + 'static,
         F: Fn(&mut Context<'_, M>) -> H + Send + Sync + 'static,
-    {
-        // 실패할 수 있는 준비(Poll, waker, 리슨 소켓)는 스레드를 띄우기 전에 여기서 모두 끝낸다.
-        let (seats, handle) = seats(config.threads)?;
-        let mut drivers: Vec<Driver<M>> = seats
-            .into_iter()
-            .enumerate()
-            .map(|(thread, seat)| {
-                Driver::new(
-                    seat,
-                    handle.clone(),
-                    thread,
-                    config.event_capacity,
-                    config.turn_budget,
-                    config.balance == Balance::FewestSources,
-                )
-            })
-            .collect();
-
-        let local_addrs = bind(config.listen, &mut drivers, Driver::listen)?;
-
-        // run을 runtime보다 먼저 만들어, 띄우기가 실패하면 runtime이 스레드를 모두 기다린 뒤에 이 스레드에서
-        // factory를 버리게 한다.
-        let run = Arc::new(move |driver: Driver<M>, cpu| driver.run(cpu, |cx| factory(cx)));
-        // 여기서부터 실패하면 runtime이 버려지면서 이미 띄운 스레드를 멈추고 기다린다.
-        let mut runtime = Runtime {
-            handle,
-            threads: Vec::with_capacity(config.threads),
-            local_addrs,
-            cpus: vec![None; config.threads],
-            io: Io::Poll,
-        };
-        runtime.spawn(config.cpus.as_deref(), drivers, &run)?;
-        Ok(runtime)
-    }
-
-    /// 완료 방식 핸들러로 띄운다. `io`는 고른 길이다(지금은 [`Io::Poll`]뿐이다).
-    pub(crate) fn start_completion<H, F>(
-        config: Config,
-        io: Io,
-        factory: F,
-    ) -> io::Result<Runtime<M>>
-    where
-        H: completion::Handler<Message = M> + 'static,
-        F: Fn(&mut completion::Context<'_, M>) -> H + Send + Sync + 'static,
     {
         // 실패할 수 있는 준비(Poll, waker, 리슨 소켓)는 스레드를 띄우기 전에 여기서 모두 끝낸다.
         let (seats, handle) = seats(config.threads)?;
@@ -255,8 +209,7 @@ impl<M> Runtime<M> {
         &self.cpus
     }
 
-    /// 이 런타임이 도는 길. [`Builder::start`](crate::Builder::start)로 띄운 준비 방식 런타임은 언제나
-    /// [`Io::Poll`]이다.
+    /// 이 런타임이 도는 길.
     pub fn io(&self) -> Io {
         self.io
     }

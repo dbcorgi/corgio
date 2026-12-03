@@ -1,6 +1,5 @@
 //! 런타임의 설정.
 
-use crate::completion;
 use crate::handler::{Context, Handler};
 use crate::runtime::{Config, Runtime};
 use crate::topology;
@@ -9,7 +8,6 @@ use std::net::SocketAddr;
 use std::thread;
 
 const DEFAULT_EVENT_CAPACITY: usize = 1024;
-const DEFAULT_TURN_BUDGET: usize = 64 * 1024;
 
 /// 스레드를 CPU에 어떻게 놓을지. [`Builder::placement`]로 정한다.
 ///
@@ -83,26 +81,26 @@ pub enum Balance {
     RoundRobin,
     /// 등록된 소켓이 가장 적은 스레드에 맡긴다.
     ///
-    /// 스레드마다 세는 값은 그 스레드에 지금 등록된 소켓 수([`Context::register`]·
-    /// [`Context::register_in`]으로 등록하고 아직 [`Context::deregister`]로 해제하지 않은 것)에, 그
-    /// 스레드로 보냈지만 아직 [`Handler::accepted`]에 전하지 않은 연결 수를 더한 것이다. 클라이언트
-    /// 연결뿐 아니라 백엔드 연결, 쉬는 연결, UDP 소켓 등 핸들러가 등록한 소켓은 모두 센다. 런타임의 리슨
-    /// 소켓과 [`Context::create_token`]으로 만든 자리는 세지 않는다. 연결이 한 번에 몰려와도 보낸 연결이
-    /// 곧바로 셈에 들어가므로 한 스레드로 몰리지 않는다.
+    /// 스레드마다 세는 값은 그 스레드의 소켓 표에 지금 든 소켓 수(받은 연결, 그 자리에서 실패하지 않은
+    /// [`Context::connect`], [`Context::attach`]로 들고, 아직 [`Context::close`]나 [`Context::detach`]로 떠나지
+    /// 않은 것)에, 그 스레드로 보냈지만 아직 [`Handler::accepted`]에 전하지 않은 연결 수를 더한 것이다.
+    /// 클라이언트 연결뿐 아니라 백엔드 연결, 쉬는 연결 등 핸들러가 가진 소켓은 모두 센다. 런타임의 리슨
+    /// 소켓은 세지 않는다. 연결이 한 번에 몰려와도 보낸 연결이 곧바로 셈에 들어가므로 한 스레드로 몰리지
+    /// 않는다.
     ///
     /// 가장 작은 값을 가진 스레드가 여럿이면, 연결마다 시작점을 하나씩 옮겨 가며 그 가운데 처음 만난
     /// 스레드에 맡긴다. 그래서 값이 같은 동안에는 돌아가며 맡긴다.
     ///
     /// 값은 대략이다. 리슨 소켓이 여럿이라 여러 스레드가 동시에 수락하면 같은 순간에 같은 스레드를 고를
-    /// 수 있고, 다른 스레드가 등록하거나 해제하는 중인 값을 읽을 수도 있다. 가장 적은 스레드를 정확히
+    /// 수 있고, 다른 스레드가 소켓을 넣거나 빼는 중인 값을 읽을 수도 있다. 가장 적은 스레드를 정확히
     /// 고르는 것이 아니라 스레드마다 소켓 수가 대략 고르게 되는 것이 목표다.
     ///
-    /// 세는 데 드는 비용은 등록·해제와 연결을 보낼 때마다 원자 연산 하나, 연결을 고를 때마다 스레드 수만큼
+    /// 세는 데 드는 비용은 소켓을 넣고 뺄 때와 연결을 보낼 때마다 원자 연산 하나, 연결을 고를 때마다 스레드 수만큼
     /// 원자 값을 읽는 것이다.
     FewestSources,
 }
 
-/// 완료 방식 런타임([`Builder::start_completion`])이 I/O를 하는 길. [`Builder::io`]로 고르고, 고른 길은
+/// 런타임([`Builder::start`])이 I/O를 하는 길. [`Builder::io`]로 고르고, 고른 길은
 /// [`Runtime::io`]로 안다.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -111,7 +109,7 @@ pub enum Io {
     /// 남기지 않는다(고를 것이 하나뿐이다).
     #[default]
     Auto,
-    /// io_uring 길. 이 빌드에는 없으므로 [`Builder::start_completion`]이
+    /// io_uring 길. 이 빌드에는 없으므로 [`Builder::start`]가
     /// [`Unsupported`](io::ErrorKind::Unsupported) 오류를 돌려준다.
     Uring,
     /// `mio`(Linux는 epoll, macOS는 kqueue, Windows는 IOCP) 위에서 런타임이 소켓을 대신 읽고 쓰는 길.
@@ -123,7 +121,6 @@ pub enum Io {
 pub struct Builder {
     threads: Option<usize>,
     event_capacity: usize,
-    turn_budget: usize,
     listen: Vec<SocketAddr>,
     placement: Placement,
     balance: Balance,
@@ -131,14 +128,12 @@ pub struct Builder {
 }
 
 impl Builder {
-    /// 기본 설정: 스레드 수는 [`std::thread::available_parallelism`], 이벤트 버퍼는 1024개,
-    /// 차례 예산은 64 KiB, 리슨 소켓은 없음, CPU에 고정하지 않음, 연결은 스레드에 돌아가며 맡김, 완료 방식의
-    /// 길은 [`Io::Auto`].
+    /// 기본 설정: 스레드 수는 [`std::thread::available_parallelism`], 이벤트 버퍼는 1024개, 리슨 소켓은 없음,
+    /// CPU에 고정하지 않음, 연결은 스레드에 돌아가며 맡김, 길은 [`Io::Auto`].
     pub fn new() -> Builder {
         Builder {
             threads: None,
             event_capacity: DEFAULT_EVENT_CAPACITY,
-            turn_budget: DEFAULT_TURN_BUDGET,
             listen: Vec::new(),
             placement: Placement::Unpinned,
             balance: Balance::RoundRobin,
@@ -158,13 +153,6 @@ impl Builder {
     /// 스레드가 Poll에서 한 번에 받는 이벤트 수의 상한. 넘치는 이벤트는 다음 주기에 받는다.
     pub fn event_capacity(mut self, events: usize) -> Builder {
         self.event_capacity = events;
-        self
-    }
-
-    /// 차례 예산: 한 번의 핸들러 호출에서 한 연결이 처리할 바이트 수의 상한.
-    /// 핸들러는 [`Context::turn_budget`]으로 읽어 스스로 지킨다.
-    pub fn turn_budget(mut self, bytes: usize) -> Builder {
-        self.turn_budget = bytes;
         self
     }
 
@@ -191,8 +179,7 @@ impl Builder {
         self
     }
 
-    /// 완료 방식 런타임이 I/O를 하는 길. 기본값은 [`Io::Auto`]다. [`start`](Builder::start)는 이 값을 보지
-    /// 않는다.
+    /// 런타임이 I/O를 하는 길. 기본값은 [`Io::Auto`]다.
     pub fn io(mut self, io: Io) -> Builder {
         self.io = io;
         self
@@ -202,43 +189,27 @@ impl Builder {
     ///
     /// `factory`는 스레드마다 그 스레드에서 한 번씩 불려 그 스레드의 핸들러를 만든다. 그래서 핸들러는
     /// `Send`가 아니어도 된다. `factory`가 받는 [`Context`]로 스레드 번호를 알 수 있고, 처음부터 필요한
-    /// 소스를 등록할 수도 있다. 이 함수는 `factory`가 다 불리기를 기다리지 않고 돌아온다.
+    /// 연결을 맺거나([`Context::connect`]) 그룹을 만들 수도 있다. 이 함수는 `factory`가 다 불리기를 기다리지
+    /// 않고 돌아온다.
     ///
     /// CPU에 고정할 때([`Placement::Cpus`], [`Placement::Auto`])는 모든 스레드가 고정을 마치기(또는
     /// 실패하기)를 기다린 뒤에 돌아오고, 고정하지 못한 스레드가 있으면 표준 오류에 한 줄을 찍는다.
-    ///
-    /// # Errors
-    ///
-    /// 스레드 수·이벤트 버퍼·차례 예산이 0이면 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려준다.
-    /// [`Placement::Cpus`]의 목록이 비었거나, 같은 CPU가 두 번 들었거나, 길이가 [`threads`](Builder::threads)로
-    /// 정한 스레드 수와 다를 때도, [`Placement::Auto`]에서 스레드 수가 후보 CPU 수보다 많을 때도 그렇다.
-    /// 고정에 실패한 것과 CPU 배치를 읽지 못한 것은 오류가 아니다.
-    /// 스레드 수를 알아내지 못했거나, Poll을 만들지 못했거나, 주소에 묶지 못했거나, 스레드를 띄우지
-    /// 못했으면 그 오류를 돌려준다. 오류를 돌려줄 때 남아 있는 스레드는 없다.
-    pub fn start<H, F>(self, factory: F) -> io::Result<Runtime<H::Message>>
-    where
-        H: Handler + 'static,
-        F: Fn(&mut Context<'_, H::Message>) -> H + Send + Sync + 'static,
-    {
-        let (config, unread) = self.config()?;
-        let runtime = Runtime::start(config, factory)?;
-        report_unread(unread);
-        Ok(runtime)
-    }
-
-    /// 완료 방식 핸들러([`completion::Handler`])로 스레드를 띄워 런타임을 시작한다. 설정과 `factory`의 뜻은
-    /// [`start`](Builder::start)와 같다. 차례 예산은 쓰지 않는다.
     ///
     /// 길은 [`io`](Builder::io)로 정한다. [`Io::Auto`]와 [`Io::Poll`]은 poll 길로 돈다.
     ///
     /// # Errors
     ///
-    /// [`start`](Builder::start)와 같다. 더해서 [`Io::Uring`]을 고르면 이 빌드에 io_uring 길이 없으므로
-    /// [`Unsupported`](io::ErrorKind::Unsupported)를 돌려준다.
-    pub fn start_completion<H, F>(self, factory: F) -> io::Result<Runtime<H::Message>>
+    /// 스레드 수·이벤트 버퍼가 0이면 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려준다.
+    /// [`Placement::Cpus`]의 목록이 비었거나, 같은 CPU가 두 번 들었거나, 길이가 [`threads`](Builder::threads)로
+    /// 정한 스레드 수와 다를 때도, [`Placement::Auto`]에서 스레드 수가 후보 CPU 수보다 많을 때도 그렇다.
+    /// 고정에 실패한 것과 CPU 배치를 읽지 못한 것은 오류가 아니다.
+    /// 스레드 수를 알아내지 못했거나, Poll을 만들지 못했거나, 주소에 묶지 못했거나, 스레드를 띄우지
+    /// 못했으면 그 오류를 돌려준다. 오류를 돌려줄 때 남아 있는 스레드는 없다. [`Io::Uring`]을 고르면 이 빌드에
+    /// io_uring 길이 없으므로 [`Unsupported`](io::ErrorKind::Unsupported)를 돌려준다.
+    pub fn start<H, F>(self, factory: F) -> io::Result<Runtime<H::Message>>
     where
-        H: completion::Handler + 'static,
-        F: Fn(&mut completion::Context<'_, H::Message>) -> H + Send + Sync + 'static,
+        H: Handler + 'static,
+        F: Fn(&mut Context<'_, H::Message>) -> H + Send + Sync + 'static,
     {
         let io =
             match self.io {
@@ -249,7 +220,7 @@ impl Builder {
                 )),
             };
         let (config, unread) = self.config()?;
-        let runtime = Runtime::start_completion(config, io, factory)?;
+        let runtime = Runtime::start(config, io, factory)?;
         report_unread(unread);
         Ok(runtime)
     }
@@ -284,7 +255,6 @@ impl Builder {
         for (name, value) in [
             ("threads", threads),
             ("event_capacity", self.event_capacity),
-            ("turn_budget", self.turn_budget),
         ] {
             if value == 0 {
                 return Err(io::Error::new(
@@ -296,7 +266,6 @@ impl Builder {
         let config = Config {
             threads,
             event_capacity: self.event_capacity,
-            turn_budget: self.turn_budget,
             listen: self.listen,
             cpus,
             balance: self.balance,

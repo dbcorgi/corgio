@@ -4,10 +4,9 @@
 //! 집합에 있다. 걸기·취소·옮기기는 집합에 넣고 빼는 일이라 O(log n)이고, 가장 가까운 기한은 집합의
 //! 맨 앞이다. 울리기 전에 취소되거나 뒤로 밀리는 타이머가 대부분이어도 남는 찌꺼기가 없다.
 //!
-//! 번호에는 [`Id`](crate::Id)처럼 자리 번호와 세대를 싣는다. 울리거나 취소된 타이머의 번호는 죽고,
+//! 번호에는 [`Sock`](crate::Sock)처럼 자리 번호와 세대를 싣는다. 울리거나 취소된 타이머의 번호는 죽고,
 //! 같은 자리가 다시 쓰여도 세대가 달라 옛 번호와 맞지 않는다.
 
-use crate::sources::Id;
 use std::collections::BTreeSet;
 use std::time::Instant;
 
@@ -43,10 +42,8 @@ impl TimerId {
 pub(crate) enum Owner {
     /// 핸들러가 건 타이머. 걸 때 받은 값과 함께 [`Handler::timer`](crate::Handler::timer)로 간다.
     Handler(usize),
-    /// 런타임이 건 타이머. 울리면 이 번호의 소스에 차례를 준다.
-    Turn(Id),
-    /// 완료 방식 poll 길이 수락에 실패한 뒤 건 재시도 타이머. 울리면 이 스레드의 이 자리(그 스레드가 가진 리슨
-    /// 소켓 목록의 위치)의 리슨 소켓이 다시 수락한다. 준비 방식 루프는 이 갈래를 만들지 않는다.
+    /// poll 길이 수락에 실패한 뒤 건 재시도 타이머. 울리면 이 스레드의 이 자리(그 스레드가 가진 리슨 소켓
+    /// 목록의 위치)의 리슨 소켓이 다시 수락한다.
     ListenRetry(usize),
 }
 
@@ -233,13 +230,10 @@ mod tests {
         assert_eq!(timers.owner(cancelled), None);
 
         // 같은 자리를 다시 쓴 새 타이머는 옛 번호와 같지 않고, 옛 번호로는 건드릴 수 없다.
-        let reused = timers.set(Some(start), Owner::Turn(Id::from_token(mio::Token(7))));
+        let reused = timers.set(Some(start), Owner::ListenRetry(7));
         assert_ne!(reused, cancelled);
         assert!(!timers.cancel(cancelled));
-        assert_eq!(
-            timers.owner(reused),
-            Some(Owner::Turn(Id::from_token(mio::Token(7))))
-        );
+        assert_eq!(timers.owner(reused), Some(Owner::ListenRetry(7)));
 
         let fired = fire(&mut timers, start);
         assert_eq!(fired.len(), 2);

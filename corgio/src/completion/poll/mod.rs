@@ -1,9 +1,0 @@
-//! poll 길: epoll·kqueue·IOCP(`mio`) 위에서 런타임이 소켓을 대신 읽고 쓰고, 그 결과를 완료로 넘긴다.
-//!
-//! - `pool`: 버퍼 묶음(`Box<[u8]>` 2048개와 남은 번호 줄)
-//! - `socks`: 소켓 표와 소켓마다 걸린 요청, 핸들러에 전할 완료 줄
-//! - `run`: 스레드 하나의 루프(수락 분배, 타이머, 메시지, 멈춤)
-
-pub(crate) mod pool;
-pub(crate) mod run;
-pub(crate) mod socks;
