@@ -83,9 +83,6 @@ impl<M: Send + 'static> Runtime<M> {
             drivers[listen::home(index, config.threads)].listen(listener)?;
         }
 
-        let factory = Arc::new(factory);
-        // CPU에 고정할 때만 스레드마다 (스레드 번호, CPU, 고정 결과)를 알려 오는 길을 만든다.
-        let reports = config.cpus.as_ref().map(|_| mpsc::channel());
         // 여기서부터 실패하면 runtime이 버려지면서 이미 띄운 스레드를 멈추고 기다린다.
         let mut runtime = Runtime {
             handle,
@@ -93,12 +90,32 @@ impl<M: Send + 'static> Runtime<M> {
             local_addrs,
             cpus: vec![None; config.threads],
         };
-        for (thread, driver) in drivers.into_iter().enumerate() {
-            let factory = Arc::clone(&factory);
-            let stop = StopOnExit(runtime.handle.clone());
-            let pin = config
-                .cpus
-                .as_ref()
+        runtime.spawn(config.cpus.as_deref(), drivers, move |driver, cpu| {
+            driver.run(cpu, |cx| factory(cx))
+        })?;
+        Ok(runtime)
+    }
+
+    /// `loops`의 값마다 스레드를 하나씩 띄워 그 값과 고정된 CPU로 `run`을 부른다. 스레드 번호는 `loops`의
+    /// 순서이고, 스레드 이름은 `corgio-<번호>`다. `cpus`가 있으면 `run`을 부르기 전에 스레드를 `cpus[번호]`에
+    /// 고정하고, 모든 스레드의 고정 결과를 받아 `cpus`에 적은 뒤에 돌아온다. 고정하지 못한 스레드는 표준
+    /// 오류에 알린다. 스레드가 어떻게 끝나든 런타임 전체를 멈춘다.
+    ///
+    /// 스레드를 띄우지 못하면 그 오류를 돌려준다. 이미 띄운 스레드는 `threads`에 들어 있으므로, 런타임이
+    /// 버려질 때 멈추고 기다린다.
+    fn spawn<T, R>(&mut self, cpus: Option<&[usize]>, loops: Vec<T>, run: R) -> io::Result<()>
+    where
+        T: Send + 'static,
+        R: Fn(T, Option<usize>) -> io::Result<()> + Send + Sync + 'static,
+    {
+        let threads = loops.len();
+        let run = Arc::new(run);
+        // CPU에 고정할 때만 스레드마다 (스레드 번호, CPU, 고정 결과)를 알려 오는 길을 만든다.
+        let reports = cpus.map(|_| mpsc::channel());
+        for (thread, body) in loops.into_iter().enumerate() {
+            let run = Arc::clone(&run);
+            let stop = StopOnExit(self.handle.clone());
+            let pin = cpus
                 .zip(reports.as_ref())
                 .map(|(cpus, (report, _))| (cpus[thread], report.clone()));
             let spawned = thread::Builder::new()
@@ -109,13 +126,13 @@ impl<M: Send + 'static> Runtime<M> {
                     let cpu = pin.and_then(|(cpu, report)| {
                         let result = affinity::pin_current_thread(cpu);
                         let pinned = result.is_ok();
-                        // 받는 쪽은 start가 돌아올 때까지 살아 있고, 그 전에 실패하면 결과가 필요 없다.
+                        // 받는 쪽은 spawn이 돌아올 때까지 살아 있고, 그 전에 실패하면 결과가 필요 없다.
                         let _ = report.send((thread, cpu, result));
                         pinned.then_some(cpu)
                     });
-                    driver.run(cpu, |cx| factory(cx))
+                    run(body, cpu)
                 })?;
-            runtime.threads.push(spawned);
+            self.threads.push(spawned);
         }
         if let Some((report, results)) = reports {
             // 스레드들이 보낸 뒤 각자의 보내는 쪽을 버리므로, 여기 것까지 버리면 모두 받은 뒤에 끝난다.
@@ -123,13 +140,13 @@ impl<M: Send + 'static> Runtime<M> {
             let mut failures = Vec::new();
             for (thread, cpu, result) in results {
                 match result {
-                    Ok(()) => runtime.cpus[thread] = Some(cpu),
+                    Ok(()) => self.cpus[thread] = Some(cpu),
                     Err(error) => failures.push((thread, cpu, error)),
                 }
             }
-            report_failures(failures, config.threads);
+            report_failures(failures, threads);
         }
-        Ok(runtime)
+        Ok(())
     }
 }
 

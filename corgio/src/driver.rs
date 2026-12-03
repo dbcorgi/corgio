@@ -28,7 +28,7 @@
 //!
 //! 멈춤 표시는 Poll에서 돌아온 직후에만 본다. 한 주기를 돌던 스레드는 그 주기를 마저 돌고 끝난다.
 
-use crate::handle::{Handle, Mail, Remote};
+use crate::handle::{Handle, Mail, Remote, Wake};
 use crate::handler::{Context, Handler};
 use crate::listen::{self, Listener};
 use crate::shares::Group;
@@ -75,7 +75,7 @@ pub(crate) struct Seat<M> {
 /// Poll 하나에 waker는 하나만 둘 수 있다.
 pub(crate) fn seat<M>() -> io::Result<(Seat<M>, Remote<M>)> {
     let poll = Poll::new()?;
-    let waker = Waker::new(poll.registry(), WAKER)?;
+    let waker = Wake::Mio(Waker::new(poll.registry(), WAKER)?);
     let (sender, inbox) = mpsc::channel();
     Ok((Seat { poll, inbox }, Remote { sender, waker }))
 }

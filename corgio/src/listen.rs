@@ -1,6 +1,6 @@
 //! 리슨 소켓: 연결을 수락해 스레드에 나눠 준다.
 
-use crate::handle::Mail;
+use crate::handle::{Handle, Mail};
 use crate::handler::{Context, Handler};
 use crate::net::TcpStream;
 use crate::raw::RawSource;
@@ -180,6 +180,24 @@ fn is_per_connection(error: &io::Error) -> bool {
         .is_some_and(|code| errno::PER_CONNECTION.contains(&code))
 }
 
+/// 한 번 수락한 결과([`Listener::accept_one`]).
+enum Accept {
+    /// 이 스레드가 맡을 연결.
+    Local(TcpStream, SocketAddr),
+    /// `thread`번 스레드에 넘길 연결.
+    Remote {
+        thread: usize,
+        stream: TcpStream,
+        peer: SocketAddr,
+    },
+    /// 수락할 연결이 더 없다(WouldBlock).
+    Drained,
+    /// 신호로 끊겼거나 연결 하나에 그치는 오류가 나서 그 연결을 건너뛰었다. 곧바로 다시 수락해도 된다.
+    Skipped,
+    /// 연결 하나에 그치지 않는 오류(파일 디스크립터 부족 등). 곧바로 다시 수락해도 같은 결과일 수 있다.
+    Failed(io::Error),
+}
+
 pub(crate) struct Listener {
     // Builder::listen을 부른 순서.
     index: usize,
@@ -237,45 +255,32 @@ impl Listener {
             return;
         }
         for _ in 0..ACCEPT_BATCH {
-            match self.inner.accept() {
-                Ok((stream, peer)) => {
-                    let stream = TcpStream::from_mio(stream);
-                    let start = assign(cx.handle.next_accepted(), cx.threads());
-                    let thread = if cx.count_sources {
-                        // 다른 스레드가 읽는 동안 바꾼 값은 그대로 받아들인다(값은 대략이다).
-                        let sources = cx.handle.sources();
-                        fewest(sources.len(), start, |thread| {
-                            sources[thread].load(Ordering::Relaxed)
-                        })
-                    } else {
-                        start
-                    };
-                    if thread == cx.thread {
-                        deliver(handler, cx, self.index, stream, peer);
-                    } else {
-                        if cx.count_sources {
-                            cx.handle.add_source(thread);
-                        }
-                        // 맡을 스레드가 이미 끝났으면(런타임이 멈추는 중) 연결은 돌아와 여기서 닫힌다.
-                        let posted = cx.handle.post(
-                            thread,
-                            Mail::Accepted {
-                                listener: self.index,
-                                stream,
-                                peer,
-                            },
-                        );
-                        if posted.is_err() && cx.count_sources {
-                            cx.handle.remove_source(thread);
-                        }
+            match self.accept_one(cx.handle, cx.thread, cx.count_sources) {
+                Accept::Local(stream, peer) => deliver(handler, cx, self.index, stream, peer),
+                Accept::Remote {
+                    thread,
+                    stream,
+                    peer,
+                } => {
+                    if cx.count_sources {
+                        cx.handle.add_source(thread);
+                    }
+                    // 맡을 스레드가 이미 끝났으면(런타임이 멈추는 중) 연결은 돌아와 여기서 닫힌다.
+                    let posted = cx.handle.post(
+                        thread,
+                        Mail::Accepted {
+                            listener: self.index,
+                            stream,
+                            peer,
+                        },
+                    );
+                    if posted.is_err() && cx.count_sources {
+                        cx.handle.remove_source(thread);
                     }
                 }
-                Err(error) if error.kind() == ErrorKind::WouldBlock => return,
-                // 신호로 끊긴 호출은 다시 부르고, 연결 하나에 그치는 오류는 그 연결만 건너뛴다.
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                Err(error) if is_per_connection(&error) => {}
-                // 그 밖의 오류(파일 디스크립터 부족 등)는 곧바로 다시 불러도 같은 결과일 수 있다.
-                Err(error) => {
+                Accept::Drained => return,
+                Accept::Skipped => {}
+                Accept::Failed(error) => {
                     let retry_at = Instant::now() + ACCEPT_RETRY_DELAY;
                     self.retry = Some(cx.timers.set(Some(retry_at), Owner::Turn(id)));
                     return handler.accept_error(cx, self.index, error);
@@ -283,6 +288,43 @@ impl Listener {
             }
         }
         cx.request_turn(id);
+    }
+
+    /// 연결을 하나 수락하고 맡을 스레드를 고른다. 런타임이 받은 연결의 순번으로 돌아가며 고르고(`assign`),
+    /// 소켓 수를 세면(`count_sources`) 그 순번의 스레드부터 훑어 센 수가 가장 작은 스레드를 고른다
+    /// (`fewest`). 고른 스레드가 `thread`(이 스레드)이면 [`Accept::Local`], 아니면 [`Accept::Remote`]다.
+    ///
+    /// 연결을 넘기는 일, 핸들러를 부르는 일, 재시도 타이머와 다음 차례는 부르는 쪽이 정한다.
+    fn accept_one<M>(&self, handle: &Handle<M>, thread: usize, count_sources: bool) -> Accept {
+        match self.inner.accept() {
+            Ok((stream, peer)) => {
+                let stream = TcpStream::from_mio(stream);
+                let start = assign(handle.next_accepted(), handle.threads());
+                let chosen = if count_sources {
+                    // 다른 스레드가 읽는 동안 바꾼 값은 그대로 받아들인다(값은 대략이다).
+                    let sources = handle.sources();
+                    fewest(sources.len(), start, |thread| {
+                        sources[thread].load(Ordering::Relaxed)
+                    })
+                } else {
+                    start
+                };
+                if chosen == thread {
+                    Accept::Local(stream, peer)
+                } else {
+                    Accept::Remote {
+                        thread: chosen,
+                        stream,
+                        peer,
+                    }
+                }
+            }
+            Err(error) if error.kind() == ErrorKind::WouldBlock => Accept::Drained,
+            // 신호로 끊긴 호출은 다시 부르고, 연결 하나에 그치는 오류는 그 연결만 건너뛴다.
+            Err(error) if error.kind() == ErrorKind::Interrupted => Accept::Skipped,
+            Err(error) if is_per_connection(&error) => Accept::Skipped,
+            Err(error) => Accept::Failed(error),
+        }
     }
 }
 

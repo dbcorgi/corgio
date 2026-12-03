@@ -4,6 +4,7 @@ use crate::net::TcpStream;
 use mio::Waker;
 use std::error::Error;
 use std::fmt;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
@@ -21,10 +22,25 @@ pub(crate) enum Mail<M> {
     Message(M),
 }
 
-/// 스레드 하나의 메시지 큐에 넣는 쪽 끝과, 그 스레드의 Poll을 깨우는 waker.
+/// 스레드 하나의 메시지 큐에 넣는 쪽 끝과, 그 스레드를 깨우는 길.
 pub(crate) struct Remote<M> {
     pub(crate) sender: Sender<Mail<M>>,
-    pub(crate) waker: Waker,
+    pub(crate) waker: Wake,
+}
+
+/// 잠든 스레드를 깨우는 길.
+pub(crate) enum Wake {
+    /// 그 스레드의 Poll에 등록한 mio waker.
+    Mio(Waker),
+}
+
+impl Wake {
+    /// 그 스레드를 깨운다.
+    pub(crate) fn wake(&self) -> io::Result<()> {
+        match self {
+            Wake::Mio(waker) => waker.wake(),
+        }
+    }
 }
 
 struct Shared<M> {
