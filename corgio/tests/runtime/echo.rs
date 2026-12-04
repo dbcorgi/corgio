@@ -1,6 +1,7 @@
-//! 받은 것을 돌려보내는 핸들러. 여러 연결이 버퍼보다 큰 데이터를 빠짐없이 차례대로 돌려받고, 모든 스레드에서
-//! 작은 메시지가 오가고, 보내기만 닫은 클라이언트도 나머지를 받고, 이벤트 버퍼보다 많은 이벤트도 잃지 않는다.
-//! 뒤의 셋은 옛 준비 방식 테스트(`tests/echo.rs`)에서 옮겼다.
+//! A handler that sends back what it receives. Several connections get back data larger than a buffer completely
+//! and in order, small messages go back and forth on every thread, a client that closed only its send side still
+//! receives the rest, and events beyond the event buffer are not lost.
+//! The last three were moved from the old readiness-based tests (`tests/echo.rs`).
 
 use crate::common::{builder, connect, TIMEOUT};
 use corgio::Runtime;
@@ -9,18 +10,19 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::thread;
 
-// 연결마다 보내는 바이트 수. 한 번 읽기(`read_size`)보다 커서 여러 번 받고 여러 번 보낸다.
+// The number of bytes sent per connection. It is larger than one read (`read_size`), so it is received and sent
+// several times.
 const LEN: usize = 1024 * 1024;
 const CLIENTS: usize = 4;
 
 struct Conn {
     sock: Sock,
-    // 돌려보내는 중인 버퍼.
+    // The buffer being sent back.
     sending: Option<Buf>,
 }
 
-// 연결마다 한 번 받기를 걸고, 받은 버퍼를 다 돌려보낸 뒤에 다음 받기를 건다. 토큰은 연결 번호 × 2에 받기면
-// 0, 보내기면 1을 더한 것이다.
+// Arms a one-shot receive per connection, and arms the next receive after the received buffer has been sent back
+// in full. The token is the connection number × 2, plus 0 for a receive or 1 for a send.
 struct Echo {
     conns: Vec<Option<Conn>>,
 }
@@ -60,7 +62,7 @@ impl Handler for Echo {
                 }
             }
             Completion::Done(_) => {}
-            // EOF나 오류. 닫는다.
+            // EOF or an error. Closes.
             _ => {
                 if let Some(buf) = conn.sending.take() {
                     cx.release(buf);
@@ -95,7 +97,7 @@ fn echoes_large_payloads_on_many_connections() {
                 stream.write_all(&payload).unwrap();
                 let echoed = reading.join().unwrap();
                 assert!(echoed == expected, "echo differs");
-                // 닫으면 핸들러가 EOF를 받아 닫는다. 그 뒤 읽기는 0이다.
+                // On close, the handler gets EOF and closes. Reads after that return 0.
                 stream.shutdown(std::net::Shutdown::Write).unwrap();
                 stream.set_read_timeout(Some(TIMEOUT)).unwrap();
                 assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
@@ -109,8 +111,9 @@ fn echoes_large_payloads_on_many_connections() {
     runtime.join().unwrap();
 }
 
-/// B-8. 잡는 결함: 버퍼 크기가 기본값이 아닐 때 받은 바이트의 범위나 보낼 범위가 버퍼 크기와 어긋나 바이트를 잃거나
-/// 바꾼다. 16 KiB·64 KiB·256 KiB 버퍼에서 1 MiB를 돌려받는다(`read_size`는 정하지 않아 `max(64 KiB, buffer_size)`).
+/// B-8. The defect it catches: when the buffer size is not the default, the range of received bytes or the range
+/// to send disagrees with the buffer size, and bytes are lost or changed. It gets 1 MiB back with 16 KiB, 64 KiB,
+/// and 256 KiB buffers (`read_size` is not set, so it is `max(64 KiB, buffer_size)`).
 #[test]
 fn echoes_one_mebibyte_at_every_buffer_size() {
     for size in [16 << 10, 64 << 10, 256 << 10] {
@@ -137,7 +140,7 @@ fn echoes_one_mebibyte_at_every_buffer_size() {
     }
 }
 
-// 옮긴 테스트의 스레드 수.
+// The thread count of the moved tests.
 const THREADS: usize = 3;
 
 fn start(event_capacity: usize) -> (Runtime<()>, SocketAddr) {
@@ -151,7 +154,7 @@ fn start(event_capacity: usize) -> (Runtime<()>, SocketAddr) {
     (runtime, addr)
 }
 
-// 테스트마다 같은 내용이 나오는 의사 난수 바이트(xorshift).
+// Pseudo-random bytes that come out the same in every test run (xorshift).
 fn payload(len: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     (0..len)
@@ -167,7 +170,7 @@ fn payload(len: usize) -> Vec<u8> {
 #[test]
 fn small_messages_round_trip_on_every_thread() {
     let (runtime, addr) = start(1024);
-    // 연결은 스레드에 돌아가며 맡겨지므로 스레드 수의 두 배면 모든 스레드를 두 번씩 거친다.
+    // Connections are assigned to threads in turn, so twice the thread count passes through every thread twice.
     let mut clients: Vec<_> = (0..2 * THREADS).map(|_| connect(addr)).collect();
     for round in 0..3 {
         for (i, client) in clients.iter_mut().enumerate() {
@@ -189,17 +192,18 @@ fn half_closed_client_still_receives_the_rest() {
     let (runtime, addr) = start(1024);
     let sent = payload(LEN);
 
-    // 소켓 하나를 두 스레드가 함께 쓴다. 복제(`try_clone`)해서 나눠 쓰지 않는다. Windows에서는 연결을 맺은
-    // 직후에 복제한 소켓이 아직 맺어지지 않은 소켓으로 다뤄져, 그 소켓으로 보내기를 닫으면
-    // 오류(WSAENOTCONN)가 나는 일이 있다.
+    // Two threads share one socket. It is not split by cloning (`try_clone`). On Windows a socket cloned right
+    // after the connection is established can be treated as not yet connected, and shutting down sending on it
+    // can fail with an error (WSAENOTCONN).
     let client = connect(addr);
     let received = thread::scope(|scope| {
         scope.spawn(|| {
             (&client).write_all(&sent).unwrap();
-            // 보내기만 끝낸다. 받는 쪽은 열려 있다.
+            // Ends only the send side. The receive side stays open.
             client.shutdown(Shutdown::Write).unwrap();
         });
-        // 서버는 받은 것을 모두 돌려보낸 뒤에야 닫으므로, 끝(EOF)까지 읽으면 보낸 것 전부여야 한다.
+        // The server closes only after sending back everything it received, so reading to the end (EOF) must
+        // yield everything sent.
         let mut received = Vec::new();
         (&client).read_to_end(&mut received).unwrap();
         received
@@ -216,10 +220,11 @@ fn half_closed_client_still_receives_the_rest() {
 
 #[test]
 fn events_beyond_the_buffer_capacity_are_not_lost() {
-    // 이벤트 버퍼가 하나뿐이면 한 바퀴에 이벤트 하나만 받는다. 나머지는 다음 바퀴에 받아야 한다.
+    // With an event buffer of one, only one event is received per round. The rest must be received in later
+    // rounds.
     let (runtime, addr) = start(1);
     let mut clients: Vec<_> = (0..4 * THREADS).map(|_| connect(addr)).collect();
-    // 모든 연결에 먼저 써서 이벤트가 한꺼번에 쌓이게 한 뒤에 답을 읽는다.
+    // Writes to every connection first so events pile up at once, then reads the replies.
     for (i, client) in clients.iter_mut().enumerate() {
         client
             .write_all(format!("client {i:02}").as_bytes())

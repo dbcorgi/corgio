@@ -1,4 +1,4 @@
-//! 런타임의 설정.
+//! Runtime settings.
 
 use crate::buf::{Sizes, DEFAULT_BUFFER_MEMORY, DEFAULT_BUFFER_SIZE, DEFAULT_READ_SIZE};
 use crate::handler::{Context, Handler};
@@ -10,132 +10,144 @@ use std::thread;
 
 const DEFAULT_EVENT_CAPACITY: usize = 1024;
 
-/// 스레드를 CPU에 어떻게 놓을지. [`Builder::placement`]로 정한다.
+/// How threads are placed on CPUs. Set with [`Builder::placement`].
 ///
-/// CPU 번호는 OS의 논리 CPU 번호다.
+/// CPU numbers are the OS's logical CPU numbers.
 ///
-/// - Linux: 커널이 매긴 논리 CPU 번호(`taskset`, `/proc/cpuinfo`의 `processor`와 같다).
-/// - Windows: 프로세서 그룹을 그룹 순서대로 이어 붙여 센 번호. 그룹 `g`의 `k`번 프로세서는 `g`보다 앞선
-///   그룹들의 활성 프로세서 수를 더한 값에 `k`를 더한 번호다.
-/// - 그 밖의 OS(macOS 포함)는 고정을 지원하지 않는다.
+/// - Linux: the logical CPU number the kernel assigns (the same as `taskset` and `processor` in `/proc/cpuinfo`).
+/// - Windows: the number counted by joining processor groups in group order. Processor `k` of group `g` has the
+///   number `k` plus the active processor counts of the groups before `g`.
+/// - Other OSes (macOS included) do not support pinning.
 ///
-/// 고정에 실패한 스레드는 고정되지 않은 채로 돈다. 런타임은 그래도 시작되고, 시작할 때 실패한 스레드와
-/// 원인을 표준 오류에 한 줄로 찍는다. 어느 스레드가 고정됐는지는 [`Runtime::cpus`]와 [`Context::cpu`]로
-/// 안다.
+/// A thread that fails to pin runs unpinned. The runtime still starts, and at startup prints the failed threads
+/// and the cause to standard error in one line. [`Runtime::cpus`] and [`Context::cpu`] tell which threads are
+/// pinned.
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Placement {
-    /// 고정하지 않는다. 운영체제가 스레드를 놓는다. 기본값.
+    /// No pinning. The operating system places the threads. The default.
     #[default]
     Unpinned,
-    /// i번 스레드를 `cpus[i]`번 CPU에 고정한다. 스레드는 핸들러를 만드는 함수를 부르기 전에 고정되므로,
-    /// 핸들러가 처음 쓰는 메모리는 고정된 CPU에서 처음 닿는다.
+    /// Pins thread i to CPU `cpus[i]`. A thread is pinned before it calls the function that makes the handler,
+    /// so the memory the handler first uses is first touched on the pinned CPU.
     Cpus(Vec<usize>),
-    /// 장비의 CPU 배치(NUMA 노드와 물리 코어)를 읽어 스레드마다 CPU를 골라 고정한다. 고정한 뒤의 동작은
-    /// [`Placement::Cpus`]와 같다.
+    /// Reads the machine's CPU layout (NUMA nodes and physical cores), picks a CPU for each thread, and pins it.
+    /// After pinning it behaves like [`Placement::Cpus`].
     ///
-    /// 고르는 CPU는 후보 CPU 가운데서만 나온다. Linux에서는 [`start`](Builder::start)를 부른 스레드가 돌 수
-    /// 있는 CPU(`sched_getaffinity`, `taskset`과 cgroup의 cpuset을 따른다)다. 따로 고정하지 않은 스레드는
-    /// 프로세스의 것을 물려받으므로 보통 프로세스가 돌 수 있는 CPU와 같지만, 부른 스레드를 CPU 하나에
-    /// 고정해 두었으면 후보도 그 하나뿐이다. Windows에서는 프로세서 그룹이 하나면 프로세스의 친화도
-    /// 마스크이고, 여럿이면 모든 그룹의 활성 프로세서다.
+    /// The chosen CPUs come only from the candidate CPUs. On Linux these are the CPUs the thread that called
+    /// [`start`](Builder::start) may run on (`sched_getaffinity`, following `taskset` and the cgroup's cpuset).
+    /// A thread that is not pinned separately inherits the process's set, so this is usually the CPUs the
+    /// process may run on; but if the calling thread is pinned to one CPU, that one CPU is the only candidate.
+    /// On Windows it is the process's affinity mask when there is one processor group, and the active
+    /// processors of all groups when there are several.
     ///
-    /// 노드마다 물리 코어 하나에 CPU 하나씩(코어에서 가장 작은 번호, 코어는 그 번호의 오름차순) 먼저
-    /// 늘어놓고, 남은 하이퍼스레드를 그 뒤에 같은 방식으로 늘어놓는다. 노드를 쓰는 순서는 [`Numa`]가
-    /// 정하고, i번 스레드가 그렇게 만든 목록의 i번째 CPU를 받는다. [`threads`](Builder::threads)를 부르지
-    /// 않았으면 후보 CPU 수와 [`std::thread::available_parallelism`] 가운데 작은 쪽이 스레드 수이고, 목록의
-    /// 앞에서부터 그만큼 쓴다. cgroup의 CPU 할당량(`docker --cpus`)은 후보 CPU를 줄이지 않고
-    /// `available_parallelism`만 줄이기 때문이다. 스레드 수가 후보 CPU 수보다 많으면 설정 실수로 본다.
+    /// For each node, it first lists one CPU per physical core (the smallest number in the core, cores in
+    /// ascending order of that number), then lists the remaining hyperthreads after them in the same way.
+    /// [`Numa`] decides the order in which nodes are used, and thread i gets the ith CPU of the resulting list.
+    /// If [`threads`](Builder::threads) was not called, the thread count is the smaller of the candidate CPU
+    /// count and [`std::thread::available_parallelism`], and that many are taken from the front of the list.
+    /// This is because the cgroup's CPU quota (`docker --cpus`) does not reduce the candidate CPUs and reduces
+    /// only `available_parallelism`. A thread count larger than the candidate CPU count is treated as a
+    /// configuration mistake.
     ///
-    /// 순서는 [`start`](Builder::start)가 한 번 정하고, 그 뒤에 CPU가 켜지거나 꺼지거나 프로세스가 돌 수
-    /// 있는 CPU가 바뀌어도 따라가지 않는다. CPU 배치를 읽지 못하면(macOS처럼 지원하지 않는 OS, sysfs가
-    /// 없는 Linux) 런타임은 고정하지 않은 채로 시작되고, 시작할 때 원인을 표준 오류에 한 줄로 찍는다.
+    /// [`start`](Builder::start) decides the order once, and does not follow later changes when CPUs go online
+    /// or offline or the CPUs the process may run on change. If the CPU layout cannot be read (an OS without
+    /// support such as macOS, or Linux without sysfs), the runtime starts unpinned and at startup prints the
+    /// cause to standard error in one line.
     Auto(Numa),
 }
 
-/// 자동 배치에서 NUMA 노드를 쓰는 순서. 기본값은 두지 않는다.
+/// The order in which automatic placement uses NUMA nodes. There is no default.
 ///
-/// 192 vCPU 장비(소켓 1개, NUMA 노드 3개)에서 스레드 32개로 쟀을 때, `Fill`의 지연 p99가 `Interleave`보다
-/// 낮았다(0.53\~0.60 ms 대 0.71\~0.73 ms). 소켓이 둘인 장비에서는 부하 발생기가 노드 0에 있으면 `Fill`이
-/// 가장 빨랐고, 노드 1에 있으면 가장 느렸다. `Fill`은 노드 0부터 채우므로, 트래픽이 노드 0 쪽으로 오갈 때
-/// 쓴다. 수치는 README의 「Performance」에 있다.
+/// Measured with 32 threads on a 192 vCPU machine (1 socket, 3 NUMA nodes), the latency p99 of `Fill` was
+/// lower than that of `Interleave` (0.53\~0.60 ms versus 0.71\~0.73 ms). On a two-socket machine, `Fill` was
+/// the fastest when the load generator was on node 0, and the slowest when it was on node 1. `Fill` fills from
+/// node 0, so use it when traffic flows on the node 0 side. The numbers are in "Performance" in the README.
 ///
-/// 노드는 번호의 오름차순으로 쓰고, 후보 CPU가 하나도 없는 노드는 없는 셈이다. 노드가 하나뿐이면 두 값은
-/// 같은 순서를 만든다.
+/// Nodes are used in ascending order of their numbers, and a node with no candidate CPU counts as absent. With
+/// only one node, both values produce the same order.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Numa {
-    /// 노드 하나를 다 채운 뒤에 다음 노드로 넘어간다. 스레드가 적으면 한 노드에 모인다.
+    /// Fills one node completely before moving to the next node. With few threads, they gather on one node.
     Fill,
-    /// 노드를 돌아가며 하나씩 고른다(노드 0, 노드 1, …, 다시 노드 0). CPU를 다 쓴 노드는 건너뛴다.
-    /// 스레드가 노드마다 고르게 나뉜다.
+    /// Picks one CPU from each node in turn (node 0, node 1, …, node 0 again). A node whose CPUs are all used
+    /// is skipped. Threads are spread evenly across nodes.
     Interleave,
 }
 
-/// 수락한 연결을 어느 스레드에 맡길지. [`Builder::balance`]로 정한다.
+/// Which thread an accepted connection is handed to. Set with [`Builder::balance`].
 ///
-/// poll 길에서만 쓴다. io_uring 길에서는 스레드마다 같은 주소에 SO_REUSEPORT 리슨 소켓을 열고 커널이 연결을
-/// 나누므로 쓰지 않는다([`Io::Uring`]).
+/// Used only on the poll path. The io_uring path does not use it, because each thread opens an SO_REUSEPORT
+/// listening socket on the same address and the kernel splits the connections ([`Io::Uring`]).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Balance {
-    /// 수락한 순서대로 스레드에 돌아가며 맡긴다. 런타임이 `n`번째(0부터, 리슨 소켓을 통틀어 센다)로
-    /// 수락한 연결은 `n % 스레드 수`번 스레드에 맡겨진다. 기본값. 스레드 사이에 세는 것이 없다.
+    /// Hands connections to threads in turn, in the order they are accepted. The `n`th connection the runtime
+    /// accepts (from 0, counted across all listening sockets) goes to thread `n % thread count`. The default.
+    /// Nothing is counted between threads.
     #[default]
     RoundRobin,
-    /// 등록된 소켓이 가장 적은 스레드에 맡긴다.
+    /// Hands the connection to the thread with the fewest registered sockets.
     ///
-    /// 스레드마다 세는 값은 그 스레드의 소켓 표에 지금 든 소켓 수(받은 연결, 그 자리에서 실패하지 않은
-    /// [`Context::connect`], [`Context::attach`]로 들고, 아직 [`Context::close`]나 [`Context::detach`]로 떠나지
-    /// 않은 것)에, 그 스레드로 보냈지만 아직 [`Handler::accepted`]에 전하지 않은 연결 수를 더한 것이다.
-    /// 클라이언트 연결뿐 아니라 백엔드 연결, 쉬는 연결 등 핸들러가 가진 소켓은 모두 센다. 런타임의 리슨
-    /// 소켓은 세지 않는다. 연결이 한 번에 몰려와도 보낸 연결이 곧바로 셈에 들어가므로 한 스레드로 몰리지
-    /// 않는다.
+    /// The value counted per thread is the number of sockets now in that thread's socket table (accepted
+    /// connections, [`Context::connect`] calls that did not fail on the spot, and sockets entered with
+    /// [`Context::attach`], that have not yet left with [`Context::close`] or [`Context::detach`]), plus the
+    /// number of connections sent to that thread but not yet delivered to [`Handler::accepted`]. Every socket
+    /// the handler has is counted, not only client connections but also backend connections, idle connections,
+    /// and so on. The runtime's listening sockets are not counted. Even when connections arrive all at once, a
+    /// sent connection enters the count right away, so they do not pile onto one thread.
     ///
-    /// 가장 작은 값을 가진 스레드가 여럿이면, 연결마다 시작점을 하나씩 옮겨 가며 그 가운데 처음 만난
-    /// 스레드에 맡긴다. 그래서 값이 같은 동안에는 돌아가며 맡긴다.
+    /// If several threads have the smallest value, the starting point moves by one for each connection and the
+    /// connection goes to the first such thread found. So while the values are equal, connections go in turn.
     ///
-    /// 값은 대략이다. 리슨 소켓이 여럿이라 여러 스레드가 동시에 수락하면 같은 순간에 같은 스레드를 고를
-    /// 수 있고, 다른 스레드가 소켓을 넣거나 빼는 중인 값을 읽을 수도 있다. 가장 적은 스레드를 정확히
-    /// 고르는 것이 아니라 스레드마다 소켓 수가 대략 고르게 되는 것이 목표다.
+    /// The value is approximate. With several listening sockets, several threads accepting at the same time can
+    /// pick the same thread at the same moment, and a thread can read a value while another thread is adding or
+    /// removing a socket. The goal is not to pick the thread with the fewest exactly, but to keep the socket
+    /// count roughly even across threads.
     ///
-    /// 세는 데 드는 비용은 소켓을 넣고 뺄 때와 연결을 보낼 때마다 원자 연산 하나, 연결을 고를 때마다 스레드 수만큼
-    /// 원자 값을 읽는 것이다.
+    /// The cost of counting is one atomic operation each time a socket is added or removed and each time a
+    /// connection is sent, and reading as many atomic values as there are threads each time a connection is
+    /// placed.
     FewestSources,
 }
 
-/// 런타임([`Builder::start`])이 I/O를 하는 길. [`Builder::io`]로 고르고, 고른 길은
-/// [`Runtime::io`]로 안다.
+/// The path the runtime ([`Builder::start`]) uses for I/O. Chosen with [`Builder::io`]; [`Runtime::io`] tells
+/// the chosen path.
 ///
-/// 두 길의 동작 약속(핸들러가 보는 완료의 꼴과 전달에 대한 약속)은 같다. 다른 것은 크레이트 문서의
-/// 「길에 따라 달라지는 것」에 있다.
+/// Both paths make the same behavioral promises (the shape of the completions the handler sees and the
+/// delivery guarantees). The differences are in "What differs by path" in the crate documentation.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Io {
-    /// 쓸 수 있는 가장 좋은 길을 고른다. 기본값.
+    /// Chooses the best path available. The default.
     ///
-    /// `uring` 기능이 켜진 Linux에서는 시작할 때 시험 링을 만들어 본다. 되면 [`Io::Uring`]을 고르고 표준
-    /// 오류에 `corgio: io: io_uring`을 남긴다. 안 되면(커널이 6.1보다 오래됐거나, multishot 받기의 깨움을 잃는
-    /// 버그가 고쳐지지 않은 판이거나, seccomp가 막았거나, 필요한 연산이 없다) [`Io::Poll`]을 고르고
-    /// `corgio: io: poll (io_uring unavailable: <단계>: <이유>)`를 남긴다.
-    /// 그 밖의 빌드에서는 언제나 [`Io::Poll`]을 고르고 아무것도 남기지 않는다(고를 것이 하나뿐이다).
+    /// On Linux with the `uring` feature on, it tries to build a test ring at startup. If that works, it
+    /// chooses [`Io::Uring`] and writes `corgio: io: io_uring` to standard error. If not (the kernel is older
+    /// than 6.1, the kernel version lacks the fix for the bug that loses multishot receive wakeups, seccomp
+    /// blocks it, or a needed operation is missing), it chooses [`Io::Poll`] and writes
+    /// `corgio: io: poll (io_uring unavailable: <stage>: <reason>)`.
+    /// In other builds it always chooses [`Io::Poll`] and writes nothing (there is only one choice).
     #[default]
     Auto,
-    /// io_uring 길(Linux 6.1 이상, `uring` 기능). 시작할 때 커널 판을 보고 시험 링을 만들어, 되면 이 길로 돌고
-    /// 표준 오류에 `corgio: io: io_uring`을 남긴다. 안 되면 [`Builder::start`]가
-    /// `io_uring unavailable: <단계>: <이유>` 오류를 돌려준다. poll 길로 내려가지 않는다.
+    /// The io_uring path (Linux 6.1 or later, `uring` feature). At startup it checks the kernel version and
+    /// builds a test ring; if that works, it runs on this path and writes `corgio: io: io_uring` to standard
+    /// error. If not, [`Builder::start`] returns the error `io_uring unavailable: <stage>: <reason>`. It does not
+    /// fall back to the poll path.
     ///
-    /// 커널 판: multishot 받기가 깨움을 잃어 연결이 멈추는 커널 버그가 고쳐진 판이어야 한다. 6.1.175, 6.6.140,
-    /// 6.12.86, 6.18.20, 6.19.10 이상이거나 7.0 이상이다. 그 밖의 판에서는 단계가 `kernel`인 오류다.
+    /// Kernel version: it must be a version with the fix for the kernel bug where multishot receive loses
+    /// wakeups and connections get stuck. That is 6.1.175, 6.6.140, 6.12.86, 6.18.20, 6.19.10 or later, or 7.0
+    /// or later. Other versions give an error whose stage is `kernel`.
     ///
-    /// `uring` 기능이 꺼졌거나 Linux가 아닌 빌드에서는 [`Builder::start`]가
-    /// [`Unsupported`](io::ErrorKind::Unsupported) 오류를 돌려준다.
+    /// In builds with the `uring` feature off or not on Linux, [`Builder::start`] returns an
+    /// [`Unsupported`](io::ErrorKind::Unsupported) error.
     Uring,
-    /// `mio`(Linux는 epoll, macOS는 kqueue, Windows는 IOCP) 위에서 런타임이 소켓을 대신 읽고 쓰는 길.
+    /// The path where the runtime reads and writes sockets on the handler's behalf on top of `mio` (epoll on
+    /// Linux, kqueue on macOS, IOCP on Windows).
     Poll,
 }
 
-/// 런타임의 설정을 모아 [`start`](Builder::start)로 런타임을 띄운다.
+/// Collects runtime settings and starts the runtime with [`start`](Builder::start).
 #[derive(Clone, Debug)]
 pub struct Builder {
     threads: Option<usize>,
@@ -145,15 +157,15 @@ pub struct Builder {
     balance: Balance,
     io: Io,
     buffer_size: usize,
-    // 정하지 않았으면 `max(64 KiB, buffer_size)`다.
+    // If not set, it is `max(64 KiB, buffer_size)`.
     read_size: Option<usize>,
     buffer_memory: usize,
 }
 
 impl Builder {
-    /// 기본 설정: 스레드 수는 [`std::thread::available_parallelism`], 이벤트 버퍼는 1024개, 리슨 소켓은 없음,
-    /// CPU에 고정하지 않음, 연결은 스레드에 돌아가며 맡김, 길은 [`Io::Auto`], 버퍼 하나는 16 KiB, 한 번에 읽는
-    /// 바이트는 64 KiB, 스레드마다 버퍼 메모리는 128 MiB.
+    /// Default settings: the thread count is [`std::thread::available_parallelism`], 1024 event slots, no
+    /// listening sockets, no CPU pinning, connections handed to threads in turn, the path is [`Io::Auto`],
+    /// 16 KiB per buffer, 64 KiB read at a time, and 128 MiB of buffer memory per thread.
     pub fn new() -> Builder {
         Builder {
             threads: None,
@@ -168,131 +180,137 @@ impl Builder {
         }
     }
 
-    /// 스레드 수. 스레드는 시작할 때 모두 만들어지고, 도는 동안 늘거나 줄지 않는다. 부르지 않았고
-    /// [`Placement::Cpus`]를 정했으면 그 목록의 길이가, [`Placement::Auto`]를 정했으면 후보 CPU 수와
-    /// [`std::thread::available_parallelism`] 가운데 작은 쪽(후보 CPU를 읽지 못하면
-    /// `available_parallelism`)이 스레드 수다.
+    /// The thread count. All threads are created at startup, and their number does not grow or shrink while
+    /// running. If this is not called, the thread count is the length of the list when [`Placement::Cpus`] is
+    /// set, and the smaller of the candidate CPU count and [`std::thread::available_parallelism`] when
+    /// [`Placement::Auto`] is set (`available_parallelism` if the candidate CPUs cannot be read).
     pub fn threads(mut self, threads: usize) -> Builder {
         self.threads = Some(threads);
         self
     }
 
-    /// 스레드가 Poll에서 한 번에 받는 이벤트 수의 상한. 넘치는 이벤트는 다음 주기에 받는다. poll 길에서만
-    /// 쓴다.
+    /// The maximum number of events a thread takes from Poll at once. Events beyond it are taken in the next
+    /// cycle. Used only on the poll path.
     pub fn event_capacity(mut self, events: usize) -> Builder {
         self.event_capacity = events;
         self
     }
 
-    /// 이 주소에서 TCP 연결을 수락한다. 여러 번 부르면 리슨 소켓이 그만큼 생기고, 부른 순서(0부터)가
-    /// [`Handler::accepted`]에 오는 리슨 소켓 번호다.
+    /// Accepts TCP connections on this address. Calling it several times creates that many listening sockets,
+    /// and the call order (from 0) is the listening socket number passed to [`Handler::accepted`].
     ///
-    /// 수락한 연결을 맡을 스레드는 [`balance`](Builder::balance)가 정한다. 기본값인
-    /// [`Balance::RoundRobin`]에서는 런타임이 `n`번째(0부터, 리슨 소켓을 통틀어 센다)로 수락한 연결이
-    /// `n % 스레드 수`번 스레드에 맡겨진다.
+    /// [`balance`](Builder::balance) decides which thread takes an accepted connection. With the default,
+    /// [`Balance::RoundRobin`], the `n`th connection the runtime accepts (from 0, counted across all listening
+    /// sockets) goes to thread `n % thread count`.
     ///
-    /// io_uring 길에서는 스레드마다 이 주소에 SO_REUSEPORT 리슨 소켓을 하나씩 열고, 커널이 연결을 나눈다.
-    /// 포트 0이면 첫 소켓에 커널이 고른 포트를 나머지 스레드도 쓴다.
+    /// On the io_uring path each thread opens one SO_REUSEPORT listening socket on this address, and the kernel
+    /// splits the connections. With port 0, the other threads also use the port the kernel chose for the first
+    /// socket.
     pub fn listen(mut self, addr: SocketAddr) -> Builder {
         self.listen.push(addr);
         self
     }
 
-    /// 스레드를 CPU에 어떻게 놓을지. 기본값은 [`Placement::Unpinned`]다.
+    /// How threads are placed on CPUs. The default is [`Placement::Unpinned`].
     pub fn placement(mut self, placement: Placement) -> Builder {
         self.placement = placement;
         self
     }
 
-    /// 수락한 연결을 어느 스레드에 맡길지. 기본값은 [`Balance::RoundRobin`]이다.
+    /// Which thread an accepted connection is handed to. The default is [`Balance::RoundRobin`].
     pub fn balance(mut self, balance: Balance) -> Builder {
         self.balance = balance;
         self
     }
 
-    /// 런타임이 I/O를 하는 길. 기본값은 [`Io::Auto`]다.
+    /// The path the runtime uses for I/O. The default is [`Io::Auto`].
     pub fn io(mut self, io: Io) -> Builder {
         self.io = io;
         self
     }
 
-    /// 런타임 버퍼([`Buf`](crate::Buf)) 하나의 바이트. 받기 완료 하나가 많아야 이만큼을 싣고, 보낼 버퍼
-    /// ([`Context::alloc`])도 이 크기다. 기본값은 16 KiB다.
+    /// The bytes in one runtime buffer ([`Buf`](crate::Buf)). One receive completion carries at most this much,
+    /// and buffers to send ([`Context::alloc`]) have this size too. The default is 16 KiB.
     ///
-    /// 16 KiB 이상 512 KiB 이하의 2의 거듭제곱이어야 한다. 아니면 [`start`](Builder::start)가
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려준다. 위 끝 512 KiB는 그룹 몫을 나누는 바퀴 하나에
-    /// 읽는 바이트다. 버퍼 하나가 이보다 크면 바퀴의 몫을 나눌 단위가 없어진다.
+    /// It must be a power of two from 16 KiB to 512 KiB. Otherwise [`start`](Builder::start) returns
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput). The upper end, 512 KiB, is the bytes read in one round in
+    /// which group shares are split. If one buffer were larger, there would be no unit to split a round by share.
     pub fn buffer_size(mut self, bytes: usize) -> Builder {
         self.buffer_size = bytes;
         self
     }
 
-    /// 많이 받는 소켓이 한 번에 읽는 바이트. 정하지 않으면 64 KiB와 [`buffer_size`](Builder::buffer_size) 가운데
-    /// 큰 쪽이다(`buffer_size`만 128 KiB로 정하면 이것도 128 KiB).
+    /// The bytes a socket that receives a lot reads at once. If not set, it is the larger of 64 KiB and
+    /// [`buffer_size`](Builder::buffer_size) (if only `buffer_size` is set to 128 KiB, this is 128 KiB too).
     ///
-    /// poll 길에서 소켓의 직전 읽기가 버퍼를 꽉 채웠으면, 다음 읽기는 버퍼 `read_size / buffer_size`개를 한 번에
-    /// 채운다(받은 버퍼마다 받기 완료가 하나씩 차례대로 온다). 덜 채우면 다음은 다시 버퍼 하나다. io_uring 길에서는
-    /// 소켓별 효과가 없다(크레이트 문서의 「길에 따라 달라지는 것」).
+    /// On the poll path, if a socket's previous read filled its buffer, the next read fills
+    /// `read_size / buffer_size` buffers at once (one receive completion comes for each received buffer, in
+    /// order). If it fills less, the next read is one buffer again. On the io_uring path it has no per-socket
+    /// effect ("What differs by path" in the crate documentation).
     ///
-    /// [`buffer_size`](Builder::buffer_size) 이상이고 그 배수이며 512 KiB 이하여야 한다. 아니면
-    /// [`start`](Builder::start)가 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려준다. 위 끝은
-    /// `buffer_size`와 같은 까닭이다.
+    /// It must be at least [`buffer_size`](Builder::buffer_size), a multiple of it, and at most 512 KiB.
+    /// Otherwise [`start`](Builder::start) returns [`InvalidInput`](io::ErrorKind::InvalidInput). The upper end
+    /// has the same reason as for `buffer_size`.
     pub fn read_size(mut self, bytes: usize) -> Builder {
         self.read_size = Some(bytes);
         self
     }
 
-    /// 스레드 하나의 버퍼 메모리. 버퍼 수는 `buffer_memory / buffer_size`(내림)이고, 기본값은 128 MiB다(기본
-    /// 버퍼 크기에서 8192개).
+    /// The buffer memory of one thread. The buffer count is `buffer_memory / buffer_size` (rounded down), and
+    /// the default is 128 MiB (8192 buffers at the default buffer size).
     ///
-    /// 버퍼 수가 64개 이상 65536개 이하여야 한다. 아니면 [`start`](Builder::start)가
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려준다. 위 끝은 버퍼 번호가 16비트라서다(io_uring 받기
-    /// 묶음 항목의 버퍼 번호도 16비트다).
+    /// The buffer count must be from 64 to 65536. Otherwise [`start`](Builder::start) returns
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput). The upper end is because buffer numbers are 16 bits (the
+    /// buffer number of an io_uring receive buffer ring entry is 16 bits too).
     ///
-    /// 이만큼을 처음부터 모두 쓰지는 않는다. 버퍼는 처음 쓸 때 메모리를 잡는다. Linux와 macOS에서는 스레드마다
-    /// 이만큼의 주소 공간을 잡고(실제 메모리는 쓸 때 붙는다), 잡지 못하면 `start`가 그 OS 오류를 돌려준다.
-    /// Windows에서는 버퍼를 처음 쓸 때 하나씩 할당한다.
+    /// Not all of it is used from the start. A buffer takes memory when first used. On Linux and macOS each
+    /// thread reserves this much address space (real memory is attached when used), and if it cannot be
+    /// reserved, `start` returns that OS error. On Windows buffers are allocated one at a time when first used.
     ///
-    /// 버퍼가 최근 10초 동안 쓰지 않은 메모리는 OS에 돌려준다. 그 10초 동안 가장 많이 쓴 양에 10%를 더한
-    /// 만큼(최소 4 MiB)은 남기고, 나머지를 스레드 시간의 1% 안에서 조금씩 돌려준다. 스레드가 바쁜 중에도
-    /// 돌려준다. OS마다 다른 점은 크레이트 문서의 「길에 따라 달라지는 것」 6번에 있다.
+    /// Memory that buffers have not used in the last 10 seconds is released to the OS. It keeps the most used
+    /// in those 10 seconds plus 10% (at least 4 MiB), and releases the rest bit by bit within 1% of the
+    /// thread's time. It releases even while the thread is busy. The differences between OSes are in item 6 of
+    /// "What differs by path" in the crate documentation.
     ///
-    /// 그룹마다 받기 버퍼 한도가 이 버퍼 수를 몫대로 나눈 것이라, 동시에 받는 그룹이 많으면 그룹 하나의 한도가
-    /// 작아진다(기본값에서 같은 몫의 그룹 10개면 그룹당 819개, 약 12.8 MiB, 100개면 81개, 약 1.3 MiB). 모자라면 이
-    /// 값을 올린다([`Context`]의 「그룹과 몫」 6번).
+    /// Each group's receive buffer limit is this buffer count split by share, so when many groups receive at
+    /// the same time, the limit of one group gets smaller (at the default, 10 groups with equal shares get 819
+    /// buffers each, about 12.8 MiB, and 100 groups get 81, about 1.3 MiB). If that is not enough, raise this
+    /// value (item 6 of "Groups and shares" in [`Context`]).
     pub fn buffer_memory(mut self, bytes: usize) -> Builder {
         self.buffer_memory = bytes;
         self
     }
 
-    /// 스레드를 띄워 런타임을 시작한다.
+    /// Spawns the threads and starts the runtime.
     ///
-    /// `factory`는 스레드마다 그 스레드에서 한 번씩 불려 그 스레드의 핸들러를 만든다. 그래서 핸들러는
-    /// `Send`가 아니어도 된다. `factory`가 받는 [`Context`]로 스레드 번호를 알 수 있고, 처음부터 필요한
-    /// 연결을 맺거나([`Context::connect`]) 그룹을 만들 수도 있다. 이 함수는 `factory`가 다 불리기를 기다리지
-    /// 않고 돌아온다.
+    /// `factory` is called once per thread, on that thread, to make that thread's handler. So the handler need
+    /// not be `Send`. From the [`Context`] that `factory` receives it can learn the thread number, and it can
+    /// also open connections needed from the start ([`Context::connect`]) or create groups. This function
+    /// returns without waiting for all the `factory` calls.
     ///
-    /// CPU에 고정할 때([`Placement::Cpus`], [`Placement::Auto`])는 모든 스레드가 고정을 마치기(또는
-    /// 실패하기)를 기다린 뒤에 돌아오고, 고정하지 못한 스레드가 있으면 표준 오류에 한 줄을 찍는다.
+    /// When pinning to CPUs ([`Placement::Cpus`], [`Placement::Auto`]), it returns after waiting for every
+    /// thread to finish pinning (or fail), and if a thread could not pin, it prints one line to standard error.
     ///
-    /// 길은 [`io`](Builder::io)로 정한다([`Io`]의 각 갈래). 고른 길은 [`Runtime::io`]로 안다.
+    /// The path is set with [`io`](Builder::io) (each variant of [`Io`]). [`Runtime::io`] tells the chosen path.
     ///
     /// # Errors
     ///
-    /// 스레드 수·이벤트 버퍼가 0이면 [`InvalidInput`](io::ErrorKind::InvalidInput)을 돌려준다.
-    /// [`Placement::Cpus`]의 목록이 비었거나, 같은 CPU가 두 번 들었거나, 길이가 [`threads`](Builder::threads)로
-    /// 정한 스레드 수와 다를 때도, [`Placement::Auto`]에서 스레드 수가 후보 CPU 수보다 많을 때도 그렇다.
-    /// [`buffer_size`](Builder::buffer_size), [`read_size`](Builder::read_size),
-    /// [`buffer_memory`](Builder::buffer_memory)가 각 규칙을 어겨도 그렇다(오류 문구에 규칙이 있다).
-    /// 고정에 실패한 것과 CPU 배치를 읽지 못한 것은 오류가 아니다.
-    /// 스레드 수를 알아내지 못했거나, Poll을 만들지 못했거나, 주소에 묶지 못했거나, 스레드를 띄우지
-    /// 못했으면 그 오류를 돌려준다. 오류를 돌려줄 때 남아 있는 스레드는 없다.
+    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) if the thread count or event capacity is 0. The
+    /// same holds when the [`Placement::Cpus`] list is empty, holds the same CPU twice, or has a length different
+    /// from the thread count set with [`threads`](Builder::threads), and when the thread count is larger than the
+    /// candidate CPU count with [`Placement::Auto`]. The same holds when [`buffer_size`](Builder::buffer_size),
+    /// [`read_size`](Builder::read_size), or [`buffer_memory`](Builder::buffer_memory) breaks its rule (the error
+    /// message states the rule).
+    /// A failure to pin and a failure to read the CPU layout are not errors.
+    /// If the thread count cannot be determined, Poll cannot be created, the address cannot be bound, or a
+    /// thread cannot be spawned, it returns that error. When it returns an error, no threads are left running.
     ///
-    /// [`Io::Uring`]을 골랐는데 시험 링을 만들지 못하면 `io_uring unavailable: <단계>: <이유>` 오류(종류는
-    /// 원인의 것)를, 이 빌드에 io_uring 길이 없으면 [`Unsupported`](io::ErrorKind::Unsupported)를 돌려준다.
-    /// io_uring 길에서 링이나 버퍼 묶음을 만들지 못한 스레드가 있으면 그 오류를 돌려준다(시험 링이 됐더라도
-    /// poll 길로 내려가지 않는다). eventfd를 만들지 못했거나 리슨 소켓을 열지 못한 것도 그렇다(리슨 소켓은
-    /// `listen <주소>: <이유>`).
+    /// If [`Io::Uring`] is chosen and the test ring cannot be built, it returns the error
+    /// `io_uring unavailable: <stage>: <reason>` (with the kind of the cause); if this build has no io_uring
+    /// path, it returns [`Unsupported`](io::ErrorKind::Unsupported). If a thread on the io_uring path cannot
+    /// build its ring or buffer pool, it returns that error (it does not fall back to the poll path even if the
+    /// test ring worked). The same holds when the eventfd cannot be created or a listening socket cannot be
+    /// opened (for a listening socket, `listen <address>: <reason>`).
     pub fn start<H, F>(self, factory: F) -> io::Result<Runtime<H::Message>>
     where
         H: Handler + 'static,
@@ -310,8 +328,8 @@ impl Builder {
         #[cfg(all(target_os = "linux", feature = "uring"))]
         let requested = self.io;
         let (config, unread) = self.config()?;
-        // 시험 링으로 길을 고르고 고른 길을 한 줄 남긴다. 고정 실패 알림(`runtime::report_failures`)과 같은
-        // 방식이다.
+        // Chooses the path with a test ring and writes the chosen path in one line. This works the same way as
+        // the pinning failure notice (`runtime::report_failures`).
         #[cfg(all(target_os = "linux", feature = "uring"))]
         let io = {
             use crate::uring::probe;
@@ -326,14 +344,14 @@ impl Builder {
         Ok(runtime)
     }
 
-    // 설정을 검사해 런타임을 띄울 설정으로 바꾼다. 자동 배치에서 CPU 배치를 읽지 못했으면 그 원인도
-    // 돌려준다(오류가 아니다).
+    // Checks the settings and turns them into the config that starts the runtime. If automatic placement could
+    // not read the CPU layout, it also returns the cause (this is not an error).
     fn config(self) -> io::Result<(Config, Option<io::Error>)> {
         let read_size = self
             .read_size
             .unwrap_or(DEFAULT_READ_SIZE.max(self.buffer_size));
         let sizes = Sizes::new(self.buffer_size, read_size, self.buffer_memory)?;
-        // 자동 배치에서 CPU 배치를 읽지 못한 원인.
+        // Why automatic placement could not read the CPU layout.
         let mut unread = None;
         let (threads, cpus) = match self.placement {
             Placement::Unpinned => (self.threads, None),
@@ -380,15 +398,16 @@ impl Builder {
     }
 }
 
-// 자동 배치에서 CPU 배치를 읽지 못했으면 표준 오류에 한 줄을 찍는다.
+// If automatic placement could not read the CPU layout, prints one line to standard error.
 fn report_unread(unread: Option<io::Error>) {
     if let Some(error) = unread {
         eprintln!("corgio: threads are not pinned: cannot read the CPU topology ({error})");
     }
 }
 
-// Placement::Auto: 스레드 수와 스레드마다 고정할 CPU를 정한다. 후보 CPU를 읽었으면 스레드 수가 정해지고
-// (넘치면 InvalidInput), CPU 목록은 그 길이다. CPU 배치를 읽지 못하면 목록 대신 그 원인을 돌려준다.
+// Placement::Auto: decides the thread count and the CPU to pin each thread to. If the candidate CPUs were read,
+// the thread count is fixed (InvalidInput if it is too large), and the CPU list has that length. If the CPU
+// layout cannot be read, returns the cause instead of the list.
 fn auto(threads: Option<usize>, numa: Numa) -> io::Result<(Option<usize>, io::Result<Vec<usize>>)> {
     let allowed = match topology::allowed() {
         Ok(allowed) => allowed,
@@ -404,8 +423,8 @@ fn auto(threads: Option<usize>, numa: Numa) -> io::Result<(Option<usize>, io::Re
     Ok((Some(threads), cpus))
 }
 
-// Placement::Auto의 스레드 수. 정하지 않았으면 후보 CPU 수(`allowed`)와 `parallelism()` 가운데 작은 쪽이고,
-// 정한 수가 후보 CPU 수보다 많으면 InvalidInput이다.
+// The thread count for Placement::Auto. If not set, it is the smaller of the candidate CPU count (`allowed`) and
+// `parallelism()`; a set count larger than the candidate CPU count is InvalidInput.
 fn auto_threads(
     threads: Option<usize>,
     allowed: usize,
@@ -421,7 +440,7 @@ fn auto_threads(
     }
 }
 
-// Placement::Cpus의 목록이 스레드 수와 맞고, 비지 않았고, 겹치는 CPU가 없는지 본다.
+// Checks that the Placement::Cpus list matches the thread count, is not empty, and has no duplicate CPU.
 fn check_cpus(cpus: &[usize], threads: usize) -> io::Result<()> {
     let invalid = |message: String| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
     if cpus.is_empty() {
@@ -454,11 +473,11 @@ mod tests {
 
     #[test]
     fn auto_thread_count_is_capped_by_available_parallelism() {
-        // 후보 CPU 14개에 CPU 할당량 2개(docker --cpus=2)면 스레드 2개.
+        // 14 candidate CPUs with a CPU quota of 2 (docker --cpus=2) give 2 threads.
         assert_eq!(auto_threads(None, 14, || Ok(2)).unwrap(), 2);
-        // taskset으로 4개만 허용하면 available_parallelism이 더 커도 4개.
+        // If taskset allows only 4, it is 4 even when available_parallelism is larger.
         assert_eq!(auto_threads(None, 4, || Ok(16)).unwrap(), 4);
-        // 정한 수는 available_parallelism을 보지 않는다.
+        // A set count does not look at available_parallelism.
         assert_eq!(auto_threads(Some(3), 4, || panic!("not asked")).unwrap(), 3);
         let error = auto_threads(Some(5), 4, || Ok(8)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);

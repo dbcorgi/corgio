@@ -10,37 +10,40 @@ readme = "../README.md"
 keywords = ["event-loop", "thread-per-core", "io_uring", "runtime", "tls"]
 categories = ["asynchronous", "network-programming", "cryptography"]
 
-# 기본으로 켜진 기능은 없다. 코어만 쓰면 C 컴파일러가 필요 없다.
+# No features are on by default. Using only the core needs no C compiler.
 [features]
 default = []
-# corgio::tls: TLS 스트림. 보통은 아래 암호화 백엔드 기능이 함께 켠다.
+# corgio::tls: TLS streams. Usually turned on together by one of the crypto backend features below.
 tls = ["dep:rustls"]
-# 암호화 백엔드. 둘 가운데 하나만 켠다(둘 다 켜면 rustls의 기본 백엔드가 정해지지 않는다).
-# aws-lc-rs는 rustls 기본값처럼 양자내성 키 교환(X25519MLKEM768)을 먼저 고른다.
+# Crypto backends. Turn on only one of the two (with both on, rustls's default backend is not determined).
+# aws-lc-rs prefers the post-quantum key exchange (X25519MLKEM768), like the rustls default.
 aws-lc-rs = ["tls", "rustls/aws-lc-rs", "rustls/prefer-post-quantum"]
 ring = ["tls", "rustls/ring"]
-# rustls의 TLS 1.2와 로그. tls 모듈을 켜지 않고, 켜져 있을 때만 rustls에 더한다.
+# TLS 1.2 and logging of rustls. They do not turn on the tls module, and add to rustls only when it is on.
 tls12 = ["rustls?/tls12"]
 logging = ["rustls?/logging"]
-# io_uring 길(Linux 6.1 이상). 아래 Linux 전용 의존성 둘을 켠다. 다른 OS에서 켜면 아무것도 끌려오지 않고, poll
-# 길만 있는 빌드와 같다.
+# The io_uring path (Linux 6.1 or later). Turns on the two Linux-only dependencies below. On other OSes it pulls
+# in nothing and the build is the same as one with only the poll path.
 uring = ["dep:io-uring", "dep:socket2"]
 
 [dependencies]
 mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std"], optional = true }
 
-# 아래 두 크레이트는 src/affinity.rs가 스레드를 CPU에 고정하고 src/topology.rs가 CPU 배치를 읽는 OS 호출에
-# 쓴다. 둘 다 mio가 이미 쓰는 것과 같은 버전이라 의존성 그래프에 새로 드는 크레이트는 없다. windows-sys의
-# Win32_Foundation은 GetCurrentThread가 돌려주는 HANDLE 타입과 ERROR_INSUFFICIENT_BUFFER 때문에 둔다.
+# The two crates below are used for the OS calls with which src/affinity.rs pins threads to CPUs and
+# src/topology.rs reads the CPU layout. Both are the same versions mio already uses, so no new crate enters the
+# dependency graph. windows-sys's Win32_Foundation is there for the HANDLE type GetCurrentThread returns and
+# for ERROR_INSUFFICIENT_BUFFER.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-# uring 기능의 io_uring 길. io-uring은 링과 요청을, socket2는 SO_REUSEPORT 리슨 소켓과 connect 소켓 만들기를
-# 맡는다. socket2는 아래 dev-dependency와 같은 판이라 잠금 파일에 새로 드는 크레이트가 아니다.
+# The io_uring path of the uring feature. io-uring handles the ring and requests, and socket2 handles creating
+# SO_REUSEPORT listening sockets and connect sockets. socket2 is the same version as the dev-dependency below,
+# so it is not a new crate in the lock file.
 io-uring = { version = "0.7.17", optional = true }
 socket2 = { version = "0.6", features = ["all"], optional = true }
 
-# macOS의 버퍼 메모리(src/mem.rs: mmap, madvise). Linux와 같은 판이고 mio가 이미 쓰므로 새로 드는 크레이트가 아니다.
+# Buffer memory on macOS (src/mem.rs: mmap, madvise). The same version as on Linux and already used by mio, so
+# it is not a new crate.
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
@@ -48,26 +51,28 @@ libc = "0.2"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 [dev-dependencies]
-# tls 테스트가 테스트할 때마다 인증 기관과 인증서를 새로 만든다. 서명은 aws-lc-rs로 한다. dev-dependency는
-# 기능으로 고를 수 없어서, 기능을 켜지 않은 `cargo test`도 이것을 빌드한다(C 컴파일러가 필요하다).
+# The tls tests create a new certificate authority and certificates on every run. Signing uses aws-lc-rs.
+# Dev-dependencies cannot be chosen by feature, so `cargo test` without features builds this too (it needs a C
+# compiler).
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
-# tls 테스트가 소켓 버퍼를 줄여 쓰기가 막히는 경우를 만들고, src/poll/run.rs와 tests/runtime/recv.rs의
-# 테스트가 linger를 0으로 두어 상대의 리셋을 만든다.
+# The tls tests shrink socket buffers to create cases where writes block, and the tests in src/poll/run.rs and
+# tests/runtime/recv.rs set linger to 0 to cause a peer reset.
 socket2 = "0.6"
 
 [target.'cfg(unix)'.dev-dependencies]
-# src/listen.rs와 src/sock.rs의 시험이 손으로 적은 errno를 견주고, tests/accept_retry.rs가 파일 디스크립터
-# 한도를 낮추고, tests/signal.rs가 스레드에 신호를 보내고, tests/runtime과 tests/tls가 취소(ECANCELED)와 버퍼
-# 부족(ENOBUFS)의 오류 번호를 견주는 데 쓴다.
+# Used by the tests in src/listen.rs and src/sock.rs to compare hand-written errno values, by
+# tests/accept_retry.rs to lower the file descriptor limit, by tests/signal.rs to send signals to threads, and by
+# tests/runtime and tests/tls to compare the error numbers for cancellation (ECANCELED) and buffer shortage
+# (ENOBUFS).
 libc = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]
-# src/listen.rs와 src/sock.rs의 테스트가 손으로 적은 오류 번호를 견주고, tests/runtime/placement.rs가 스레드의
-# CPU 고정을 GetThreadGroupAffinity로 확인하고, tests/runtime과 tests/tls가 취소와 버퍼 부족의 오류 번호를
-# 견주는 데 쓴다. mio가 쓰는 것과 같은 버전이다.
+# Used by the tests in src/listen.rs and src/sock.rs to compare hand-written error numbers, by
+# tests/runtime/placement.rs to check threads' CPU pinning with GetThreadGroupAffinity, and by tests/runtime and
+# tests/tls to compare the error numbers for cancellation and buffer shortage. The same version mio uses.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
-# 테스트 디렉터리 둘은 하위 모듈을 가진 바이너리 하나씩이다. 켜야 할 기능이 꺼져 있으면 건너뛴다.
+# The two test directories are each one binary with submodules. They are skipped if a needed feature is off.
 [[test]]
 name = "runtime"
 path = "tests/runtime/main.rs"

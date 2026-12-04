@@ -1,4 +1,4 @@
-//! 스레드 밖에서 스레드로 들어가는 길: 스레드마다 하나인 메시지 큐와 waker, 그리고 멈춤 표시.
+//! The way into a thread from outside it: one message queue and waker per thread, and the stop flag.
 
 use mio::net::TcpStream;
 use mio::Waker;
@@ -9,32 +9,33 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
-/// 메시지 큐에 들어가는 것.
+/// What goes into a message queue.
 pub(crate) enum Mail<M> {
-    /// 리슨 소켓을 가진 스레드가 수락해서 이 스레드에 맡긴 연결. 아직 어느 Poll에도 등록된 적이 없다.
-    /// io_uring 길에서는 스레드마다 제 리슨 소켓에서 수락하므로 쓰이지 않는다.
+    /// A connection the thread owning the listening socket accepted and handed to this thread. It has not yet been
+    /// registered with any Poll.
+    /// Not used on the io_uring path, where each thread accepts on its own listening socket.
     Accepted { listener: usize, stream: TcpStream },
-    /// [`Handle::send`]로 보낸 메시지.
+    /// A message sent with [`Handle::send`].
     Message(M),
 }
 
-/// 스레드 하나의 메시지 큐에 넣는 쪽 끝과, 그 스레드를 깨우는 길.
+/// The sending end of one thread's message queue, and the way to wake that thread.
 pub(crate) struct Remote<M> {
     pub(crate) sender: Sender<Mail<M>>,
     pub(crate) waker: Wake,
 }
 
-/// 잠든 스레드를 깨우는 길.
+/// The way to wake a sleeping thread.
 pub(crate) enum Wake {
-    /// 그 스레드의 Poll에 등록한 mio waker.
+    /// The mio waker registered with that thread's Poll.
     Mio(Waker),
-    /// io_uring 길: 그 스레드가 링에 `Read`를 걸어 둔 eventfd.
+    /// The io_uring path: the eventfd on which that thread keeps a `Read` armed in its ring.
     #[cfg(all(target_os = "linux", feature = "uring"))]
     EventFd(std::os::fd::OwnedFd),
 }
 
 impl Wake {
-    /// 그 스레드를 깨운다.
+    /// Wakes that thread.
     pub(crate) fn wake(&self) -> io::Result<()> {
         match self {
             Wake::Mio(waker) => waker.wake(),
@@ -47,17 +48,18 @@ impl Wake {
 struct Shared<M> {
     remotes: Box<[Remote<M>]>,
     stopped: AtomicBool,
-    // 런타임이 받은 연결의 순번.
+    // The sequence number of connections the runtime accepted.
     accepted: AtomicUsize,
-    // 스레드마다 등록된 소켓 수와, 그 스레드로 보냈지만 아직 핸들러에 전하지 않은 연결 수의 합.
-    // Balance::FewestSources일 때만 센다.
+    // Per thread, the number of registered sockets plus the number of connections sent to that thread but not yet
+    // delivered to the handler.
+    // Counted only with Balance::FewestSources.
     sources: Box<[AtomicUsize]>,
 }
 
-/// 런타임의 스레드에 메시지를 보내고 런타임을 멈추는 손잡이.
+/// A handle that sends messages to the runtime's threads and stops the runtime.
 ///
-/// 복제할 수 있고 어느 스레드로든 옮길 수 있다. 런타임 밖의 스레드에서도 쓸 수 있다.
-/// [`Runtime::handle`](crate::Runtime::handle)이나 [`Context::handle`](crate::Context::handle)에서 얻는다.
+/// It can be cloned and moved to any thread. It can also be used from threads outside the runtime.
+/// Obtained from [`Runtime::handle`](crate::Runtime::handle) or [`Context::handle`](crate::Context::handle).
 pub struct Handle<M> {
     shared: Arc<Shared<M>>,
 }
@@ -75,49 +77,54 @@ impl<M> Handle<M> {
         }
     }
 
-    /// 런타임의 스레드 수.
+    /// The number of threads in the runtime.
     pub fn threads(&self) -> usize {
         self.shared.remotes.len()
     }
 
-    /// `thread`번 스레드에 메시지를 보낸다. 그 스레드의 [`Handler::message`](crate::Handler::message)가
-    /// 메시지마다 꼭 한 번 불린다. 같은 보낸 쪽에서 같은 스레드로 간 메시지는 보낸 순서대로 도착한다.
+    /// Sends a message to thread `thread`. That thread's [`Handler::message`](crate::Handler::message) is called
+    /// exactly once per message. Messages from the same sender to the same thread arrive in the order sent.
     ///
-    /// 기다리지 않는다. 메시지 큐에는 상한이 없으므로, 받는 스레드가 처리하는 것보다 빨리 보내면 쌓인다.
+    /// Does not wait. The message queue has no upper bound, so messages pile up if they are sent faster than the
+    /// receiving thread processes them.
     ///
     /// # Errors
     ///
-    /// 그 스레드가 이미 끝났으면(런타임이 멈췄으면) 메시지를 [`SendError`]에 담아 돌려준다.
+    /// If that thread has already ended (the runtime has stopped), returns the message in a [`SendError`].
     ///
     /// # Panics
     ///
-    /// `thread`가 [`threads`](Handle::threads) 이상이면 패닉한다. 스레드를 깨우지 못했을 때도 패닉한다
-    /// (waker가 쓰는 OS 자원이 망가진 경우뿐이다).
+    /// Panics if `thread` is [`threads`](Handle::threads) or more. Also panics if the thread cannot be woken
+    /// (which happens only when the OS resource the waker uses is broken).
     pub fn send(&self, thread: usize, message: M) -> Result<(), SendError<M>> {
-        // 돌려받은 것은 방금 넣으려던 그 메시지다.
+        // What comes back is the very message just being put in.
         if let Err(Mail::Message(message)) = self.post(thread, Mail::Message(message)) {
             return Err(SendError(message));
         }
         Ok(())
     }
 
-    /// 모든 스레드에 멈추라고 알린다. 여러 번 불러도 된다.
+    /// Tells every thread to stop. It may be called more than once.
     ///
-    /// 스레드는 멈춤 표시를 Poll에서 돌아온 직후에만 본다. 그래서 스레드마다 끝나는 때가 다르다.
+    /// A thread checks the stop flag only right after returning from Poll. So each thread ends at a different
+    /// time.
     ///
-    /// - Poll에서 자던 스레드는 깨어나, 핸들러를 더 부르지 않고 끝난다.
-    /// - 이벤트 루프의 한 주기를 돌던 스레드는 그 주기를 마저 돈다. 이미 받아 둔 이벤트 묶음의 남은
-    ///   이벤트, 메시지 큐의 메시지와 맡겨진 연결(한 주기의 상한까지), 그때 요청돼 있는 차례는 이 호출이
-    ///   돌아간 뒤에도 핸들러에 전해질 수 있다. 그 주기가 끝나면 스레드가 끝난다.
-    /// - 아직 핸들러를 만들지 않은 스레드는 핸들러를 만들고 나서 곧바로 끝난다.
+    /// - A thread sleeping in Poll wakes up and ends without calling the handler again.
+    /// - A thread in the middle of an event loop cycle finishes that cycle. The remaining events of the event
+    ///   batch already received, the messages and handed-over connections in the message queue (up to the
+    ///   per-cycle limit), and a turn requested at that time may still be delivered to the handler after this
+    ///   call returns. The thread ends when that cycle is over.
+    /// - A thread that has not yet created its handler ends right after creating it.
     ///
-    /// 그 밖에 남은 이벤트·차례·메시지·타이머는 버려진다. 이 호출 뒤에 보낸 메시지는 받는 스레드가 아직 끝나지
-    /// 않았으면 [`send`](Handle::send)가 성공해도 전해지지 않을 수 있다. 스레드가 끝나면서 그 스레드의
-    /// 핸들러가 버려진다. 끝나기를 기다리려면 [`Runtime::join`](crate::Runtime::join)을 쓴다.
+    /// Any other remaining events, turns, messages, and timers are discarded. For a message sent after this call,
+    /// [`send`](Handle::send) may succeed if the receiving thread has not ended yet, but the message may still not
+    /// be delivered.
+    /// When a thread ends, its handler is dropped. To wait for the threads to end, use
+    /// [`Runtime::join`](crate::Runtime::join).
     ///
     /// # Panics
     ///
-    /// 스레드를 깨우지 못하면 패닉한다(waker가 쓰는 OS 자원이 망가진 경우뿐이다).
+    /// Panics if a thread cannot be woken (which happens only when the OS resource the waker uses is broken).
     pub fn stop(&self) {
         if !self.shared.stopped.swap(true, Ordering::Release) {
             for thread in 0..self.threads() {
@@ -130,7 +137,7 @@ impl<M> Handle<M> {
         self.shared.stopped.load(Ordering::Acquire)
     }
 
-    /// 메시지를 넣고 그 스레드를 깨운다. 그 스레드가 이미 끝났으면 메시지를 돌려준다.
+    /// Puts in a message and wakes that thread. If that thread has already ended, returns the message.
     pub(crate) fn post(&self, thread: usize, mail: Mail<M>) -> Result<(), Mail<M>> {
         self.shared.remotes[thread]
             .sender
@@ -140,30 +147,31 @@ impl<M> Handle<M> {
         Ok(())
     }
 
-    /// 런타임이 받은 연결의 순번을 하나 뽑는다. 0부터 시작한다.
+    /// Draws the next sequence number of connections the runtime accepted. Starts at 0.
     pub(crate) fn next_accepted(&self) -> usize {
         self.shared.accepted.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// 스레드마다 센 소켓 수([`Balance::FewestSources`](crate::Balance::FewestSources)). 번호가 스레드 번호다.
+    /// The socket count per thread ([`Balance::FewestSources`](crate::Balance::FewestSources)). The index is the
+    /// thread number.
     pub(crate) fn sources(&self) -> &[AtomicUsize] {
         &self.shared.sources
     }
 
-    /// `thread`번 스레드의 소켓 수에 하나를 더한다.
+    /// Adds one to the socket count of thread `thread`.
     pub(crate) fn add_source(&self, thread: usize) {
         self.shared.sources[thread].fetch_add(1, Ordering::Relaxed);
     }
 
-    /// `thread`번 스레드의 소켓 수에서 하나를 뺀다.
+    /// Subtracts one from the socket count of thread `thread`.
     pub(crate) fn remove_source(&self, thread: usize) {
         self.shared.sources[thread].fetch_sub(1, Ordering::Relaxed);
     }
 
     fn wake(&self, thread: usize) {
-        // waker는 eventfd에 쓰거나, kqueue 사용자 이벤트를 켜거나, Windows의 완료 포트에 완료 하나를 넣는
-        // 일이라, 실패는 그 fd나 핸들이 망가졌다는 뜻이다. 넘어가면 그 스레드가 영영 깨지 않을 수
-        // 있으므로 여기서 드러낸다.
+        // The waker writes to an eventfd, triggers a kqueue user event, or posts one completion to a Windows
+        // completion port, so a failure means that fd or handle is broken. Ignoring it could leave the thread
+        // never waking, so it is surfaced here.
         self.shared.remotes[thread]
             .waker
             .wake()
@@ -188,8 +196,8 @@ impl<M> fmt::Debug for Handle<M> {
     }
 }
 
-/// [`Handle::send`]가 실패했을 때 돌려주는 오류. 받는 스레드가 이미 끝났다는 뜻이고,
-/// 보내지 못한 메시지를 담고 있다.
+/// The error returned when [`Handle::send`] fails. It means the receiving thread has already ended, and it
+/// holds the message that could not be sent.
 pub struct SendError<M>(pub M);
 
 impl<M> fmt::Debug for SendError<M> {
@@ -212,7 +220,7 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
 
-    // 소켓을 실은 메시지를 보내는 손잡이를 스레드 사이에 옮기고 함께 쓸 수 있어야 한다.
+    // A handle that sends messages carrying sockets must be movable between threads and usable from them together.
     #[test]
     fn handle_is_send_and_sync() {
         assert_send_sync::<Handle<std::net::TcpStream>>();

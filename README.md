@@ -277,7 +277,7 @@ On a two-socket AWS c7i.48xlarge (192 vCPU, one NUMA node per socket), we also m
 | **mio** | The public API has no mio types. The runtime owns the sockets and the handler holds only their numbers (`corgio::Sock`). So corgio's public API stays the same even when mio's major version changes |
 | **CI** | Format check, static analysis (clippy), tests on Linux, macOS, and Windows, and TLS tests with two crypto providers (aws-lc-rs, ring) |
 
-The full list of OS-specific behavior is in "플랫폼" (Platform) in the `corgio` crate documentation.
+The full list of OS-specific behavior is in "Platform" in the `corgio` crate documentation.
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
@@ -412,7 +412,7 @@ Each thread has its own pool of runtime buffers. Three `Builder` settings shape 
 | `buffer_memory(bytes)` | 128 MiB | `buffer_memory / buffer_size` buffers, from 64 to 65536 | a buffer number is 16 bits |
 
 - A buffer takes memory when it is first used. On Linux and macOS `buffer_memory` reserves that much address space per thread up front (memory is attached on use); if it cannot be reserved, `start` returns the OS error. On Windows each buffer is allocated when it is first used.
-- Unused buffer memory goes back to the OS: each thread keeps its peak use over the last 10 seconds plus 10% (at least 4 MiB) and returns the rest of its free buffers, oldest first. How it is returned on each OS is in the crate documentation ("길에 따라 달라지는 것", item 6).
+- Unused buffer memory goes back to the OS: each thread keeps its peak use over the last 10 seconds plus 10% (at least 4 MiB) and returns the rest of its free buffers, oldest first. How it is returned on each OS is in the crate documentation ("What differs by path", item 6).
 - On the io_uring path with Linux 6.12 or later, receive buffer rings are registered with `IOU_PBUF_RING_INC`, so the kernel packs consecutive receives into one buffer: each `Recv` completion carries a piece of a buffer that cannot be filled further, and the buffer returns to the pool after all its pieces are released and the kernel is done with it. Group limits and `held` count buffers, not pieces.
 - On the poll path a socket whose last read filled its buffers reads `read_size / buffer_size` buffers with one `readv` next time, and each buffer arrives as its own `Recv` completion. On the io_uring path `read_size` has no per-socket effect.
 

@@ -1,4 +1,5 @@
-//! 시작: 시작하지 못했을 때 소켓 돌려받기, 핸드셰이크 실패, 평문에서 TLS로 넘어가기(`prefix`).
+//! Start: getting the socket back when the stream could not start, handshake failure, and switching from
+//! plaintext to TLS (`prefix`).
 
 use crate::common::*;
 use corgio::tls::rustls::{self, ClientConnection, ServerConfig, StreamOwned};
@@ -7,11 +8,11 @@ use std::io::{ErrorKind, Read, Write};
 use std::sync::Arc;
 use std::thread;
 
-// 시작하지 못한 스트림의 소켓을 닫는 토큰(에 `CLOSE`를 더한 것).
+// The token that closes the socket of a stream that could not start (plus `CLOSE`).
 const FAILED: u64 = 1000;
 
-// 이 테스트가 잡는 결함: 실패한 시작이 소켓을 닫거나 잃음. `StartError`가 돌려준 `Sock`은 넘긴 것과 같고, 그
-// `Sock`의 `close`는 `NotFound`가 아니라 `Done(Ok)`로 끝난다.
+// Defect this test catches: a failed start closes or loses the socket. The `Sock` returned by `StartError` is
+// the same as the one passed in, and `close` on that `Sock` ends with `Done(Ok)`, not `NotFound`.
 #[test]
 fn a_failed_start_hands_the_socket_back() {
     let pki = Pki::new();
@@ -20,9 +21,9 @@ fn a_failed_start_hands_the_socket_back() {
     early.max_early_data_size = 1024;
     let early = Arc::new(early);
     let cases: [(Arc<ServerConfig>, &'static [u8], ErrorKind); 2] = [
-        // 0-RTT 데이터를 받게 한 설정.
+        // A configuration that accepts 0-RTT data.
         (early, b"", ErrorKind::InvalidInput),
-        // TLS가 아닌 prefix.
+        // A prefix that is not TLS.
         (config, b"GET / HTTP/1.1\r\n\r\n", ErrorKind::InvalidData),
     ];
     for (at, (config, prefix, kind)) in cases.into_iter().enumerate() {
@@ -37,7 +38,7 @@ fn a_failed_start_hands_the_socket_back() {
             (error.kind(), is_tls, back)
         });
         assert_eq!(error, kind, "case {at}");
-        // 0-RTT 설정은 TLS 오류가 아니고, 읽히지 않는 prefix는 TLS 오류다.
+        // The 0-RTT configuration is not a TLS error, and an unreadable prefix is a TLS error.
         assert_eq!(is_tls, kind == ErrorKind::InvalidData, "case {at}");
         assert_eq!(back, sock, "case {at}");
         server.wait("the close", |host| host.closed.contains_key(&FAILED));
@@ -48,8 +49,9 @@ fn a_failed_start_hands_the_socket_back() {
     }
 }
 
-// 이 테스트가 잡는 결함: 핸드셰이크 실패에 경보를 보내지 않음, 실패 뒤 소켓이 사라짐. 런타임이 믿지 않는
-// 인증서를 내미는 블로킹 서버에 클라이언트 쪽으로 붙는다.
+// Defect this test catches: no alert is sent on handshake failure, and the socket disappears after the
+// failure. The client side connects to a blocking server that presents a certificate the runtime does not
+// trust.
 #[test]
 fn a_failed_handshake_sends_an_alert_and_keeps_the_socket() {
     for versions in versions() {
@@ -73,7 +75,7 @@ fn a_failed_handshake_sends_an_alert_and_keeps_the_socket() {
         });
         assert_eq!(kind, ErrorKind::InvalidData);
         assert!(is_tls, "the error does not carry a rustls::Error");
-        // 상대는 경보를 받았다.
+        // The peer received the alert.
         let error = peer.join().unwrap().unwrap_err();
         assert!(
             matches!(tls_error(&error), Some(rustls::Error::AlertReceived(_))),
@@ -88,9 +90,9 @@ fn a_failed_handshake_sends_an_alert_and_keeps_the_socket() {
     }
 }
 
-// 이 테스트가 잡는 결함: `prefix`를 버림, 빈 `prefix`를 넣어 TCP 끝으로 적힘. 상대가 평문 한 줄 뒤에 같은
-// 쓰기로 첫 TLS 바이트(ClientHello)를 보낸다. 핸들러는 평문 받기 하나로 둘을 함께 받고, 평문 뒤의 바이트를
-// `prefix`로 준다.
+// Defect this test catches: `prefix` is dropped, or an empty `prefix` is passed and recorded as a TCP end. The
+// peer sends a plaintext line followed by the first TLS bytes (ClientHello) in the same write. The handler
+// receives both with one plaintext receive and passes the bytes after the plaintext as `prefix`.
 #[test]
 fn tls_bytes_received_with_the_plaintext_start_the_session() {
     const LINE: &[u8] = b"STARTTLS\r\n";

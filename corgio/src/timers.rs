@@ -1,36 +1,40 @@
-//! 스레드 하나의 타이머. 한 번 울리면 끝나는 타이머를 기한 순으로 들고 있다.
+//! The timers of one thread. Holds one-shot timers in deadline order.
 //!
-//! 타이머는 그 스레드만 만지므로 잠금이 없다. 걸려 있는 타이머는 `(기한, 번호)`를 열쇠로 하는 정렬된
-//! 집합에 있다. 걸기·취소·옮기기는 집합에 넣고 빼는 일이라 O(log n)이고, 가장 가까운 기한은 집합의
-//! 맨 앞이다. 울리기 전에 취소되거나 뒤로 밀리는 타이머가 대부분이어도 남는 찌꺼기가 없다.
+//! Only that thread touches its timers, so there are no locks. Set timers live in a sorted set keyed by
+//! `(deadline, number)`. Setting, cancelling, and moving are inserts and removals in the set, so they are
+//! O(log n), and the nearest deadline is at the front of the set. Even when most timers are cancelled or pushed
+//! back before they fire, no leftovers remain.
 //!
-//! 번호에는 [`Sock`](crate::Sock)처럼 자리 번호와 세대를 싣는다. 울리거나 취소된 타이머의 번호는 죽고,
-//! 같은 자리가 다시 쓰여도 세대가 달라 옛 번호와 맞지 않는다.
+//! Like [`Sock`](crate::Sock), a number carries a slot number and a generation. The number of a timer that fired
+//! or was cancelled is dead, and even when the same slot is reused, the generation differs so the old number
+//! does not match.
 
 use std::collections::BTreeSet;
 use std::time::Instant;
 
-// 번호 = 세대(위 32비트) | 자리 번호(아래 32비트).
+// number = generation (upper 32 bits) | slot number (lower 32 bits).
 const _: () = assert!(usize::BITS == 64);
 
-/// 걸어 둔 타이머를 가리키는 번호.
+/// The number of a set timer.
 ///
-/// [`Context::set_timer`](crate::Context::set_timer)가 돌려주고, 타이머가 울릴 때
-/// [`Handler::timer`](crate::Handler::timer)에 실려 온다. 번호는 그것을 만든 스레드에서만 뜻이 있다.
+/// Returned by [`Context::set_timer`](crate::Context::set_timer), and passed to
+/// [`Handler::timer`](crate::Handler::timer) when the timer fires. A number has meaning only on the thread that
+/// created it.
 ///
-/// 타이머가 울리거나 취소되면 번호는 죽는다. 죽은 번호로 하는 취소와 옮기기는 아무 일도 하지 않고
-/// `false`를 돌려주며, 그 뒤에 건 다른 타이머를 건드리지 못한다.
+/// When the timer fires or is cancelled, the number is dead. Cancelling or moving with a dead number does
+/// nothing and returns `false`, and cannot touch another timer set after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TimerId(usize);
 
 #[cfg(test)]
 thread_local! {
-    /// 이 스레드의 런타임 코드가 [`now`]로 시계를 읽은 횟수. 타이머가 없는 바퀴가 시계를 읽지 않는지 테스트가
-    /// 본다.
+    /// How many times the runtime code of this thread read the clock with [`now`]. Tests check that a round
+    /// without timers does not read the clock.
     pub(crate) static CLOCK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// 지금 시각. 런타임 코드는 시계를 이 함수로만 읽는다. 시험 빌드에서는 읽은 횟수를 [`CLOCK_READS`]에 센다.
+/// The current time. Runtime code reads the clock only through this function. In a test build the reads are
+/// counted in [`CLOCK_READS`].
 pub(crate) fn now() -> Instant {
     #[cfg(test)]
     CLOCK_READS.with(|reads| reads.set(reads.get() + 1));
@@ -51,25 +55,27 @@ impl TimerId {
     }
 }
 
-/// 타이머가 울리면 누구에게 가는지.
+/// Who a timer goes to when it fires.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Owner {
-    /// 핸들러가 건 타이머. 걸 때 받은 값과 함께 [`Handler::timer`](crate::Handler::timer)로 간다.
+    /// A timer the handler set. Goes to [`Handler::timer`](crate::Handler::timer) with the value given when it was
+    /// set.
     Handler(usize),
-    /// 수락에 실패한 뒤 건 재시도 타이머. 울리면 이 스레드의 이 자리(그 스레드가 가진 리슨 소켓 목록의
-    /// 위치)의 리슨 소켓이 다시 수락한다(io_uring 길은 multishot accept를 다시 건다).
+    /// A retry timer set after an accept failed. When it fires, the listening socket in this slot of this thread
+    /// (its position in the thread's list of listening sockets) accepts again (the io_uring path re-arms the
+    /// multishot accept).
     ListenRetry(usize),
 }
 
 #[derive(Clone, Copy)]
 enum State {
-    // 비어 있다.
+    // Empty.
     Vacant,
-    // 이 기한으로 `queue`에 들어 있다.
+    // In `queue` with this deadline.
     Queued(Instant),
-    // 살아 있지만 기한이 없어 `queue`에 없다. 옮기기로 기한을 받을 때까지 울리지 않는다.
+    // Live but without a deadline, so not in `queue`. Does not fire until a move gives it a deadline.
     Never,
-    // 기한이 되어 `queue`에서 `due`로 옮겨졌고, 울릴 차례를 기다린다.
+    // Its deadline came, so it was moved from `queue` to `due`, and it waits for its turn to fire.
     Due,
 }
 
@@ -82,18 +88,18 @@ struct Slot {
 #[derive(Default)]
 pub(crate) struct Timers {
     slots: Vec<Slot>,
-    // 비어 있는 자리 번호.
+    // Free slot numbers.
     free: Vec<usize>,
-    // 걸려 있는 타이머. 기한이 이른 것이 앞이고, 기한이 같으면 번호 값 순이다.
+    // Set timers. Earlier deadlines come first; equal deadlines are ordered by number value.
     queue: BTreeSet<(Instant, usize)>,
-    // 이번에 울릴 타이머. 기한 순이고, `next_due`가 `due_at`부터 하나씩 꺼낸다.
+    // The timers to fire this time. In deadline order; `next_due` takes them out one by one from `due_at`.
     due: Vec<usize>,
     due_at: usize,
 }
 
 impl Timers {
-    /// `deadline`에 울릴 타이머를 건다. `deadline`이 `None`이면 기한 없는 타이머다. 살아 있는 번호를
-    /// 받지만, 옮기기([`reset`](Timers::reset))로 기한을 줄 때까지 울리지 않는다.
+    /// Sets a timer to fire at `deadline`. If `deadline` is `None`, it is a timer without a deadline. It gets a
+    /// live number, but does not fire until a move ([`reset`](Timers::reset)) gives it a deadline.
     pub(crate) fn set(&mut self, deadline: Option<Instant>, owner: Owner) -> TimerId {
         let slot = self.free.pop().unwrap_or_else(|| {
             assert!(self.slots.len() < u32::MAX as usize, "too many timers");
@@ -116,19 +122,19 @@ impl Timers {
         id
     }
 
-    // 살아 있는 번호의 자리. 죽은 번호면 `None`이다.
+    // The slot of a live number. `None` for a dead number.
     fn live(&mut self, id: TimerId) -> Option<&mut Slot> {
         let slot = self.slots.get_mut(id.slot())?;
         let live = slot.generation == id.generation() && !matches!(slot.state, State::Vacant);
         live.then_some(slot)
     }
 
-    /// 아직 울리지 않은 타이머의 주인. 죽은 번호면 `None`이다.
+    /// The owner of a timer that has not fired yet. `None` for a dead number.
     pub(crate) fn owner(&mut self, id: TimerId) -> Option<Owner> {
         self.live(id).map(|slot| slot.owner)
     }
 
-    /// 타이머를 취소한다. 아직 울리지 않았으면 `true`, 죽은 번호면 `false`다.
+    /// Cancels a timer. `true` if it had not fired yet, `false` for a dead number.
     pub(crate) fn cancel(&mut self, id: TimerId) -> bool {
         let Some(slot) = self.live(id) else {
             return false;
@@ -141,13 +147,13 @@ impl Timers {
         true
     }
 
-    /// 아직 울리지 않은 타이머의 기한을 `deadline`으로 바꾼다. 번호와 주인은 그대로다. 죽은 번호면
-    /// `false`다.
+    /// Changes the deadline of a timer that has not fired yet to `deadline`. The number and owner stay the same.
+    /// `false` for a dead number.
     pub(crate) fn reset(&mut self, id: TimerId, deadline: Instant) -> bool {
         let Some(slot) = self.live(id) else {
             return false;
         };
-        // 이미 `due`로 옮겨진 타이머도 다시 건다. `next_due`는 상태가 Due가 아닌 것을 건너뛴다.
+        // A timer already moved to `due` is set again too. `next_due` skips entries whose state is not Due.
         let old = std::mem::replace(&mut slot.state, State::Queued(deadline));
         if let State::Queued(old) = old {
             self.queue.remove(&(old, id.0));
@@ -156,13 +162,13 @@ impl Timers {
         true
     }
 
-    /// 가장 가까운 기한. 걸려 있는 타이머가 없으면 `None`이다.
+    /// The nearest deadline. `None` if no timer is set.
     pub(crate) fn next_deadline(&self) -> Option<Instant> {
         self.queue.first().map(|&(deadline, _)| deadline)
     }
 
-    /// 기한이 `now` 이전인 타이머를 모두 울릴 목록으로 옮긴다. 이 뒤에 걸리거나 옮겨진 타이머는 기한이
-    /// 지났더라도 이번 목록에 들어가지 않는다.
+    /// Moves every timer whose deadline is at or before `now` to the list to fire. Timers set or moved after this
+    /// do not enter this list even if their deadline has passed.
     pub(crate) fn collect_due(&mut self, now: Instant) {
         self.due.clear();
         self.due_at = 0;
@@ -176,8 +182,8 @@ impl Timers {
         }
     }
 
-    /// 울릴 목록에서 다음 타이머를 꺼낸다. 꺼낸 타이머의 번호는 죽는다. 목록에 오른 뒤에 취소되거나
-    /// 옮겨진 타이머는 건너뛴다.
+    /// Takes the next timer out of the list to fire. The number of the taken timer is dead. Timers cancelled or
+    /// moved after entering the list are skipped.
     pub(crate) fn next_due(&mut self) -> Option<(TimerId, Owner)> {
         while let Some(&raw) = self.due.get(self.due_at) {
             self.due_at += 1;
@@ -192,7 +198,7 @@ impl Timers {
         None
     }
 
-    // 자리를 비우고 세대를 올려 이 번호가 다시는 맞지 않게 한다.
+    // Frees the slot and bumps the generation so this number never matches again.
     fn release(&mut self, id: TimerId) {
         let slot = &mut self.slots[id.slot()];
         slot.state = State::Vacant;
@@ -206,7 +212,7 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    // 울릴 목록을 끝까지 꺼낸다.
+    // Takes everything out of the list to fire.
     fn fire(timers: &mut Timers, now: Instant) -> Vec<TimerId> {
         timers.collect_due(now);
         std::iter::from_fn(|| timers.next_due().map(|(id, _)| id)).collect()
@@ -223,7 +229,7 @@ mod tests {
 
         assert_eq!(timers.next_deadline(), Some(at(10)));
         assert_eq!(fire(&mut timers, at(9)), []);
-        // 기한과 같은 시각이면 울린다.
+        // It fires at a time equal to the deadline.
         assert_eq!(fire(&mut timers, at(20)), [early, middle]);
         assert_eq!(timers.next_deadline(), Some(at(30)));
         assert_eq!(fire(&mut timers, at(1000)), [late]);
@@ -243,7 +249,8 @@ mod tests {
         assert!(!timers.reset(cancelled, start));
         assert_eq!(timers.owner(cancelled), None);
 
-        // 같은 자리를 다시 쓴 새 타이머는 옛 번호와 같지 않고, 옛 번호로는 건드릴 수 없다.
+        // A new timer reusing the same slot does not equal the old number and cannot be touched with the old
+        // number.
         let reused = timers.set(Some(start), Owner::ListenRetry(7));
         assert_ne!(reused, cancelled);
         assert!(!timers.cancel(cancelled));
@@ -273,17 +280,17 @@ mod tests {
         let mut timers = Timers::default();
         let never = timers.set(None, Owner::Handler(7));
 
-        // 살아 있는 번호지만 기다릴 기한이 없고, 아무리 지나도 울리지 않는다.
+        // The number is live, but there is no deadline to wait for, and it never fires however long passes.
         assert_eq!(timers.owner(never), Some(Owner::Handler(7)));
         assert_eq!(timers.next_deadline(), None);
         assert_eq!(fire(&mut timers, far), []);
 
-        // 기한을 주면 여느 타이머와 같다.
+        // Once given a deadline, it is like any other timer.
         assert!(timers.reset(never, start));
         assert_eq!(timers.next_deadline(), Some(start));
         assert_eq!(fire(&mut timers, start), [never]);
 
-        // 기한 없는 타이머도 취소할 수 있고, 취소하면 번호가 죽는다.
+        // A timer without a deadline can be cancelled too, and cancelling makes its number dead.
         let cancelled = timers.set(None, Owner::Handler(0));
         assert!(timers.cancel(cancelled));
         assert!(!timers.reset(cancelled, start));
@@ -331,12 +338,13 @@ mod tests {
         let moved = timers.set(Some(at(3)), Owner::Handler(0));
         let last = timers.set(Some(at(4)), Owner::Handler(0));
 
-        // 네 개가 모두 울릴 목록에 올랐다. 첫째가 울린 뒤(핸들러 안에서) 둘째를 취소하고 셋째를 옮긴다.
+        // All four are in the list to fire. After the first fires (inside the handler), the second is cancelled
+        // and the third is moved.
         timers.collect_due(at(10));
         assert_eq!(timers.next_due(), Some((first, Owner::Handler(0))));
         assert!(timers.cancel(cancelled));
         assert!(timers.reset(moved, at(50)));
-        // 이때 건 타이머는 기한이 지났어도 다음 번 목록에 오른다.
+        // A timer set at this point enters the next list even though its deadline has passed.
         let added = timers.set(Some(at(5)), Owner::Handler(0));
 
         assert_eq!(timers.next_due(), Some((last, Owner::Handler(0))));

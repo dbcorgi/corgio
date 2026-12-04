@@ -1,12 +1,12 @@
-//! 런타임 테스트가 함께 쓰는 핸들러와 도우미.
+//! The handler and helpers the runtime tests share.
 //!
-//! [`Tester`]는 받은 것을 모두 테스트 스레드에 [`Seen`]으로 알리는 핸들러다. 런타임 스레드에서 할 일은 메시지
-//! [`Job`]에 실어 보낸다. 받은 버퍼는 바이트를 복사해 알린 뒤 곧바로 돌려주고, 보낸 버퍼는 `Sent`가 오면
-//! 돌려준다.
+//! [`Tester`] is a handler that reports everything it receives to the test thread as [`Seen`]. Work to do on a
+//! runtime thread is sent in a [`Job`] message. A received buffer is reported with its bytes copied and then
+//! returned right away; a sent buffer is returned when `Sent` arrives.
 //!
-//! 같은 테스트를 두 길로 돌린다. 런타임은 [`builder`]로 띄우고, 길은 환경 변수 `CORGIO_TEST_IO`(`poll`,
-//! `uring`, `auto`, 없으면 `auto`)로 고른다. `CORGIO_TEST_REQUIRE_URING=1`이면 io_uring 길로 돌았는지 단언한다
-//! ([`check_io`]).
+//! The same tests run on both paths. The runtime is started with [`builder`], and the path is chosen by the
+//! environment variable `CORGIO_TEST_IO` (`poll`, `uring`, `auto`; `auto` if unset). With
+//! `CORGIO_TEST_REQUIRE_URING=1` the tests assert that they ran on the io_uring path ([`check_io`]).
 
 #![allow(dead_code)]
 
@@ -17,10 +17,10 @@ use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-/// 런타임이 답하지 않을 때 테스트가 멈춰 서지 않고 실패하게 하는 제한 시간.
+/// The time limit that makes a test fail instead of hanging when the runtime does not answer.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 테스트가 고른 길(`CORGIO_TEST_IO`). 그 밖의 값이면 패닉한다.
+/// The path the test chose (`CORGIO_TEST_IO`). Panics on any other value.
 pub fn test_io() -> Io {
     match std::env::var("CORGIO_TEST_IO").as_deref() {
         Err(_) | Ok("auto") => Io::Auto,
@@ -30,17 +30,17 @@ pub fn test_io() -> Io {
     }
 }
 
-/// io_uring 길로 돌아야 하는가(`CORGIO_TEST_REQUIRE_URING=1`).
+/// Whether the tests must run on the io_uring path (`CORGIO_TEST_REQUIRE_URING=1`).
 pub fn require_uring() -> bool {
     std::env::var("CORGIO_TEST_REQUIRE_URING").as_deref() == Ok("1")
 }
 
-/// 테스트가 고른 길로 설정한 [`Builder`].
+/// A [`Builder`] set to the path the test chose.
 pub fn builder() -> Builder {
     Builder::new().io(test_io())
 }
 
-/// 런타임이 테스트가 요구한 길로 도는지 단언한다.
+/// Asserts that the runtime runs on the path the test requires.
 pub fn check_io<M>(runtime: &Runtime<M>) {
     if require_uring() {
         assert_eq!(runtime.io(), Io::Uring, "CORGIO_TEST_REQUIRE_URING=1");
@@ -50,13 +50,13 @@ pub fn check_io<M>(runtime: &Runtime<M>) {
     }
 }
 
-/// 런타임 스레드에서 돌릴 일.
+/// Work to run on a runtime thread.
 pub struct Job(pub Box<Work>);
 
-/// [`Job`]이 싣는 일.
+/// The work a [`Job`] carries.
 pub type Work = dyn for<'a> FnOnce(&mut Tester, &mut Context<'a, Job>) + Send;
 
-/// 핸들러가 본 것.
+/// What the handler saw.
 #[derive(Debug)]
 pub enum Seen {
     Accepted(Sock),
@@ -70,19 +70,20 @@ pub enum Seen {
 
 pub struct Tester {
     pub seen: Sender<Seen>,
-    /// 보내는 중인 버퍼와 그 토큰.
+    /// Buffers being sent, and their tokens.
     pub sending: Vec<(u64, Buf)>,
-    /// 테스트가 쥐고 있는 버퍼.
+    /// Buffers the test holds.
     pub held: Vec<Buf>,
-    /// `after_completions`를 알릴까.
+    /// Whether to report `after_completions`.
     pub after: bool,
-    /// 받기 완료를 알린 뒤 그 완료 안에서 부를 일(토큰, 데이터가 실렸는가). 런타임 스레드에서 넣는다.
+    /// Work to call inside a receive completion after reporting it (token, whether it carried data). Set on the
+    /// runtime thread.
     pub react: Option<Box<React>>,
-    /// 이 토큰의 받은 버퍼는 돌려주지 않고 `held`에 쥔다(바이트는 그대로 알린다).
+    /// Received buffers for this token are not returned but held in `held` (the bytes are still reported).
     pub keep: Option<u64>,
 }
 
-/// [`Tester::react`]의 일.
+/// The work of [`Tester::react`].
 pub type React = dyn FnMut(&mut Context<'_, Job>, u64, bool);
 
 impl Handler for Tester {
@@ -146,7 +147,7 @@ impl Handler for Tester {
     }
 }
 
-/// `bytes`를 새 버퍼에 담아 보낸다. 버퍼는 `Sent`가 오면 돌려준다.
+/// Puts `bytes` into a new buffer and sends it. The buffer is returned when `Sent` arrives.
 pub fn send_bytes(t: &mut Tester, cx: &mut Context<'_, Job>, sock: Sock, bytes: &[u8], token: u64) {
     let mut buf = cx.alloc().expect("a free buffer");
     cx.spare(&mut buf)[..bytes.len()].copy_from_slice(bytes);
@@ -161,7 +162,7 @@ pub struct Server {
 }
 
 impl Server {
-    /// 리슨 소켓 하나와 스레드 `threads`개로 띄운다.
+    /// Starts with one listening socket and `threads` threads.
     pub fn start(threads: usize) -> Server {
         Server::with(
             builder()
@@ -176,7 +177,7 @@ impl Server {
         server
     }
 
-    /// poll 길로 띄운다. 길에 따라 달라지는 것을 보는 poll 전용 테스트가 쓴다.
+    /// Starts on the poll path. Used by poll-only tests that check what differs by path.
     pub fn with_poll(builder: Builder) -> Server {
         Server::launch(builder.io(Io::Poll))
     }
@@ -203,7 +204,7 @@ impl Server {
         self.runtime.local_addrs()[0]
     }
 
-    /// `thread`번 스레드에서 `f`를 돌리고 그 값을 받아 온다.
+    /// Runs `f` on thread `thread` and fetches its value.
     pub fn call<R: Send + 'static>(
         &self,
         thread: usize,
@@ -214,7 +215,7 @@ impl Server {
         answer.recv_timeout(TIMEOUT).unwrap()
     }
 
-    /// `thread`번 스레드에서 `f`를 돌린다. 끝나기를 기다리지 않는다.
+    /// Runs `f` on thread `thread`. Does not wait for it to finish.
     pub fn post(
         &self,
         thread: usize,
@@ -230,17 +231,17 @@ impl Server {
         }
     }
 
-    /// 핸들러가 본 다음 것.
+    /// The next thing the handler saw.
     pub fn next(&self) -> Seen {
         self.seen.recv_timeout(TIMEOUT).unwrap()
     }
 
-    /// 잠깐 기다려도 핸들러가 본 것이 없는지 본다.
+    /// Checks that the handler sees nothing even after a short wait.
     pub fn quiet(&self, wait: Duration) -> Option<Seen> {
         self.seen.recv_timeout(wait).ok()
     }
 
-    /// 클라이언트로 연결하고, 런타임이 받은 그 연결의 번호를 받아 온다.
+    /// Connects as a client and fetches the number the runtime gave that accepted connection.
     pub fn accept(&self) -> (TcpStream, Sock) {
         let client = connect(self.addr());
         match self.next() {
@@ -249,7 +250,8 @@ impl Server {
         }
     }
 
-    /// 받기 완료들을 `more`가 거짓인 것까지 모은다. 받은 바이트와 마지막 결과를 돌려준다.
+    /// Collects receive completions up to the one whose `more` is false. Returns the received bytes and the last
+    /// result.
     pub fn drain_recv(&self, token: u64) -> (Vec<u8>, io::Result<Option<Vec<u8>>>) {
         let mut bytes = Vec::new();
         loop {
@@ -267,7 +269,7 @@ impl Server {
     }
 }
 
-/// 런타임에 연결한다. 연결, 읽기, 쓰기에 모두 제한 시간이 걸려 있다.
+/// Connects to the runtime. Connecting, reading, and writing all have a time limit.
 pub fn connect(addr: SocketAddr) -> TcpStream {
     let stream = TcpStream::connect_timeout(&addr, TIMEOUT).unwrap();
     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -275,7 +277,7 @@ pub fn connect(addr: SocketAddr) -> TcpStream {
     stream
 }
 
-/// 오류가 취소(`ECANCELED`, Windows에서는 `ERROR_OPERATION_ABORTED`)인가.
+/// Whether the error is a cancellation (`ECANCELED`, `ERROR_OPERATION_ABORTED` on Windows).
 pub fn is_canceled(error: &io::Error) -> bool {
     #[cfg(unix)]
     let code = libc::ECANCELED;
@@ -284,7 +286,7 @@ pub fn is_canceled(error: &io::Error) -> bool {
     error.raw_os_error() == Some(code)
 }
 
-/// 오류가 버퍼 부족(`ENOBUFS`, Windows에서는 `WSAENOBUFS`)인가.
+/// Whether the error is a lack of buffers (`ENOBUFS`, `WSAENOBUFS` on Windows).
 pub fn is_no_buffers(error: &io::Error) -> bool {
     #[cfg(unix)]
     let code = libc::ENOBUFS;
@@ -293,7 +295,7 @@ pub fn is_no_buffers(error: &io::Error) -> bool {
     error.raw_os_error() == Some(code)
 }
 
-/// 기대한 완료인지 본다.
+/// Checks that it is the expected completion.
 pub fn expect_done(seen: Seen, token: u64) -> io::Result<()> {
     match seen {
         Seen::Done(t, result) if t == token => result,

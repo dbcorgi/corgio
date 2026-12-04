@@ -1,9 +1,10 @@
-//! 그룹과 몫: 받기가 걸린 그룹이 둘 이상인 스레드는 한 바퀴에 받는 바이트를 그룹의 몫대로 나누고, 그룹을
-//! 없애거나 소켓을 옮기는 규칙을 지키며, 나누는 방식이 바뀌어도 걸린 받기를 끊거나 바이트를 잃지 않는다.
+//! Groups and shares: a thread with two or more groups with receives armed divides the bytes received in a round
+//! by the groups' shares, keeps the rules for removing groups and moving sockets, and neither cuts off armed
+//! receives nor loses bytes when the way of dividing changes.
 //!
-//! 몫을 나누는 규칙 자체는 입출력 없는 단위 테스트(`flows::tests`)가 보고, 끝나는 받기마다 흐름이
-//! 빠지는지는 크레이트 안 테스트(`poll::run::tests`)가 본다. 여기서는 루프백 연결로 끝에서 끝까지
-//! 돌려 넉넉한 범위로 본다.
+//! The share division rules themselves are checked by I/O-free unit tests (`flows::tests`), and whether a flow
+//! is removed for every receive that ends is checked by in-crate tests (`poll::run::tests`). Here everything runs
+//! end to end over loopback connections and is checked within generous bounds.
 
 use crate::common::{builder, connect, TIMEOUT};
 use corgio::{Completion, Context, Handler, Sock, TimerId};
@@ -16,38 +17,39 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-// 몫의 비율을 재는 창.
+// The window over which share ratios are measured.
 const WINDOW: Duration = Duration::from_millis(600);
-// 상대가 한 번에 쓰는 바이트.
+// The bytes the peer writes at once.
 const CHUNK: usize = 64 * 1024;
 
 struct Job(Box<Work>);
 
 type Work = dyn for<'a> FnOnce(&mut Split, &mut Context<'a, Job>) + Send;
 
-// 받은 연결 하나. 번호(`Conns`의 위치)가 그 연결의 받기 토큰이다.
+// One accepted connection. Its number (its position in `Conns`) is the connection's receive token.
 struct Conn {
     listener: usize,
-    // 받은 바이트를 모아 둘까.
+    // Whether to keep the received bytes.
     keep: bool,
     data: Vec<u8>,
-    // 받은 바이트 수.
+    // The number of bytes received.
     received: u64,
 }
 
 #[derive(Debug)]
 enum Seen {
-    // (리슨 소켓 번호, 연결 번호, 소켓)
+    // (listening socket number, connection number, socket)
     Accepted(usize, u64, Sock),
-    // 받기가 끝났다(`more`가 거짓). EOF면 `Ok(None)`, 버퍼를 받고 끝났으면 `Ok(Some(바이트 수))`.
+    // The receive ended (`more` is false). `Ok(None)` on EOF, `Ok(Some(byte count))` if it ended with a buffer.
     Ended(u64, io::Result<Option<usize>>),
     Done(u64, io::Result<()>),
-    // 타이머가 이 시각에 울렸다.
+    // The timer fired at this time.
     Fired(Instant),
 }
 
-// 리슨 소켓(0번, 1번)마다 그룹을 하나씩 두고, 받은 연결을 그 그룹에 넣는 핸들러. `arm`이 켜진 리슨 소켓의
-// 연결에는 곧바로 연속 받기를 건다. 받은 버퍼는 곧바로 돌려주고 리슨 소켓별로 받은 바이트를 센다.
+// A handler that keeps one group per listening socket (number 0 and 1) and puts accepted connections into that
+// group. On connections of a listening socket with `arm` on, it arms a continuous receive right away. It returns
+// received buffers right away and counts the bytes received per listening socket.
 struct Split {
     groups: [Group; 2],
     arm: [bool; 2],
@@ -110,27 +112,27 @@ impl Handler for Split {
     }
 }
 
-// 이 파일의 테스트는 저마다 루프백 연결로 스레드를 바쁘게 하고 받은 바이트의 비율을 잰다. 한꺼번에 돌면
-// CPU가 모자라 상대가 쓰는 속도가 흔들리므로 하나씩 돌린다.
+// Each test in this file keeps a thread busy with loopback connections and measures the ratio of received
+// bytes. Run together, they run short of CPU and the peers' write rate wobbles, so they run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
 
 struct Fixture {
     runtime: Runtime<Job>,
     bytes: Arc<[AtomicU64; 2]>,
     seen: Receiver<Seen>,
-    // 쉬지 않고 쓰는 상대들을 멈추는 표시.
+    // The flag that stops the peers that write without pause.
     stop: Arc<AtomicBool>,
     writers: Vec<JoinHandle<()>>,
-    // 아무것도 보내지 않는 상대. 테스트가 끝날 때까지 닫지 않는다.
+    // Peers that send nothing. They are not closed until the test ends.
     silent: Vec<TcpStream>,
-    // 런타임이 먼저 버려진 뒤에 풀린다(필드는 적힌 순서대로 버려진다).
+    // Released after the runtime is dropped first (fields are dropped in declaration order).
     _serial: MutexGuard<'static, ()>,
 }
 
-// 스레드 하나, 리슨 소켓 둘로 띄운다. `shares`가 있으면 리슨 소켓마다 그 몫으로 그룹을 만들고, 없으면
-// 그룹을 만들지 않아 모든 연결이 기본 그룹에 든다.
+// Starts with one thread and two listening sockets. With `shares`, it creates a group with that share per listen
+// socket; without it, no groups are created and every connection is in the default group.
 fn start(shares: Option<[u32; 2]>, arm: [bool; 2]) -> Fixture {
-    // 앞선 테스트가 잠금을 쥔 채 실패해도 뒤의 테스트는 그대로 돈다.
+    // Even if an earlier test fails while holding the lock, later tests still run.
     let serial = SERIAL
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -169,7 +171,8 @@ impl Fixture {
         self.seen.recv_timeout(TIMEOUT).unwrap()
     }
 
-    // `listener`번 리슨 소켓에 연결하고 런타임이 받은 그 연결의 번호와 소켓을 받아 온다.
+    // Connects to listening socket number `listener` and fetches the number and socket of the connection the runtime
+    // accepted.
     fn accept(&self, listener: usize) -> (TcpStream, u64, Sock) {
         let client = connect(self.runtime.local_addrs()[listener]);
         match self.next() {
@@ -178,7 +181,7 @@ impl Fixture {
         }
     }
 
-    // `listener`번 리슨 소켓에 쉬지 않고 쓰는 연결을 `count`개 맺는다.
+    // Opens `count` connections that write without pause to listening socket number `listener`.
     fn pour(&mut self, listener: usize, count: usize) {
         for _ in 0..count {
             let (mut client, _, _) = self.accept(listener);
@@ -198,7 +201,7 @@ impl Fixture {
         [self.bytes[0].load(Relaxed), self.bytes[1].load(Relaxed)]
     }
 
-    // 받기가 시작된 뒤 창 하나 동안 리슨 소켓별로 받은 바이트.
+    // The bytes received per listening socket during one window after receiving has started.
     fn received_during(&self, window: Duration, both: bool) -> [u64; 2] {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -209,7 +212,7 @@ impl Fixture {
             assert!(Instant::now() < deadline, "nothing was received");
             thread::sleep(Duration::from_millis(5));
         }
-        // 처음 몇 바퀴(연결이 다 받기 시작하기 전)는 빼고 잰다.
+        // Measures without the first few rounds (before every connection has started receiving).
         thread::sleep(Duration::from_millis(100));
         let before = self.received();
         thread::sleep(window);
@@ -242,10 +245,10 @@ fn ratio([a, b]: [u64; 2]) -> f64 {
     b as f64 / a as f64
 }
 
-// 이 테스트가 잡는 결함: 몫이 받은 바이트를 나누는 데 쓰이지 않음.
+// The defect this test catches: shares are not used to divide received bytes.
 //
-// 소켓 하나는 한 바퀴에 한 번(기본 `read_size` 64 KiB)만 읽히므로, 몫은 읽을 소켓이 한 바퀴의 바이트(`R`, 한 번
-// 읽기 8개)를 넘을 때 나뉜다. 그래서 그룹마다 연결을 8개 둔다.
+// A socket is read only once per round (`read_size`, 64 KiB by default), so shares divide only when the sockets
+// to read exceed a round's bytes (`R`, 8 reads). So each group gets 8 connections.
 #[test]
 fn shares_one_to_three_divide_the_bytes_one_to_three() {
     let mut fixture = start(Some([100, 300]), [true; 2]);
@@ -266,10 +269,10 @@ fn shares_one_to_three_divide_the_bytes_one_to_three() {
     assert!((0.6..1.6).contains(&even), "1:1 gave B/A = {even:.2}");
 }
 
-// 이 테스트가 잡는 결함: 몫을 나누지 않음, 그룹이 아니라 소켓을 돌아가며 읽음.
+// The defect this test catches: shares are not divided; sockets rather than groups are read in turn.
 //
-// B의 연결 수는 한 바퀴에 제 몫(`R`의 절반, 한 번 읽기 4개)을 채울 만큼이다. 연결이 그보다 적은 그룹은 소켓마다
-// 바퀴에 한 번 읽기만 받는다.
+// B has enough connections to fill its share in a round (half of `R`, 4 reads). A group with fewer connections
+// gets only one read per socket per round.
 #[test]
 fn equal_shares_divide_the_bytes_by_group_not_by_connection() {
     let mut fixture = start(Some([DEFAULT_SHARE; 2]), [true; 2]);
@@ -290,38 +293,39 @@ fn equal_shares_divide_the_bytes_by_group_not_by_connection() {
         (0.5..2.0).contains(&grouped),
         "groups gave B/A = {grouped:.2}"
     );
-    // 그룹이 없으면 연결마다 한 번 읽기씩이라 연결 수의 비율(4 / 16)에 가깝다.
+    // Without groups each connection gets one read, so it is close to the ratio of connection counts (4 / 16).
     assert!(
         (0.15..0.35).contains(&ungrouped),
         "no groups gave B/A = {ungrouped:.2}"
     );
 }
 
-// 이 테스트가 잡는 결함: 쉬는 그룹의 몫만큼 한 바퀴의 바이트를 비워 둠.
+// The defect this test catches: leaving an idle group's share of a round's bytes unused.
 //
-// A의 연결은 한 바퀴의 바이트를 채울 만큼(8개) 둔다. 몫은 같다. 쉬는 B의 몫만큼 비워 두면 A는 절반을 받는다.
-// 한 런타임 안에서 B의 받기를 걸었다(몫을 나눔) 끊었다(나누지 않음) 하며 이웃한 창을 번갈아 재고, 이웃한 한
-// 쌍마다 비율(나눌 때 / 나누지 않을 때)을 낸 뒤 그 중앙값을 본다. 쌍의 순서는 ABBA로 번갈아(나눔,
-// 나누지 않음, 나누지 않음, 나눔, …) 다른 프로세스의 부하가 시간에 따라 바뀌는 추세가 한쪽에 쏠리지 않게 한다.
+// A gets enough connections to fill a round's bytes (8). The shares are equal. If idle B's share were left
+// unused, A would receive half. Within one runtime, B's receive is armed (shares divide) and cut off (no
+// division) while adjacent windows are measured in turn; the ratio (dividing / not dividing) is taken for each
+// adjacent pair, and their median is checked. The pairs alternate in ABBA order (dividing, not dividing, not
+// dividing, dividing, …) so that a trend in other processes' load over time does not lean to one side.
 #[test]
 fn a_group_alone_with_data_receives_as_much_as_without_the_other_group() {
-    // 이웃한 창의 쌍 수. ABBA가 같은 수만큼 들게 짝수다.
+    // The number of adjacent window pairs. It is even so that the ABBA pattern comes out evenly.
     const PAIRS: usize = 6;
-    // B의 받기를 끊는 요청의 토큰.
+    // The token of the request that cuts off B's receive.
     const CANCEL: u64 = 1 << 20;
     let mut fixture = start(Some([DEFAULT_SHARE; 2]), [true; 2]);
     fixture.pour(0, 8);
-    // B의 상대는 아무것도 보내지 않는다. 받기가 걸려 있으면 두 그룹이 몫을 나눈다.
+    // B's peer sends nothing. While a receive is armed, the two groups divide by share.
     let (client, token, sock) = fixture.accept(1);
     fixture.silent.push(client);
-    // 받기가 시작될 때까지 기다린다(첫 창이 시작 바퀴를 재지 않게).
+    // Waits until receiving starts (so the first window does not measure the starting rounds).
     fixture.received_during(Duration::ZERO, false);
     let measure = |fixture: &Fixture| {
         let before = fixture.received()[0];
         thread::sleep(WINDOW);
         fixture.received()[0] - before
     };
-    // B의 받기를 끊는다(흐름 있는 그룹이 A 하나라 나누지 않는다).
+    // Cuts off B's receive (A is the only group with flow, so there is no division).
     let cancel = |fixture: &mut Fixture| {
         fixture.call(move |_split, cx| cx.cancel_recv(sock, CANCEL));
         for _ in 0..2 {
@@ -332,7 +336,8 @@ fn a_group_alone_with_data_receives_as_much_as_without_the_other_group() {
             }
         }
     };
-    // (나눌 때, 나누지 않을 때)의 쌍. 짝수 번째 쌍은 B의 받기가 걸린 채 시작하고, 홀수 번째는 끊긴 채 시작한다.
+    // Pairs of (dividing, not dividing). Even-numbered pairs start with B's receive armed, odd-numbered ones with
+    // it cut off.
     let mut pairs = Vec::new();
     for pair in 0..PAIRS {
         if pair % 2 == 0 {
@@ -362,18 +367,18 @@ fn kind<T>(result: io::Result<T>) -> Option<ErrorKind> {
     result.err().map(|error| error.kind())
 }
 
-// 이 테스트가 잡는 결함: 소켓이 남은 그룹을 없애 그 그룹 큐가 버려짐, 받기가 걸린 소켓을 옮겨 흐름 수가
-// 어긋남.
+// The defects this test catches: removing a group that still has sockets drops that group's queue; moving a
+// socket with a receive armed throws off the flow count.
 #[test]
 fn groups_are_removed_only_when_empty_and_sockets_move_only_without_a_receive() {
     let fixture = start(Some([DEFAULT_SHARE; 2]), [true, false]);
     let (mut client, token, sock) = fixture.accept(0);
 
-    // 기본 그룹은 없앨 수 없다.
+    // The default group cannot be removed.
     let refused = fixture.call(|_split, cx| kind(cx.remove_group(Group::default())));
     assert_eq!(refused, Some(ErrorKind::InvalidInput));
 
-    // 소켓이 든 그룹은 없앨 수 없고, 그 소켓은 계속 받는다.
+    // A group with a socket in it cannot be removed, and that socket keeps receiving.
     let refused = fixture.call(|split, cx| kind(cx.remove_group(split.groups[0])));
     assert_eq!(refused, Some(ErrorKind::ResourceBusy));
     client.write_all(b"still").unwrap();
@@ -383,7 +388,7 @@ fn groups_are_removed_only_when_empty_and_sockets_move_only_without_a_receive() 
         thread::sleep(Duration::from_millis(5));
     }
 
-    // 받기가 걸린 소켓은 옮길 수 없고, 받기는 계속된다.
+    // A socket with a receive armed cannot be moved, and the receive continues.
     let refused = fixture.call(move |split, cx| kind(cx.set_group(sock, split.groups[1])));
     assert_eq!(refused, Some(ErrorKind::ResourceBusy));
     client.write_all(b"more").unwrap();
@@ -396,7 +401,7 @@ fn groups_are_removed_only_when_empty_and_sockets_move_only_without_a_receive() 
         thread::sleep(Duration::from_millis(5));
     }
 
-    // 닫은 뒤에는 없앨 수 있다. 걸린 받기는 취소로 끝난다.
+    // After closing, it can be removed. The armed receive ends as cancelled.
     fixture.call(move |_split, cx| cx.close(sock, 100));
     match fixture.next() {
         Seen::Ended(t, Err(_)) if t == token => {}
@@ -409,7 +414,7 @@ fn groups_are_removed_only_when_empty_and_sockets_move_only_without_a_receive() 
     let removed = fixture.call(|split, cx| cx.remove_group(split.groups[0]).is_ok());
     assert!(removed);
 
-    // 없앤 번호로는 몫을 바꾸거나 소켓을 넣지 못한다.
+    // A removed number cannot have its share changed or take sockets.
     let (_other, _, other) = fixture.accept(1);
     let dead = fixture.call(move |split, cx| {
         let group = split.groups[0];
@@ -430,8 +435,8 @@ fn groups_are_removed_only_when_empty_and_sockets_move_only_without_a_receive() 
     fixture.stop();
 }
 
-// 이 테스트가 잡는 결함: 나누는 방식이 바뀔 때 걸린 연속 받기를 끝냄, 그룹 큐의 소켓을 잃음, 같은 바퀴에
-// 한 소켓을 두 번 읽어 바이트 순서가 바뀜.
+// The defects this test catches: ending an armed continuous receive when the way of dividing changes; losing
+// sockets in a group queue; reading one socket twice in the same round so that byte order changes.
 #[test]
 fn switching_the_way_of_reading_keeps_the_receive_and_every_byte() {
     const LEN: usize = 1024 * 1024;
@@ -439,15 +444,16 @@ fn switching_the_way_of_reading_keeps_the_receive_and_every_byte() {
     let (client, token, _sock) = fixture.accept(0);
     fixture.call(move |split, _cx| split.conns[token as usize].keep = true);
     let (_quiet, quiet_token, quiet) = fixture.accept(1);
-    // A 그룹에 쉬지 않고 쓰는 연결을 더 둔다. 나누는 동안 한 바퀴에 다 읽지 못해 그룹 큐에 남는 소켓이 생기고,
-    // 나누지 않게 될 때 그 소켓들을 읽을 줄로 되돌려야 한다.
+    // Adds more connections that write without pause to group A. While dividing, some sockets cannot all be read
+    // in one round and stay in the group queue, and when division stops those sockets must go back to the read
+    // queue.
     fixture.pour(0, 16);
 
     let payload: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
     let expected = payload.clone();
     let writer = thread::spawn(move || {
         let mut client = client;
-        // 조금씩 나눠 써서, 쓰는 동안 B의 받기가 여러 번 걸리고 풀리게 한다.
+        // Writes in small pieces so that B's receive is armed and released several times during the writes.
         for chunk in payload.chunks(LEN / 64) {
             client.write_all(chunk).unwrap();
             thread::sleep(Duration::from_millis(2));
@@ -455,7 +461,7 @@ fn switching_the_way_of_reading_keeps_the_receive_and_every_byte() {
         client.shutdown(Shutdown::Write).unwrap();
     });
 
-    // B에 받기를 걸고(나눈다) 취소하기(나누지 않는다)를 열 번 한다.
+    // Arms a receive on B (dividing) and cancels it (not dividing) ten times.
     for round in 0..10u64 {
         fixture.call(move |_split, cx| cx.recv(quiet, quiet_token));
         thread::sleep(Duration::from_millis(5));
@@ -464,7 +470,7 @@ fn switching_the_way_of_reading_keeps_the_receive_and_every_byte() {
     }
     writer.join().unwrap();
 
-    // A의 받기는 EOF 하나로만 끝나고, B의 받기는 취소로만 끝난다.
+    // A's receive ends only with a single EOF, and B's receives end only by cancellation.
     let mut a_ended = Vec::new();
     let mut b_canceled = 0;
     let mut cancels = 0;
@@ -488,15 +494,15 @@ fn switching_the_way_of_reading_keeps_the_receive_and_every_byte() {
         data.len()
     );
 
-    // 나누지 않게 된 뒤에도 A의 쉬지 않고 쓰는 연결은 모두 계속 받는다. 그룹 큐에 남아 있던 소켓을 잃으면
-    // 그 소켓은 다시 읽히지 않는다.
+    // Even after division stops, all of A's connections that write without pause keep receiving. If a socket left
+    // in the group queue were lost, it would never be read again.
     let counts = |split: &mut Split, _cx: &mut Context<'_, Job>| -> Vec<u64> {
         split.conns.iter().map(|conn| conn.received).collect()
     };
     let before = fixture.call(counts);
     thread::sleep(Duration::from_millis(200));
     let after = fixture.call(counts);
-    // 0번은 다 보낸 연결, 1번은 B다.
+    // Number 0 is the connection that has finished sending, number 1 is B.
     let stuck: Vec<usize> = (2..after.len())
         .filter(|&at| after[at] == before[at])
         .collect();
@@ -504,24 +510,24 @@ fn switching_the_way_of_reading_keeps_the_receive_and_every_byte() {
     fixture.stop();
 }
 
-// 아래 셋은 옛 준비 방식 테스트(`tests/shares.rs`)에서 옮겼다. 거기서는 핸들러 호출 시간을 나눴고, 여기서는 받은
-// 바이트를 나눈다. 같은 곳에서 옮긴 `changed_share_changes_the_division`은 상한에 이른 바퀴만 세야 해서 크레이트
-// 안 테스트(`poll::run::group_tests`)에 있다.
+// The three below were moved from the old readiness-based tests (`tests/shares.rs`). There, handler call time
+// was divided; here, received bytes are divided. `changed_share_changes_the_division`, moved from the same
+// place, must count only rounds that reach the cap, so it lives in the in-crate tests (`poll::run::group_tests`).
 
-// B 그룹이 받은 바이트가 전체에서 차지한 비율.
+// The fraction of all received bytes that group B received.
 fn fraction_of_b([a, b]: [u64; 2]) -> f64 {
     assert!(a + b > 0, "nothing was received");
     b as f64 / (a + b) as f64
 }
 
-// 가운데 값. 가끔 끼는 긴 지연(스레드가 CPU를 빼앗긴 경우)에 흔들리지 않는다.
+// The median. It is not swayed by occasional long delays (when the thread loses the CPU).
 fn median(mut delays: Vec<Duration>) -> Duration {
     delays.sort();
     delays[delays.len() / 2]
 }
 
-// 몫이 같은 두 그룹에 쉬지 않고 쓰는 연결을 한 바퀴의 바이트(`R`, 한 번 읽기 8개)를 채울 만큼보다 많이(그룹마다
-// 16개) 두어, 스레드가 쉬지 않고 몫을 나누며 받게 한다.
+// Gives two groups with equal shares more connections that write without pause than it takes to fill a round's
+// bytes (`R`, 8 reads) (16 per group), so the thread keeps receiving and dividing by share without pause.
 fn saturated() -> Fixture {
     let mut fixture = start(Some([DEFAULT_SHARE; 2]), [true; 2]);
     fixture.pour(0, 16);
@@ -530,7 +536,7 @@ fn saturated() -> Fixture {
     fixture
 }
 
-// 이 테스트가 잡는 결함: 몫을 나누는 동안 타이머와 메시지가 받기 뒤로 밀림.
+// The defect this test catches: timers and messages get pushed behind receives while dividing by share.
 #[test]
 fn timer_and_message_are_not_held_up_by_saturated_groups() {
     const LATE: Duration = Duration::from_millis(60);
@@ -559,18 +565,18 @@ fn timer_and_message_are_not_held_up_by_saturated_groups() {
     assert!(message < LATE, "messages took {message:?}");
     assert!(timer < LATE, "timers fired {timer:?} late");
 
-    // 그동안 두 그룹은 계속 받았다.
+    // Meanwhile both groups kept receiving.
     let single = fraction_of_b(fixture.received_during(Duration::from_millis(300), true));
     assert!((0.3..0.7).contains(&single), "got {single}");
     fixture.stop();
 }
 
-// 이 테스트가 잡는 결함: 몫을 나누는 동안 멈춤 표시를 늦게 봄.
+// The defect this test catches: the stop flag is seen late while dividing by share.
 #[test]
 fn stop_is_not_held_up_by_saturated_groups() {
     const LATE: Duration = Duration::from_millis(150);
     for _ in 0..3 {
-        // 받는 쪽과 잠금은 이 바퀴가 끝날 때까지 쥔다.
+        // Holds the receiving side and the lock until this iteration ends.
         let Fixture {
             runtime,
             stop,
@@ -592,7 +598,7 @@ fn stop_is_not_held_up_by_saturated_groups() {
     }
 }
 
-// 이 테스트가 잡는 결함: 몫을 나누는 동안 새 연결을 늦게 받음.
+// The defect this test catches: new connections are accepted late while dividing by share.
 #[test]
 fn new_connections_are_accepted_while_groups_are_saturated() {
     const LATE: Duration = Duration::from_millis(60);
@@ -601,7 +607,7 @@ fn new_connections_are_accepted_while_groups_are_saturated() {
     let mut delays = Vec::new();
     for _ in 0..9 {
         let asked = Instant::now();
-        // 보내는 것이 없으므로 이 연결은 받은 뒤에 일하지 않는다.
+        // This connection sends nothing, so it does no work after being accepted.
         let (client, _, _) = fixture.accept(0);
         delays.push(asked.elapsed());
         fixture.silent.push(client);
@@ -609,7 +615,7 @@ fn new_connections_are_accepted_while_groups_are_saturated() {
     let delay = median(delays);
     assert!(delay < LATE, "accepting took {delay:?}");
 
-    // 그동안 두 그룹은 계속 받았다.
+    // Meanwhile both groups kept receiving.
     let single = fraction_of_b(fixture.received_during(Duration::from_millis(300), true));
     assert!((0.3..0.7).contains(&single), "got {single}");
     fixture.stop();

@@ -1,8 +1,9 @@
-//! 타이머: 기한 전에는 울리지 않고, 많아야 한 번 울리고, 취소하면 울리지 않고, 옮기면 새 기한에 울린다.
+//! Timers: a timer does not fire before its deadline, fires at most once, does not fire when cancelled, and
+//! fires at the new deadline when moved.
 //!
-//! 일이 없는 스레드가 타이머 때문에 헛돌거나 주기적으로 깨지 않는다는 것은 루프가 깬 횟수를 세어야 볼
-//! 수 있어서, 라이브러리 안의 단위 테스트(`poll::run::tests`)가 본다. 옛 준비 방식 테스트(`tests/timer.rs`)에서
-//! 옮겼다.
+//! That an idle thread does not spin or wake periodically because of timers can be seen only by counting the
+//! loop's wakeups, so the unit tests inside the library (`poll::run::tests`) check it. Moved from the old
+//! readiness-based test (`tests/timer.rs`).
 
 use crate::common::builder;
 use corgio::{Completion, Context, Handler, Runtime, Sock, TimerId};
@@ -11,22 +12,22 @@ use std::sync::mpsc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-// 기다림의 제한 시간. 넘기면 테스트가 멈춰 서지 않고 실패한다.
+// The time limit for waits. Past it, the test fails instead of hanging.
 const TIMEOUT: Duration = Duration::from_secs(10);
-// 타이머가 기한보다 늦어도 되는 폭. 느린 CI를 감안해 넉넉히 잡는다.
+// How late a timer may fire after its deadline. Generous, to allow for slow CI.
 const LATE: Duration = Duration::from_secs(2);
 
-// 스레드에서 돌릴 일. 테스트가 메시지로 보낸다.
+// A job to run on the thread. The test sends it as a message.
 struct Job(Box<Work>);
 
 type Work = dyn FnOnce(&mut Probe, &mut Context<'_, Job>) + Send;
 type TimerHook = Box<dyn FnMut(&mut Context<'_, Job>, TimerId)>;
 type TurnHook = Box<dyn FnMut(&mut Context<'_, Job>)>;
 
-// 울린 타이머를 테스트에 알리는 핸들러. 타이머가 울릴 때와 바퀴가 끝날 때(`after_completions`) 할 일은
-// 테스트가 정한다.
+// A handler that reports fired timers to the test. The test decides what to do when a timer fires and when a
+// round ends (`after_completions`).
 struct Probe {
-    // 울린 타이머의 번호, 걸 때 준 값, 울린 시각.
+    // The fired timer's number, the value given when it was set, and the time it fired.
     fired: mpsc::Sender<(TimerId, usize, Instant)>,
     on_timer: Option<TimerHook>,
     on_turn: Option<TurnHook>,
@@ -79,7 +80,7 @@ fn start() -> Fixture {
 }
 
 impl Fixture {
-    // 스레드의 핸들러 안에서 `job`을 돌리고 그 결과를 받는다.
+    // Runs `job` inside the thread's handler and receives its result.
     fn run<T, F>(&self, job: F) -> T
     where
         T: Send + 'static,
@@ -93,7 +94,8 @@ impl Fixture {
         results.recv_timeout(TIMEOUT).unwrap()
     }
 
-    // 다음에 울린 타이머. `deadline`보다 이르지 않고 너무 늦지 않았는지도 본다. 걸 때 준 값을 돌려준다.
+    // The next timer that fired. Also checks that it was not earlier than `deadline` and not too late. Returns
+    // the value given when it was set.
     fn expect_fire(&self, timer: TimerId, deadline: Instant) -> usize {
         let (fired, data, at) = self.fired.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(fired, timer);
@@ -102,7 +104,7 @@ impl Fixture {
         data
     }
 
-    // 이 시간 동안 아무 타이머도 울리지 않아야 한다.
+    // No timer may fire during this time.
     fn expect_silence(&self, duration: Duration) {
         if let Ok((timer, ..)) = self.fired.recv_timeout(duration) {
             panic!("{timer:?} fired unexpectedly");
@@ -135,7 +137,7 @@ fn moved_timer_fires_at_its_new_deadline() {
     });
     assert_eq!(moved, [true, true]);
 
-    // 번호는 그대로이고, 옮긴 기한의 순서대로 울린다.
+    // The numbers stay the same, and the timers fire in the order of their moved deadlines.
     fixture.expect_fire(earlier, base + ms(50));
     fixture.expect_fire(reference, base + ms(150));
     fixture.expect_fire(later, base + ms(300));
@@ -149,7 +151,8 @@ fn many_timers_fire_in_deadline_order_exactly_once() {
     const STEP: Duration = Duration::from_micros(20);
 
     let fixture = start();
-    // 기한이 k번째로 이른 타이머가 timers[k]이고, 그 타이머에는 값 k를 싣는다. 거는 순서는 뒤섞는다.
+    // The timer with the kth earliest deadline is timers[k], and it carries the value k. The order of setting
+    // them is shuffled.
     let (base, timers) = fixture.run(|_, cx| {
         let mut order: Vec<usize> = (0..COUNT).collect();
         let mut state = 0x9e37_79b9_7f4a_7c15_u64;
@@ -180,7 +183,8 @@ fn timer_set_inside_a_timer_callback_is_honoured() {
     let fixture = start();
     let (chained, chain) = mpsc::channel();
     let (first, deadline) = fixture.run(move |probe, cx| {
-        // 울릴 때마다 다음 타이머를 건다. 번갈아 가며 이미 지난 기한과 조금 뒤의 기한으로 건다.
+        // Each time one fires, sets the next timer. It alternates between a deadline already past and one a
+        // little later.
         let mut remaining = 6;
         probe.on_timer = Some(Box::new(move |cx, _timer| {
             if remaining == 0 {
@@ -209,7 +213,7 @@ fn cancel_and_move_inside_a_timer_callback_reach_timers_due_in_the_same_round() 
     let fixture = start();
     let (outcome, outcomes) = mpsc::channel();
     let (first, moved, base) = fixture.run(move |probe, cx| {
-        // 셋의 기한이 거의 같아, 스레드가 깼을 때 셋 다 기한이 되어 있다.
+        // The three deadlines are nearly the same, so all three are due when the thread wakes.
         let base = Instant::now() + ms(30);
         let first = cx.set_timer(base, 0);
         let cancelled = cx.set_timer(base + Duration::from_nanos(1), 0);
@@ -227,7 +231,7 @@ fn cancel_and_move_inside_a_timer_callback_reach_timers_due_in_the_same_round() 
     fixture.expect_fire(first, base);
     let (done, deadline) = outcomes.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(done, (true, true));
-    // 취소한 것은 울리지 않고, 옮긴 것은 이번이 아니라 새 기한에 울린다.
+    // The cancelled one does not fire, and the moved one fires at its new deadline, not now.
     fixture.expect_fire(moved, deadline);
     fixture.expect_silence(ms(200));
     fixture.stop();
@@ -240,8 +244,8 @@ fn thread_saturated_by_requested_turns_still_fires_timers() {
     let counter = Arc::clone(&turns);
     let (armed, arms) = mpsc::channel();
     fixture.run(move |probe, cx| {
-        // 차례(`after_completions`)가 올 때마다 다시 요청한다. 이 스레드는 이제 Poll에서 자지 않고 계속 돈다.
-        // 타이머는 첫 차례 안에서 건다.
+        // Requests a turn again each time the turn (`after_completions`) comes. This thread now keeps running
+        // without sleeping in Poll. The timer is set inside the first turn.
         probe.on_turn = Some(Box::new(move |cx| {
             if counter.fetch_add(1, Relaxed) == 0 {
                 let deadline = Instant::now() + ms(100);
@@ -254,7 +258,7 @@ fn thread_saturated_by_requested_turns_still_fires_timers() {
 
     let (timer, deadline) = arms.recv_timeout(TIMEOUT).unwrap();
     fixture.expect_fire(timer, deadline);
-    // 기한까지 스레드가 정말로 돌고 있었다.
+    // The thread really was running until the deadline.
     assert!(turns.load(Relaxed) > 100, "{} turns", turns.load(Relaxed));
     fixture.stop();
 }
@@ -263,12 +267,12 @@ fn thread_saturated_by_requested_turns_still_fires_timers() {
 fn stale_timer_id_is_rejected() {
     let fixture = start();
 
-    // 취소한 뒤의 번호.
+    // A number after cancelling.
     let (stale, fresh, deadline, rejected) = fixture.run(|_, cx| {
         let stale = cx.set_timer_after(ms(3_600_000), 0);
         assert!(cx.cancel_timer(stale));
         let deadline = Instant::now() + ms(50);
-        // 죽은 번호의 자리를 다시 쓰더라도 새 타이머의 번호는 다르다.
+        // Even if the dead number's slot is reused, the new timer's number is different.
         let fresh = cx.set_timer(deadline, 0);
         let rejected = [
             cx.cancel_timer(stale),
@@ -278,10 +282,10 @@ fn stale_timer_id_is_rejected() {
     });
     assert_ne!(stale, fresh);
     assert_eq!(rejected, [false, false]);
-    // 죽은 번호로 한 일이 새 타이머를 건드리지 않았다.
+    // What was done with the dead number did not touch the new timer.
     fixture.expect_fire(fresh, deadline);
 
-    // 울린 뒤의 번호. 울리는 중(Handler::timer 안)에도 이미 죽어 있다.
+    // A number after firing. It is already dead while firing (inside Handler::timer).
     let (inside, insides) = mpsc::channel();
     let (fired, deadline) = fixture.run(move |probe, cx| {
         probe.on_timer = Some(Box::new(move |cx, timer| {
@@ -303,7 +307,7 @@ fn stale_timer_id_is_rejected() {
         ]
     });
     assert_eq!(rejected, [false, false]);
-    // 죽은 번호를 옮기려던 것이 타이머를 다시 걸지 않았다.
+    // Trying to move the dead number did not set the timer again.
     fixture.expect_silence(ms(200));
     fixture.stop();
 }
@@ -320,7 +324,7 @@ fn timer_carries_its_data_and_keeps_it_when_moved() {
         (base, plain, moved, relative)
     });
 
-    // 런타임은 값을 해석하지 않고 그대로 돌려준다. 옮겨도 값은 그대로다.
+    // The runtime does not interpret the value and returns it as is. Moving keeps the value.
     assert_eq!(fixture.expect_fire(plain, base + ms(20)), usize::MAX);
     assert_eq!(fixture.expect_fire(moved, base + ms(40)), 41);
     assert_eq!(fixture.expect_fire(relative, base + ms(60)), 0);
@@ -330,16 +334,16 @@ fn timer_carries_its_data_and_keeps_it_when_moved() {
 #[test]
 fn far_future_timer_does_not_break_the_loop() {
     let fixture = start();
-    // 10년 뒤의 타이머만 걸려 있으면 스레드는 그 기한까지 자려고 한다. 그만큼 긴 시간은 OS가 받지
-    // 않을 수 있어(macOS의 kevent는 EINVAL을 준다) 런타임이 한 번에 기다리는 시간을 자른다.
+    // With only a timer 10 years away, the thread tries to sleep until that deadline. The OS may not accept such
+    // a long time (kevent on macOS gives EINVAL), so the runtime caps how long it waits at once.
     let far = fixture.run(|_, cx| {
         let ten_years = Duration::from_secs(10 * 365 * 24 * 3600);
         cx.set_timer(Instant::now() + ten_years, 0)
     });
-    // 스레드가 그 타이머만 가지고 잠들 시간을 준다.
+    // Gives the thread time to fall asleep with only that timer.
     fixture.expect_silence(ms(200));
 
-    // 스레드는 살아 있다. 메시지를 받고, 가까운 타이머를 제때 울리고, 먼 타이머를 취소할 수 있다.
+    // The thread is alive. It receives messages, fires a near timer on time, and can cancel the far timer.
     let (near, deadline) = fixture.run(|_, cx| {
         let deadline = Instant::now() + ms(50);
         (cx.set_timer(deadline, 0), deadline)
@@ -347,7 +351,7 @@ fn far_future_timer_does_not_break_the_loop() {
     fixture.expect_fire(near, deadline);
     assert!(fixture.run(move |_, cx| cx.cancel_timer(far)));
 
-    // 먼 타이머가 걸린 채로도 멈춘다.
+    // It stops even with the far timer still set.
     fixture.run(|_, cx| cx.set_timer_after(Duration::from_secs(10 * 365 * 24 * 3600), 0));
     fixture.expect_silence(ms(100));
     fixture.stop();
@@ -356,11 +360,12 @@ fn far_future_timer_does_not_break_the_loop() {
 #[test]
 fn delay_too_long_for_the_clock_gives_a_timer_that_never_fires() {
     let fixture = start();
-    // 지금 시각에 더하면 Instant로 나타낼 수 없는 지연이다. 패닉하지 않고, 울리지 않는 타이머가 걸린다.
+    // A delay that cannot be represented as an Instant when added to now. It does not panic, and a timer that
+    // never fires is set.
     let never = fixture.run(|_, cx| cx.set_timer_after(Duration::MAX, 9));
     fixture.expect_silence(ms(200));
 
-    // 번호는 살아 있다. 기한을 주면 그때 울리고, 걸 때 준 값도 그대로다.
+    // The number is alive. Given a deadline, it fires then, with the value given when it was set.
     let deadline = fixture.run(move |_, cx| {
         let deadline = Instant::now() + ms(30);
         assert!(cx.reset_timer(never, deadline));
@@ -368,7 +373,7 @@ fn delay_too_long_for_the_clock_gives_a_timer_that_never_fires() {
     });
     assert_eq!(fixture.expect_fire(never, deadline), 9);
 
-    // 취소할 수도 있다.
+    // It can also be cancelled.
     let cancelled = fixture.run(|_, cx| {
         let never = cx.set_timer_after(Duration::MAX, 0);
         [cx.cancel_timer(never), cx.cancel_timer(never)]

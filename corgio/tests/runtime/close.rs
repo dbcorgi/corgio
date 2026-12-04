@@ -1,6 +1,7 @@
-//! 닫기와 죽은 번호. 닫기는 걸린 요청을 취소한 뒤에 끝나고, 닫은 번호로 한 요청은 패닉하지 않고
-//! `NotFound`로 끝나며, 같은 fd 번호를 새 연결이 받아도 옛 번호의 쓰기는 새 연결로 나가지 않고, 이벤트를
-//! 받아 둔 소켓을 그 바퀴에 닫으면 그 소켓은 더 읽히지 않는다.
+//! Closing and dead numbers. A close ends after the pending requests are cancelled, a request on a closed
+//! number ends with `NotFound` without panicking, a write on an old number does not go to a new connection
+//! even when the new connection gets the same fd number, and a socket whose event was already fetched is not
+//! read any more once it is closed in that round.
 
 use crate::common::*;
 use corgio::{Completion, Context, Handler, Sock};
@@ -16,7 +17,8 @@ fn a_write_to_a_closed_sock_does_not_reach_the_connection_that_reuses_its_fd() {
     server.post(0, move |_t, cx| cx.close(old, 1));
     expect_done(server.next(), 1).unwrap();
 
-    // 닫은 fd 번호는 다음 연결이 받기 쉽다. 받았든 아니든 옛 번호는 새 연결을 가리키지 않는다.
+    // The next connection is likely to get the closed fd number. Whether it does or not, the old number does not
+    // point to the new connection.
     let (mut new_client, new) = server.accept();
     assert_ne!(new, old);
     server.post(0, move |t, cx| send_bytes(t, cx, old, b"stale", 2));
@@ -33,7 +35,7 @@ fn a_write_to_a_closed_sock_does_not_reach_the_connection_that_reuses_its_fd() {
         "{error}"
     );
 
-    // 새 번호의 쓰기는 새 연결로 간다.
+    // A write on the new number goes to the new connection.
     server.post(0, move |t, cx| send_bytes(t, cx, new, b"fresh", 3));
     assert!(matches!(server.next(), Seen::Sent(3, Ok(5))));
     new_client.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -45,12 +47,13 @@ fn a_write_to_a_closed_sock_does_not_reach_the_connection_that_reuses_its_fd() {
 #[test]
 fn close_cancels_pending_requests_and_a_closed_sock_answers_not_found() {
     let server = Server::start(1);
-    // 클라이언트는 읽지 않는다. 쓰기가 막힐 때까지 보낸다.
+    // The client does not read. Send until the write blocks.
     let (_client, sock) = server.accept();
     server.post(0, move |_t, cx| cx.recv(sock, 10));
     let mut sent = 0;
     loop {
-        // 버퍼 하나를 빈 곳 끝까지 채워 보낸다. 버퍼 크기 설정과 상관없이 버퍼 하나가 가득 찬다.
+        // Fill one buffer to the end of its free space and send it. One buffer is full regardless of the buffer
+        // size setting.
         server.post(0, move |t, cx| {
             let mut buf = cx.alloc().expect("a free buffer");
             let len = {
@@ -70,7 +73,7 @@ fn close_cancels_pending_requests_and_a_closed_sock_answers_not_found() {
         assert!(sent < 1 << 30, "the send never blocked");
     }
 
-    // 걸린 받기와 보내기가 취소된 뒤에 닫기가 끝난다.
+    // The close ends after the pending receive and send are cancelled.
     server.post(0, move |_t, cx| cx.close(sock, 30));
     match server.next() {
         Seen::Recv(10, Err(error), false) => assert!(is_canceled(&error), "{error}"),
@@ -82,7 +85,8 @@ fn close_cancels_pending_requests_and_a_closed_sock_answers_not_found() {
     }
     expect_done(server.next(), 30).unwrap();
 
-    // 늦은 취소를 받은 뒤 같은 번호로 다시 닫거나 보내도 패닉하지 않고 NotFound다.
+    // After receiving the late cancellations, closing or sending again on the same number does not panic and is
+    // NotFound.
     server.post(0, move |t, cx| {
         cx.close(sock, 31);
         send_bytes(t, cx, sock, b"late", 32);
@@ -107,7 +111,7 @@ fn every_request_on_a_dead_sock_ends_with_not_found() {
         cx.recv_once(sock, 3);
         cx.cancel_recv(sock, 4);
         cx.shutdown_write(sock, 5);
-        // 죽은 번호의 보내기는 버퍼를 보내는 중으로 만들지 않는다. 곧바로 돌려줄 수 있다.
+        // A send on a dead number does not mark the buffer as sending. It can be released right away.
         let buf = cx.alloc().unwrap();
         cx.send(sock, &buf, 6);
         cx.release(buf);
@@ -136,18 +140,19 @@ fn every_request_on_a_dead_sock_ends_with_not_found() {
     }
 }
 
-// 닫는 소켓의 닫기 토큰.
+// The close token of the socket being closed.
 const VICTIM_CLOSED: u64 = 100;
 
 enum Ask {
-    // 다음에 받는 연결의 자리에서 1번 연결을 닫아라.
+    // Close connection 1 where the next connection is accepted.
     Arm,
-    // 이만큼 스레드를 붙들어라.
+    // Hold the thread for this long.
     Hold(Duration),
 }
 
-// 받은 연결에 연속 받기를 걸고(토큰은 받은 순서) 본 것을 알리는 핸들러. `Arm`을 받은 뒤에는 다음 연결을 받는
-// 자리에서 1번 연결을 닫는다. 연결을 받는 일은 그 바퀴의 이벤트를 소켓에 적은 뒤, 받기를 읽기 전에 돈다.
+// A handler that arms a continuous receive on each accepted connection (the token is the accept order) and
+// reports what it saw. After it gets `Arm`, it closes connection 1 where it accepts the next connection.
+// Accepting runs after the round's events are recorded on the sockets and before the receives are read.
 struct CloseOnAccept {
     seen: Sender<Seen>,
     socks: Vec<Sock>,
@@ -194,12 +199,14 @@ impl Handler for CloseOnAccept {
     }
 }
 
-// 옛 준비 방식 테스트(`tests/stale_id.rs`의 `event_already_fetched_for_a_closed_id_is_dropped`)에서 옮겼다.
-// 한 바퀴의 Poll이 두 연결의 읽기 이벤트를 함께 받고, 같은 바퀴에서 받기를 읽기 전에 한쪽을 닫는다. 닫힌 쪽의
-// 받기는 취소로만 끝나고, 이미 받아 둔 이벤트로 읽히지 않는다.
+// Moved from the old readiness-based test (`event_already_fetched_for_a_closed_id_is_dropped` in
+// `tests/stale_id.rs`). One round's Poll fetches the read events of two connections together, and one of them
+// is closed in the same round before the receives are read. The closed side's receive ends only with a
+// cancellation and is not read through the event already fetched.
 //
-// poll 전용: 「한 바퀴에서 수락이 읽기보다 먼저」라는 poll 루프의 순서에 기댄다. io_uring 길은 커널이 완료를
-// 낸 순서대로 전하므로, 닫기 전에 이미 받은 데이터가 수락보다 먼저 전해질 수 있다.
+// Poll only: relies on the poll loop's order of "accept before read within a round". The io_uring path
+// delivers completions in the order the kernel produced them, so data already received before the close can
+// be delivered before the accept.
 #[test]
 fn event_already_fetched_for_a_closed_sock_is_dropped() {
     let (seen, seen_rx) = mpsc::channel();
@@ -220,7 +227,8 @@ fn event_already_fetched_for_a_closed_sock_is_dropped() {
         assert!(matches!(next(), Seen::Accepted(_)));
     }
 
-    // 스레드가 붙들려 있는 동안 두 연결에 데이터를 넣고 셋째 연결을 맺는다. 다음 바퀴의 Poll이 셋을 함께 받는다.
+    // While the thread is held, put data on the two connections and make a third connection. The next round's
+    // Poll fetches all three together.
     runtime.handle().send(0, Ask::Arm).unwrap();
     runtime
         .handle()

@@ -1,14 +1,15 @@
-//! io_uring 길의 루프. 스레드는 자기 링 하나를 혼자 쓴다.
+//! The loop of the io_uring path. Each thread uses its own ring alone.
 //!
-//! 한 바퀴는 poll 길(`poll::run`)과 같은 일을 io_uring으로 한다: 기다릴 시간을 정하고(그룹 큐에 걸지 못한 받기나
-//! 꺼내지 않은 메시지가 남았으면 기다리지 않는다), `io_uring_enter` 한 번으로 쌓인 요청을 제출하고 기다리고,
-//! 멈춤을 보고, 타이머가 있을 때만 시계를 읽어 기한이 된 타이머를 울리고, 완료 큐를 상한까지 거둬 핸들러에
-//! 전하고, 메시지를 상한까지 꺼내고, 몫을 나누면 이번 바퀴의 받기를 건 뒤, 그 바퀴에 핸들러에 무엇이든 전했으면
-//! `after_completions`를 부른다.
+//! A round does the same work as the poll path (`poll::run`), with io_uring: it decides how long to wait (it does
+//! not wait if receives not yet armed from the group queues or messages not yet taken remain), submits the queued
+//! requests and waits with one `io_uring_enter`, checks for stop, reads the clock only when there are timers and
+//! fires the due timers, collects the completion queue up to the limit and delivers it to the handler, takes
+//! messages up to the limit, arms this round's receives when dividing by share, and then calls
+//! `after_completions` if anything was delivered to the handler in that round.
 //!
-//! 그래서 타이머, 흐름 있는 그룹 둘 이상, 메시지가 모두 없는 바퀴는 `io_uring_enter` 1회, 시계 읽기 0회다.
-//! 버퍼 풀이 쓰지 않는 메모리를 돌려주려고 시계를 원하면(`Pool::release_deadline`), 타이머가 있을 때와 같은
-//! 자리에서 시계를 읽고 기다리기를 그 시각까지로 줄인다.
+//! So a round with no timers, no two or more groups with flow, and no messages makes 1 `io_uring_enter` and 0
+//! clock reads. When the buffer pool wants the clock to release unused memory (`Pool::release_deadline`), the
+//! clock is read in the same place as when there are timers, and the wait is shortened to that time.
 
 use super::listen;
 use super::pool::Pool;
@@ -31,69 +32,71 @@ use std::sync::mpsc::{self, Receiver};
 
 #[cfg(test)]
 thread_local! {
-    /// 이 스레드의 io_uring 루프가 돈 바퀴 수.
+    /// The number of rounds this thread's io_uring loop ran.
     pub(crate) static URING_ROUNDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// 묶음에 넣은 버퍼의 수(모든 바퀴의 합).
+    /// The number of buffers put into rings (summed over all rounds).
     pub(crate) static REFILLED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// `ENOBUFS`로 끝난 받기를 채운 뒤 다시 건 수.
+    /// The number of receives that ended with `ENOBUFS` and were re-armed after a fill.
     pub(crate) static REARMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// 한 바퀴에 묶음들에 넣은 버퍼 수의 최댓값.
+    /// The maximum number of buffers put into rings in one round.
     pub(crate) static RING_TOUCHED_MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// 몫 모드로 채운 바퀴 수와 그 바퀴들에 묶음에 넣은 버퍼 수의 합.
+    /// The number of rounds filled in share mode and the total number of buffers put into rings in those rounds.
     pub(crate) static SHARED_FILLS: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
-    /// 몫 모드 바퀴 가운데 예산이 다했는데 채우고 싶던 묶음이 남은 바퀴의 수와, 그 바퀴들에서 그룹마다 예산으로
-    /// 채운 버퍼 수. 쓰는 쪽의 속도와 상관없이 몫대로 채우는지 본다.
+    /// Among share-mode rounds, the number of rounds where the budget ran out while rings still wanted filling,
+    /// and the number of buffers each group filled from the budget in those rounds. Checks that filling follows
+    /// the shares regardless of the writers' speed.
     pub(crate) static FULL_FILLS: std::cell::RefCell<(usize, Vec<(crate::Group, usize)>)> =
         const { std::cell::RefCell::new((0, Vec::new())) };
-    /// 이번 바퀴에 받기 완료로 돌아온 버퍼 수.
+    /// The number of buffers that came back in receive completions this round.
     pub(crate) static ROUND_BUFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// 한 바퀴에 받기 완료로 돌아온 버퍼 수의 최댓값.
+    /// The maximum number of buffers that came back in receive completions in one round.
     pub(crate) static PER_ROUND_BUFS_MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// 해제한 받기 묶음의 수.
+    /// The number of receive buffer rings unregistered.
     pub(crate) static UNREGISTERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// `close`의 취소와 닫기가 서로 다른 제출로 갈라진 수.
+    /// The number of times the cancel and the close of `close` were split into different submissions.
     pub(crate) static LINK_SPLITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// 리슨 소켓에 accept를 다시 건 수.
+    /// The number of times accept was re-armed on a listening socket.
     pub(crate) static ACCEPT_REARMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// 이 스레드가 받기 묶음을 INC(`IOU_PBUF_RING_INC`)로 등록하는가.
+    /// Whether this thread registers receive buffer rings with INC (`IOU_PBUF_RING_INC`).
     pub(crate) static INC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// 스레드 하나의 문: 깨울 때 쓰는 eventfd와 메시지 큐의 받는 쪽 끝.
+/// The door of one thread: the eventfd used for wakeups and the receiving end of the message queue.
 pub(crate) struct Door<M> {
     eventfd: OwnedFd,
     inbox: Receiver<Mail<M>>,
 }
 
-/// 스레드 하나의 문과, 다른 스레드가 그 스레드에 메시지를 넣고 깨우는 데 쓰는 창구를 만든다.
+/// Creates the door of one thread, and the handle other threads use to put messages to that thread and wake it.
 ///
-/// eventfd는 블로킹으로 둔다. 논블로킹 eventfd에 건 `Read`는 `FMODE_NOWAIT`를 모르는 커널에서 기다리지 않고
-/// `EAGAIN`으로 끝나 루프가 헛돌 수 있다. 쓰는 쪽(`uring::wake`)은 셈이 넘칠 때만 막히므로 블로킹이어도 된다.
+/// The eventfd is left blocking. A `Read` armed on a non-blocking eventfd ends with `EAGAIN` without waiting on
+/// kernels that do not know `FMODE_NOWAIT`, and the loop can spin. The writer (`uring::wake`) blocks only when
+/// the count overflows, so blocking is fine.
 pub(crate) fn door<M>() -> io::Result<(Door<M>, Remote<M>)> {
-    // SAFETY: 인자만 받는 시스템 콜이다. 실패는 음수로 본다.
+    // SAFETY: A system call that takes only arguments. Failure is checked as a negative value.
     let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: 방금 만든 fd이고 다른 곳에서 쥐지 않는다.
+    // SAFETY: A fd just created, and nothing else holds it.
     let eventfd = unsafe { OwnedFd::from_raw_fd(fd) };
     let waker = Wake::EventFd(eventfd.try_clone()?);
     let (sender, inbox) = mpsc::channel();
     Ok((Door { eventfd, inbox }, Remote { sender, waker }))
 }
 
-/// 스레드 하나의 루프를 돌리는 데 필요한 것. 스레드를 띄우기 전에 만든다.
+/// What is needed to run one thread's loop. Created before the thread is spawned.
 pub(crate) struct Thread<M> {
     door: Door<M>,
     handle: Handle<M>,
     thread: usize,
-    // 이 스레드의 리슨 소켓(`Builder::listen` 순서).
+    // This thread's listening sockets (in `Builder::listen` order).
     listeners: Vec<TcpListener>,
     sizes: Sizes,
 }
 
-/// 스레드 안에서 링과 버퍼 묶음까지 만든 것.
+/// What has been built inside the thread, up to the ring and the buffer pool.
 pub(crate) struct Prepared<M> {
     thread: Thread<M>,
     socks: Socks,
@@ -117,9 +120,10 @@ impl<M> Thread<M> {
         }
     }
 
-    /// 스레드 안의 준비: 링, 공용 버퍼 풀, 기본 그룹의 받기 묶음(bgid 0)을 만든다. 링은 그 링에 제출할 이
-    /// 스레드에서, 고정한 뒤에 만든다. 묶음을 INC로 등록할 수 있는지 처음 한 번 보고(`probe::incremental`), 안
-    /// 되면 INC 없이 돈다(`logging` 기능이 켜져 있으면 표준 오류에 한 줄).
+    /// Preparation inside the thread: builds the ring, the shared buffer pool, and the default group's receive
+    /// buffer ring (bgid 0). The ring is built on this thread, which submits to it, after pinning. It checks once,
+    /// at first, whether buffer rings can be registered with INC (`probe::incremental`), and if not, runs without
+    /// INC (with the `logging` feature on, one line to standard error).
     pub(crate) fn prepare(self) -> io::Result<Prepared<M>> {
         let ring = probe::new_ring()?;
         let inc = probe::incremental(&ring).map_err(|e| unavailable("register_buf_ring", e))?;
@@ -148,10 +152,11 @@ impl<M> Thread<M> {
 }
 
 impl<M> Prepared<M> {
-    /// 이 스레드의 핸들러를 만들고 런타임이 멈출 때까지 루프를 돈다. 돌아갈 때 핸들러가 먼저 버려지고, 그
-    /// 뒤에 링(걸린 요청을 모두 취소하고 기다린 뒤 묶음 등록을 푼다), 소켓 표(열린 fd를 닫는다), 버퍼 묶음 순서로
-    /// 버려진다. `io_uring_enter`가 실패하거나, 받기가 모두 끝난 그룹 묶음을 거둔 뒤 다시 등록하지 못하면 그 오류를
-    /// 돌려준다.
+    /// Creates this thread's handler and runs the loop until the runtime stops. On return the handler is dropped
+    /// first, then the ring (it cancels and waits for every pending request, then unregisters the buffer rings),
+    /// the socket table (it closes the open fds), and the buffer pool, in that order. Returns the error if
+    /// `io_uring_enter` fails, or if a group ring whose receives have all ended cannot be registered again after
+    /// it is withdrawn.
     pub(crate) fn run<H, F>(self, cpu: Option<usize>, factory: F) -> io::Result<()>
     where
         H: Handler<Message = M>,
@@ -170,7 +175,7 @@ impl<M> Prepared<M> {
             sizes: _,
         } = thread;
         let Door { eventfd, inbox } = door;
-        // 나중에 선언한 것이 먼저 버려진다.
+        // What is declared later is dropped first.
         let buffers = Buffers {
             store: Store::Uring(Rc::clone(&pool)),
         };
@@ -189,7 +194,7 @@ impl<M> Prepared<M> {
             cpu,
             count_sources: false,
         });
-        // 메시지 큐에 아직 꺼내지 않은 메시지가 있을 수 있는가.
+        // Whether the message queue may have messages not yet taken.
         let mut mail_pending = false;
         loop {
             let busy = socks.waiting() || mail_pending;
@@ -213,7 +218,8 @@ impl<M> Prepared<M> {
                 count_sources: false,
             };
 
-            // 기한이 된 타이머를 기한 순으로 울린다. 타이머가 없고 풀도 시계를 원하지 않으면 시계를 읽지 않는다.
+            // Fires the due timers in deadline order. If there are no timers and the pool does not want the clock
+            // either, the clock is not read.
             if cx.timers.next_deadline().is_some() || release_at.is_some() {
                 let now = timers::now();
                 if release_at.is_some() {
@@ -231,8 +237,9 @@ impl<M> Prepared<M> {
                 }
             }
 
-            // 완료 큐를 거둬 전한다. 전한 완료가 상한에 이르면 멈추고, 남은 완료는 큐에 둔다(다음 바퀴의
-            // 기다리기는 큐에 완료가 있으면 곧바로 돌아온다).
+            // Collects and delivers the completion queue. It stops when the delivered completions reach the limit
+            // and leaves the rest in the queue (the next round's wait returns right away if the queue has
+            // completions).
             let mut count = 0;
             loop {
                 while let Some(finished) = socks_of(&mut cx).pop_ready() {
@@ -279,8 +286,8 @@ fn socks_of<'c, M>(cx: &'c mut Context<'_, M>) -> &'c mut Socks {
     }
 }
 
-// io_uring 길의 테스트. 모두 `Io::Uring`으로 띄운다. io_uring을 쓸 수 없는 환경에서는 건너뛴다
-// (`CORGIO_TEST_REQUIRE_URING=1`이면 실패한다). 런타임 스레드의 셈은 메시지로 읽어 온다.
+// Tests of the io_uring path. All start with `Io::Uring`. They are skipped where io_uring cannot be used (and
+// fail if `CORGIO_TEST_REQUIRE_URING=1`). The runtime threads' counts are read through messages.
 #[cfg(test)]
 pub(crate) mod tests {
     use super::URING_ROUNDS;
@@ -297,11 +304,12 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     const TIMEOUT: Duration = Duration::from_secs(10);
-    // 한가한 동안 깨도 되는 횟수의 상한(poll 길의 같은 테스트와 같다). 물음 때문에 깬 한 번과 이유 없는 한두
-    // 번은 약속에 어긋나지 않는다. 헛도는 루프는 이 시간에 수천 번 깬다.
+    // The upper bound on wakeups allowed while idle (the same as the same test on the poll path). One wakeup for
+    // the query and one or two without reason do not break the guarantee. A spinning loop wakes thousands of
+    // times in this time.
     const IDLE_WAKEUPS: u64 = 4;
 
-    // io_uring을 쓸 수 있는가. 없으면 건너뛰고(`CORGIO_TEST_REQUIRE_URING=1`이면 실패한다).
+    // Whether io_uring can be used. If not, the test is skipped (and fails if `CORGIO_TEST_REQUIRE_URING=1`).
     pub(crate) fn available(name: &str) -> bool {
         match probe::check() {
             Ok(()) => true,
@@ -325,36 +333,38 @@ pub(crate) mod tests {
         Recv(u64, io::Result<Option<Vec<u8>>>, bool),
         Sent(u64, io::Result<usize>),
         Done(u64, io::Result<()>),
-        // 타이머가 울린 때의 `enters()`와 시각.
+        // `enters()` and the time when the timer fired.
         Timer(u64, Instant),
-        // 버퍼 부족으로 끝난 받기를 받은 때의 `free_buffers()`, `alloc()`이 됐는가, 쥔 버퍼 수(INC 조각은 버퍼마다
-        // 하나로 센다).
+        // When a receive that ended for lack of buffers arrived: `free_buffers()`, whether `alloc()` worked, and
+        // the number of buffers held (INC pieces count as one per buffer).
         Starved(usize, bool, usize),
-        // `accept_error`가 불렸다.
+        // `accept_error` was called.
         AcceptError(io::Error),
     }
 
-    // 본 것을 알리는 핸들러. `echo`면 받은 버퍼를 그대로 돌려보내고, `keep`이면 받은 버퍼를 쥔다.
+    // A handler that reports what it saw. With `echo` it sends received buffers back unchanged, and with `keep`
+    // it holds received buffers.
     struct Probe {
         seen: Sender<Seen>,
         echo: bool,
         keep: bool,
         held: Vec<Buf>,
         sending: Vec<(u64, Buf)>,
-        // 핸들러의 메시지 처리 안에 있다(요청 메서드 안에서 핸들러가 다시 불리는지 본다).
+        // Inside the handler's message handling (checks whether the handler is called again inside a request
+        // method).
         inside: bool,
-        // 있으면 받은 데이터를 알리지 않고 토큰마다 바이트를 세고 무늬(`pattern`)를 확인한 뒤 돌려준다. 토큰이
-        // 셈 자리 번호다.
+        // If set, received data is not reported; the bytes are counted per token, checked against the pattern
+        // (`pattern`), and released. The token is the count's slot number.
         sink: Option<Arc<Vec<std::sync::atomic::AtomicU64>>>,
-        // `sink`의 토큰마다 다음에 받을 바이트의 위치.
+        // For each `sink` token, the position of the next byte to receive.
         offsets: std::collections::HashMap<u64, u64>,
-        // 이 토큰의 받은 버퍼는 세고 확인한 뒤 돌려주지 않고 쥔다(`held`).
+        // Received buffers of this token are counted and checked, then held instead of released (`held`).
         hold: Option<u64>,
-        // 테스트가 꺼내 쥐고 있는 보낼 버퍼.
+        // Buffers to send that the test took and holds.
         kept: Vec<Buf>,
     }
 
-    // 흐름의 `offset`번째 바이트.
+    // The byte at position `offset` of the stream.
     fn pattern(offset: u64) -> u8 {
         (offset % 251) as u8
     }
@@ -459,7 +469,7 @@ pub(crate) mod tests {
         }
     }
 
-    // 받기 토큰에 소켓 번호를 싣는다(echo가 어느 소켓으로 돌려보낼지 안다).
+    // Carries the socket number in the receive token (so echo knows which socket to send back to).
     fn sock_token(sock: Sock) -> u64 {
         sock.key().as_usize() as u64 & crate::MAX_TOKEN
     }
@@ -478,7 +488,7 @@ pub(crate) mod tests {
             Server::start_sized(threads, echo, crate::buf::DEFAULT_BUFFER_SIZE)
         }
 
-        // 버퍼 하나가 `buffer`바이트인 런타임.
+        // A runtime whose buffers are `buffer` bytes each.
         fn start_sized(threads: usize, echo: bool, buffer: usize) -> Server {
             let (seen, seen_rx) = mpsc::channel();
             let runtime = Builder::new()
@@ -532,7 +542,7 @@ pub(crate) mod tests {
             }
         }
 
-        // 잠든 스레드의 `enters()`. 먼저 잠들 시간을 준다. 물음 때문에 스레드는 한 번 깬다.
+        // `enters()` of a sleeping thread. First gives it time to fall asleep. The query wakes the thread once.
         fn enters(&self) -> u64 {
             thread::sleep(Duration::from_millis(50));
             self.call(0, |_probe, cx| cx.enters())
@@ -550,7 +560,7 @@ pub(crate) mod tests {
 
     mod stress;
 
-    /// U-1. 잡는 결함: 할 일 없는 바퀴가 기다리지 않고 돈다.
+    /// U-1. Defect caught: a round with nothing to do runs on without waiting.
     #[test]
     fn an_idle_connection_with_a_receive_does_not_spin() {
         if !available("an_idle_connection_with_a_receive_does_not_spin") {
@@ -571,7 +581,7 @@ pub(crate) mod tests {
         server.stop();
     }
 
-    /// U-2. 잡는 결함: 바퀴마다 enter를 더 하거나 시계를 읽는다.
+    /// U-2. Defect caught: each round makes extra enters or reads the clock.
     #[test]
     fn a_plain_round_is_one_enter_and_reads_no_clock() {
         if !available("a_plain_round_is_one_enter_and_reads_no_clock") {
@@ -591,7 +601,8 @@ pub(crate) mod tests {
             client.read_exact(&mut byte).unwrap();
             assert_eq!(byte[0], at as u8);
         }
-        // 읽기용 메시지가 든 바퀴도 enter 한 번에 시계 0번이므로 따로 빼지 않아도 같다.
+        // A round holding the message used for reading also makes one enter and zero clock reads, so the result is
+        // the same without subtracting it.
         let (enters_after, rounds_after, clock_after) = counters(&server);
         let (enters, rounds) = (enters_after - enters, rounds_after - rounds);
         assert!(rounds >= 1000, "{rounds} rounds for 1000 round trips");
@@ -600,15 +611,16 @@ pub(crate) mod tests {
         server.stop();
     }
 
-    /// U-3. 잡는 결함: EXT_ARG 기한 없이 헛돌기, `ETIME`을 오류로 보고 스레드가 끝남.
+    /// U-3. Defect caught: spinning without an EXT_ARG deadline; treating `ETIME` as an error and ending the
+    /// thread.
     #[test]
     fn a_timer_alone_sleeps_until_its_deadline() {
         if !available("a_timer_alone_sleeps_until_its_deadline") {
             return;
         }
         let server = Server::start(1, false);
-        // 둘째 타이머를 기다리는 enter는 제출할 요청이 없어, 기한이 지나면 `ETIME`으로 돌아온다(제출한 요청이
-        // 있으면 enter는 그 수를 돌려준다).
+        // The enter waiting for the second timer has no requests to submit, so it returns with `ETIME` when the
+        // deadline passes (if it submitted requests, enter returns their count).
         let (set_at, deadlines) = server.call(0, |_probe, cx| {
             let now = Instant::now();
             let deadlines = [150, 300].map(|ms| now + Duration::from_millis(ms));
@@ -621,7 +633,8 @@ pub(crate) mod tests {
             match server.next() {
                 Seen::Timer(fired_at, now) => {
                     assert!(now >= deadline, "fired {:?} early", deadline - now);
-                    // 타이머마다 기한까지 한 번 자고 깨어 울린다. 이유 없는 깸 하나까지 둔다.
+                    // For each timer, the thread sleeps once until the deadline, wakes, and fires it. Up to one
+                    // wakeup without reason is allowed.
                     let allowed = 3 * (at as u64 + 1);
                     let entered = fired_at - set_at;
                     assert!(entered <= allowed, "entered {entered} times");
@@ -629,12 +642,12 @@ pub(crate) mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        // 타이머가 울린 뒤에도 스레드는 돈다(`ETIME`은 오류가 아니다).
+        // The thread keeps running after the timers fire (`ETIME` is not an error).
         assert_eq!(server.call(0, |_probe, cx| cx.thread()), 0);
         server.stop();
     }
 
-    /// U-4. 잡는 결함: `Close` 완료가 오자마자 `Done`을 전한다.
+    /// U-4. Defect caught: `Done` is delivered as soon as the `Close` completion arrives.
     #[test]
     fn close_delivers_every_cancellation_before_its_done() {
         if !available("close_delivers_every_cancellation_before_its_done") {
@@ -643,7 +656,7 @@ pub(crate) mod tests {
         let server = Server::start(1, false);
         let (_client, sock) = server.accept();
         server.call(0, move |_probe, cx| cx.recv(sock, 10));
-        // 상대는 읽지 않는다. 보내기가 막힐 때까지 보낸다.
+        // The peer does not read. Send until sending blocks.
         loop {
             server.call(0, move |probe, cx| {
                 let mut buf = cx.alloc().unwrap();
@@ -659,8 +672,9 @@ pub(crate) mod tests {
             }
         }
         server.call(0, move |_probe, cx| cx.close(sock, 30));
-        // 받기의 끝, 보내기의 끝, `Done`이 poll 길과 같은 차례로 한 번씩 온다. 커널이 취소를 끝내는 차례는
-        // 정해져 있지 않으므로 닫기 기록이 차례를 맞춘다.
+        // The end of the receive, the end of the send, and `Done` each come once, in the same order as on the poll
+        // path. The order in which the kernel finishes cancellations is not fixed, so the closing record puts them
+        // in order.
         match server.next() {
             Seen::Recv(10, Err(error), false) => assert!(is_canceled(&error), "{error}"),
             other => panic!("expected the receive's end first, got {other:?}"),
@@ -680,7 +694,7 @@ pub(crate) mod tests {
         server.stop();
     }
 
-    /// U-5. 잡는 결함: 세대 없는 `user_data`로 늦은 완료가 새 소켓에 붙는다.
+    /// U-5. Defect caught: with a `user_data` without a generation, a late completion attaches to a new socket.
     #[test]
     fn late_completions_of_a_closed_socket_never_reach_its_slot_successor() {
         if !available("late_completions_of_a_closed_socket_never_reach_its_slot_successor") {
@@ -696,7 +710,7 @@ pub(crate) mod tests {
             let (token_a, close_a, token_b) = (round * 10 + 1, round * 10 + 2, round * 10 + 3);
             let b = server.call(0, move |_probe, cx| {
                 cx.recv(a, token_a);
-                // A를 닫고 곧바로 B를 붙여 같은 자리를 다시 쓰게 한다.
+                // Close A and attach B right away so the same slot is reused.
                 cx.close(a, close_a);
                 let b = cx.attach(stream_b).unwrap();
                 cx.recv(b, token_b);
@@ -733,8 +747,8 @@ pub(crate) mod tests {
         server.stop();
     }
 
-    /// A-9. 잡는 결함: 공용 풀 바닥을 조용히 미뤄 핸들러가 영원히 기다린다 / 다시 건 받기가 남은 데이터를 못
-    /// 받는다.
+    /// A-9. Defect caught: an empty shared pool is silently deferred and the handler waits forever / a re-armed
+    /// receive does not receive the remaining data.
     #[test]
     fn pool_exhaustion_still_ends_receives_with_enobufs() {
         if !available("pool_exhaustion_still_ends_receives_with_enobufs") {
@@ -780,7 +794,7 @@ pub(crate) mod tests {
         assert!(matches!(server.next(), Seen::Recv(1, Err(_), false)));
         stop.store(true, Relaxed);
         writer.join().unwrap();
-        // 쥔 버퍼를 돌려주고 다시 건다. 새 데이터 없이 소켓에 남은 것을 받는다.
+        // Release the held buffers and re-arm. It receives what is left on the socket without new data.
         let free = server.call(0, move |probe, cx| {
             probe.keep = false;
             for buf in probe.held.drain(..) {
@@ -803,7 +817,8 @@ pub(crate) mod tests {
         server.stop();
     }
 
-    /// U-9. 잡는 결함: 그 자리에서 핸들러를 부르거나 `NOP` 없이 줄에 남겨 잠든다.
+    /// U-9. Defect caught: the handler is called on the spot, or the completion is left in the queue without a
+    /// `NOP` and the thread sleeps.
     #[test]
     fn a_dead_sock_request_finishes_after_the_call_returns() {
         if !available("a_dead_sock_request_finishes_after_the_call_returns") {
@@ -813,7 +828,8 @@ pub(crate) mod tests {
         let (_client, sock) = server.accept();
         server.call(0, move |_probe, cx| cx.close(sock, 1));
         assert!(matches!(server.next(), Seen::Done(1, Ok(()))));
-        // `Probe::message`가 `inside`를 켠 채 부른다. 요청 메서드 안에서 완료가 오면 `completed`가 패닉한다.
+        // `Probe::message` calls this with `inside` set. If a completion comes inside a request method,
+        // `completed` panics.
         server.call(0, move |probe, cx| {
             cx.recv(sock, 2);
             let buf = cx.alloc().unwrap();
@@ -836,7 +852,7 @@ pub(crate) mod tests {
         server.stop();
     }
 
-    /// U-10. 잡는 결함: `Ring`의 `Drop`이 취소를 넣지 않고 영원히 기다린다.
+    /// U-10. Defect caught: `Ring`'s `Drop` waits forever without submitting cancellations.
     #[test]
     fn a_handler_panic_with_requests_in_flight_joins_without_hanging() {
         if !available("a_handler_panic_with_requests_in_flight_joins_without_hanging") {
@@ -865,7 +881,7 @@ pub(crate) mod tests {
         drop(seen);
     }
 
-    /// U-11. 잡는 결함: 로그 문구, 대체 방향.
+    /// U-11. Defect caught: the log message, the fallback direction.
     #[test]
     fn auto_logs_and_falls_back_when_the_check_fails() {
         let failed = || {
@@ -897,7 +913,7 @@ pub(crate) mod tests {
         assert_eq!((io, line), (Io::Poll, None));
     }
 
-    /// U-12. 잡는 결함: 스레드 0만 리슨하거나, 포트 0을 스레드마다 따로 고른다.
+    /// U-12. Defect caught: only thread 0 listens, or each thread picks port 0 separately.
     #[test]
     fn every_thread_accepts_on_its_own_reuseport_socket() {
         if !available("every_thread_accepts_on_its_own_reuseport_socket") {
@@ -932,8 +948,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// 검수 P1. 잡는 결함: `close`의 취소와 닫기를 하나씩 넣어, 제출 큐가 그 사이에서 차면 둘이 다른 제출로
-    /// 갈라진다(링크가 끊겨 닫기가 먼저 돌 수 있다).
+    /// Review P1. Defect caught: the cancel and the close of `close` are put in one at a time, so if the
+    /// submission queue fills between them, the two are split into different submissions (the link breaks and
+    /// the close can run first).
     #[test]
     fn close_keeps_cancel_and_close_in_one_submission_at_a_full_queue() {
         if !available("close_keeps_cancel_and_close_in_one_submission_at_a_full_queue") {
@@ -944,7 +961,7 @@ pub(crate) mod tests {
         let (_client_b, b) = server.accept();
         let (splits, shutdowns) = server.call(0, move |_probe, cx| {
             cx.recv(a, 1);
-            // B의 쓰기 닫기로 제출 큐를 자리 하나만 남기고 채운다.
+            // Fill the submission queue with B's write shutdowns, leaving only one slot.
             let mut shutdowns = 0u64;
             while uring_socks(cx).ring().sq_len() < 255 {
                 cx.shutdown_write(b, 100 + shutdowns);
@@ -971,15 +988,16 @@ pub(crate) mod tests {
                 other => panic!("{other:?}"),
             }
         }
-        // 상대는 닫힌 것을 본다.
+        // The peer sees the close.
         let mut byte = [0; 1];
         assert_eq!(client_a.read(&mut byte).unwrap(), 0);
         server.stop();
     }
 
-    /// 검수 P3(수락). 잡는 결함: 연결 하나에 그치지 않는 accept 오류에 재시도 타이머를 걸지 않거나 곧바로 다시
-    /// 걸어 헛돈다. 리슨 소켓의 accept 오류는 시험에서 낼 수 없으므로(io_uring은 파일 디스크립터 한도를 요청을
-    /// 걸 때 읽는다) 그 완료를 처리하는 함수에 `EMFILE`을 직접 넣는다.
+    /// Review P3 (accept). Defect caught: on an accept error not limited to one connection, no retry timer is set,
+    /// or accept is re-armed right away and spins. An accept error on the listening socket cannot be produced in
+    /// a test (io_uring reads the file descriptor limit when the request is armed), so `EMFILE` is passed
+    /// directly to the function that handles that completion.
     #[test]
     fn an_accept_error_retries_after_half_a_second() {
         if !available("an_accept_error_retries_after_half_a_second") {
@@ -996,7 +1014,7 @@ pub(crate) mod tests {
             Seen::AcceptError(error) => assert_eq!(error.raw_os_error(), Some(libc::EMFILE)),
             other => panic!("{other:?}"),
         }
-        // 0.5초 전에는 다시 걸지 않는다.
+        // It is not re-armed before 0.5 seconds.
         thread::sleep(Duration::from_millis(300));
         assert_eq!(
             server.call(0, |_probe, _cx| super::ACCEPT_REARMS.get()),
@@ -1008,12 +1026,13 @@ pub(crate) mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         assert!(failed_at.elapsed() >= Duration::from_millis(500));
-        // 다시 건 뒤에도 수락한다.
+        // It still accepts after being re-armed.
         let (_client, _sock) = server.accept();
         server.stop();
     }
 
-    // 그룹마다의 받기 묶음(⑥-2 조각 A)의 테스트. 받은 데이터는 `sink`가 세고 무늬를 확인한다.
+    // Tests of the per-group receive buffer rings (⑥-2 part A). `sink` counts the received data and checks the
+    // pattern.
     mod groups {
         use super::*;
         use crate::uring::run::{PER_ROUND_BUFS_MAX, REARMS, RING_TOUCHED_MAX, UNREGISTERS};
@@ -1029,7 +1048,7 @@ pub(crate) mod tests {
             server.call(0, move |probe, _cx| probe.sink = Some(counts));
         }
 
-        // 연결 하나를 받아 `group`에 넣고 토큰 `token`으로 연속 받기를 건다.
+        // Accepts one connection, puts it in `group`, and arms a continuous receive with token `token`.
         fn accept_into(server: &Server, group: Group, token: u64) -> (TcpStream, Sock) {
             let (client, sock) = server.accept();
             server.call(0, move |_probe, cx| {
@@ -1039,7 +1058,8 @@ pub(crate) mod tests {
             (client, sock)
         }
 
-        // `client`에 무늬를 `limit`바이트까지(없으면 `stop`까지) 쓰는 스레드. 쓴 바이트 수를 돌려준다.
+        // A thread that writes the pattern to `client` up to `limit` bytes (or until `stop` if none). Returns the
+        // number of bytes written.
         fn pour(
             mut client: TcpStream,
             limit: Option<u64>,
@@ -1069,7 +1089,7 @@ pub(crate) mod tests {
             })
         }
 
-        // `done`이 참이 될 때까지 기다린다.
+        // Waits until `done` is true.
         fn until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
             let deadline = Instant::now() + limit;
             while !done() {
@@ -1082,7 +1102,7 @@ pub(crate) mod tests {
             counts[range].iter().map(|count| count.load(Relaxed)).sum()
         }
 
-        /// A-1. 잡는 결함: 몫을 보지 않고 채운다.
+        /// A-1. Defect caught: filling ignores the shares.
         #[test]
         fn uring_shares_one_to_three_divide_refilled_buffers() {
             if !available("uring_shares_one_to_three_divide_refilled_buffers") {
@@ -1115,10 +1135,11 @@ pub(crate) mod tests {
             server.stop();
         }
 
-        /// A-2. 잡는 결함: 모든 그룹이 묶음 하나를 같이 쓴다 / A 때문에 바퀴가 막힌다.
+        /// A-2. Defect caught: all groups share one buffer ring / the round is blocked by A.
         ///
-        /// 묶음 상태를 직접 본다(⑥-2 A 검수 P3-5): A와 B의 묶음 번호가 다르고, B가 받기만 걸고 쉬는 동안 B 묶음에
-        /// 버퍼가 있고, A가 쥔 버퍼는 모두 A 묶음에서 왔다(그 버퍼의 그룹이 A다).
+        /// Checks the ring state directly (⑥-2 A review P3-5): A and B have different ring numbers, B's ring has
+        /// buffers while B only has a receive armed and is idle, and every buffer A holds came from A's ring (the
+        /// group of those buffers is A).
         #[test]
         fn an_empty_group_ring_does_not_stop_another_group() {
             if !available("an_empty_group_ring_does_not_stop_another_group") {
@@ -1130,7 +1151,7 @@ pub(crate) mod tests {
             let [ga, gb] = server.call(0, |_probe, cx| {
                 [100, 100].map(|share| cx.create_group(share).unwrap())
             });
-            // A가 받은 버퍼는 핸들러가 쥔다. A 묶음은 쓰는 대로 빈다.
+            // The handler holds the buffers A received. A's ring empties as it is used.
             server.call(0, |probe, _cx| probe.hold = Some(0));
             let stop = Arc::new(AtomicBool::new(false));
             let (client_a, _) = accept_into(&server, ga, 0);
@@ -1149,7 +1170,7 @@ pub(crate) mod tests {
                 client_b.write_all(&message).unwrap();
                 offset += 100;
                 until("B's message", TIMEOUT, || counts[1].load(Relaxed) == offset);
-                // B는 다음 메시지를 기다린다. 바퀴 끝의 채우기가 B 묶음에 버퍼를 넣을 때까지 본다.
+                // B waits for the next message. Check until the end-of-round fill puts buffers into B's ring.
                 until("a buffer in B's ring", TIMEOUT, || {
                     server.call(0, move |_probe, cx| {
                         let rings = &uring_socks(cx).ring().rings;
@@ -1188,7 +1209,7 @@ pub(crate) mod tests {
             server.stop();
         }
 
-        /// A-3. 잡는 결함: `ENOBUFS`를 핸들러에 내거나 다시 걸지 않는다.
+        /// A-3. Defect caught: `ENOBUFS` is passed to the handler, or the receive is not re-armed.
         #[test]
         fn enobufs_rearm_keeps_every_byte_in_order() {
             if !available("enobufs_rearm_keeps_every_byte_in_order") {
@@ -1201,7 +1222,7 @@ pub(crate) mod tests {
             let [ga, gb] = server.call(0, |_probe, cx| {
                 [100, 100].map(|share| cx.create_group(share).unwrap())
             });
-            // B에 받기만 걸어 흐름 있는 그룹을 둘로 만든다(몫 모드).
+            // Only arm a receive on B, making two groups with flow (share mode).
             let (_client_b, _) = accept_into(&server, gb, 1);
             let (client_a, _) = accept_into(&server, ga, 0);
             let writer = pour(client_a, Some(LEN), Arc::new(AtomicBool::new(false)));
@@ -1209,7 +1230,8 @@ pub(crate) mod tests {
                 counts[0].load(Relaxed) == LEN
             });
             assert_eq!(writer.join().unwrap(), LEN);
-            // 쓰는 쪽이 끝나며 연결을 닫으므로 EOF 하나만 온다. 그 전에 받기가 끝나 핸들러에 보이면 안 된다.
+            // The writer closes the connection when it finishes, so only one EOF comes. The receive must not end
+            // before that and show up at the handler.
             match server.next() {
                 Seen::Recv(0, Ok(None), false) => {}
                 other => panic!("the handler saw a receive end before EOF: {other:?}"),
@@ -1220,7 +1242,8 @@ pub(crate) mod tests {
             server.stop();
         }
 
-        /// A-4. 잡는 결함: `ENOBUFS`로 끝난 소켓을 다시 걸지 않아 EOF를 잃는다 / `ENOBUFS`를 EOF로 읽는다.
+        /// A-4. Defect caught: a socket whose receive ended with `ENOBUFS` is not re-armed and the EOF is lost /
+        /// `ENOBUFS` is read as EOF.
         #[test]
         fn peer_close_on_an_empty_ring_is_delivered_as_eof() {
             if !available("peer_close_on_an_empty_ring_is_delivered_as_eof") {
@@ -1235,7 +1258,8 @@ pub(crate) mod tests {
             });
             let (_client_b, _) = accept_into(&server, gb, 1);
             let (client_a, _) = accept_into(&server, ga, 0);
-            // A 묶음에는 대기용 버퍼 하나뿐이다. 그보다 많이 보내고 닫으면 묶음이 비어 받기가 끝난 뒤에 EOF가 남는다.
+            // A's ring has only one standby buffer. Sending more than that and closing empties the ring, so the
+            // receive ends with the EOF still left.
             let writer = pour(client_a, Some(LEN), Arc::new(AtomicBool::new(false)));
             assert_eq!(writer.join().unwrap(), LEN);
             match server.next() {
@@ -1247,7 +1271,8 @@ pub(crate) mod tests {
             server.stop();
         }
 
-        /// A-5. 잡는 결함: 걸린 받기가 있는데 해제 / 같은 bgid를 다시 등록 / 묶음 안 버퍼를 돌려받지 않음.
+        /// A-5. Defect caught: unregistering while a receive is pending / registering the same bgid again / not
+        /// taking back the buffers in the ring.
         #[test]
         fn removing_a_group_unregisters_after_the_last_receive() {
             if !available("removing_a_group_unregisters_after_the_last_receive") {
@@ -1259,8 +1284,9 @@ pub(crate) mod tests {
                 let group = cx.create_group(100).unwrap();
                 (group, cx.free_buffers(), UNREGISTERS.get())
             });
-            // 받기를 걸고, 바퀴 끝의 채우기가 G 묶음에 대기용 버퍼를 넣어 받기를 걸 때까지 기다린다. 메시지가
-            // 한 바퀴에 여럿 꺼내질 수 있으므로 바퀴 수가 아니라 걸린 받기 수를 본다.
+            // Arm a receive, and wait until the end-of-round fill puts a standby buffer into G's ring and the
+            // receive is armed. Several messages can be taken in one round, so it checks the number of armed
+            // receives, not the number of rounds.
             server.call(0, move |_probe, cx| {
                 cx.set_group(sock, group).unwrap();
                 cx.recv(sock, 1);
@@ -1275,7 +1301,7 @@ pub(crate) mod tests {
                 cx.close(sock, 2);
                 cx.remove_group(group).unwrap();
                 let during = UNREGISTERS.get();
-                // 없애는 중인 묶음이 등록된 채로 새 그룹을 만들 수 있다(`EEXIST` 없음).
+                // A new group can be created while the ring being removed is still registered (no `EEXIST`).
                 let fresh = cx.create_group(100).unwrap();
                 cx.remove_group(fresh).unwrap();
                 during
@@ -1288,13 +1314,14 @@ pub(crate) mod tests {
             assert!(matches!(server.next(), Seen::Done(2, Ok(()))));
             let (after, free_after) =
                 server.call(0, |_probe, cx| (UNREGISTERS.get(), cx.free_buffers()));
-            // G와, 걸린 받기가 없어 곧바로 해제된 새 그룹.
+            // G, and the new group, which had no pending receive and was unregistered right away.
             assert_eq!(after, unregisters + 2);
             assert_eq!(free_after, free, "buffers in the removed ring came back");
             server.stop();
         }
 
-        /// A-6. 잡는 결함: 같은 버퍼를 두 묶음에, 또는 핸들러가 쥔 버퍼를 묶음에 넣는다.
+        /// A-6. Defect caught: the same buffer is put into two rings, or a buffer the handler holds is put into a
+        /// ring.
         #[test]
         fn no_buffer_is_in_two_places_at_once() {
             if !available("no_buffer_is_in_two_places_at_once") {
@@ -1310,7 +1337,7 @@ pub(crate) mod tests {
             }));
             let stop = Arc::new(AtomicBool::new(false));
             let mut writers = Vec::new();
-            // (토큰, 소켓, 받기가 걸렸는가)
+            // (token, socket, whether a receive is armed)
             let mut conns = Vec::new();
             let mut next_token = 0u64;
             let mut seed = 0x2545_f491_4f6c_dd1du64;
@@ -1326,7 +1353,7 @@ pub(crate) mod tests {
                 conns.push((next_token, sock, true));
                 next_token += 1;
             }
-            // 받기가 끝나는 것(취소, 닫기)을 기다린다.
+            // Waits for a receive to end (cancel, close).
             let ended = |token: u64, done: u64| {
                 let (mut end, mut finished) = (false, false);
                 while !(end && finished) {
@@ -1386,7 +1413,7 @@ pub(crate) mod tests {
             server.stop();
         }
 
-        /// A-7. 잡는 결함: 묶음을 늘 크게 채워 버퍼를 다 건드린다.
+        /// A-7. Defect caught: rings are always filled large, touching every buffer.
         #[test]
         fn a_single_group_ring_holds_only_what_it_uses() {
             if !available("a_single_group_ring_holds_only_what_it_uses") {
@@ -1414,8 +1441,8 @@ pub(crate) mod tests {
             server.stop();
         }
 
-        /// A-8. 잡는 결함: 채우기가 시계를 읽거나 enter를 더 한다. 한 소켓 부하에서 바퀴당 버퍼 수의 최댓값
-        /// (`PER_ROUND_BUFS_MAX`)을 기록한다(단언하지 않는다).
+        /// A-8. Defect caught: filling reads the clock or makes extra enters. Records the maximum number of
+        /// buffers per round (`PER_ROUND_BUFS_MAX`) under a single-socket load (does not assert it).
         #[test]
         fn a_plain_round_is_still_one_enter_and_no_clock() {
             if !available("a_plain_round_is_still_one_enter_and_no_clock") {
@@ -1454,13 +1481,16 @@ pub(crate) mod tests {
             server.stop();
         }
 
-        /// ⑥-2 A 검수 P2-1. 잡는 결함: 바퀴 끝에 남은 묶음을 버릴 때 몫의 앞섬이 지워져 몫이 작은 그룹도 바퀴마다
-        /// 버퍼를 받는다(1:10이 1:7로 갇힌다). B는 한 바퀴 예산을 넘게 채울 만큼 연결이 많다. 바퀴 예산이 작아야
-        /// (버퍼 8개) 바퀴마다 하나씩이 몫을 넘으므로 버퍼를 64 KiB로 띄운다(검수 재현과 같다).
+        /// ⑥-2 A review P2-1. Defect caught: discarding the rings left at the end of a round erases the lead in
+        /// shares, so a group with a small share also gets a buffer every round (1:10 is stuck at 1:7). B has
+        /// enough connections to fill more than one round's budget. One per round exceeds the share only when the
+        /// round's budget is small (8 buffers), so the runtime starts with 64 KiB buffers (the same as the
+        /// review's reproduction).
         ///
-        /// 받은 바이트로 견주면 다른 테스트와 함께 돌 때 쓰는 쪽이 느려져 A가 몫만큼 받을 데이터를 갖지 못한다(그때
-        /// A의 `deferred`는 0인데 비율이 13.7로 올랐다). 그래서 예산이 다했는데 채우고 싶던 묶음이 남은 바퀴
-        /// (`FULL_FILLS`)에서 그룹마다 채운 버퍼 수로 견준다.
+        /// Comparing received bytes fails when running alongside other tests: the writers slow down and A does not
+        /// have enough data to receive its share (then A's `deferred` was 0 but the ratio rose to 13.7). So it
+        /// compares the number of buffers each group filled in the rounds where the budget ran out while rings
+        /// still wanted filling (`FULL_FILLS`).
         #[test]
         fn uring_shares_one_to_ten_hold_across_rounds() {
             if !available("uring_shares_one_to_ten_hold_across_rounds") {
@@ -1503,9 +1533,10 @@ pub(crate) mod tests {
             server.stop();
         }
 
-        /// ⑥-2 A 검수 P2-2. 잡는 결함: 바퀴 예산이 다해 못 채운 묶음이 다음 바퀴에 한가한 묶음으로 보여 예산 밖
-        /// 대기용 버퍼를 받는다. 모든 그룹이 쉬지 않고 받으므로 한가한 묶음이 없고, 몫 모드 바퀴의 평균 채움이 바퀴
-        /// 예산을 넘지 않아야 한다(부하가 자리 잡기 전의 대기용 몇 개만큼 여유를 둔다).
+        /// ⑥-2 A review P2-2. Defect caught: a ring left unfilled because the round's budget ran out looks idle in
+        /// the next round and gets a standby buffer outside the budget. Every group receives without pause, so no
+        /// ring is idle, and the average fill of share-mode rounds must not exceed the round's budget (with slack
+        /// for a few standby buffers before the load settles).
         #[test]
         fn rings_short_of_budget_get_no_standby_buffer() {
             if !available("rings_short_of_budget_get_no_standby_buffer") {
@@ -1552,8 +1583,8 @@ pub(crate) mod tests {
             server.stop();
         }
 
-        /// ⑥-2 A 검수 P2-3. 잡는 결함: 받기를 모두 거둔 그룹 묶음에 넣어 둔 버퍼가 그룹을 없애기 전까지 공용 풀로
-        /// 돌아오지 않는다.
+        /// ⑥-2 A review P2-3. Defect caught: buffers put into a group ring whose receives were all withdrawn do
+        /// not return to the shared pool until the group is removed.
         #[test]
         fn a_ring_without_receives_returns_its_buffers() {
             if !available("a_ring_without_receives_returns_its_buffers") {
@@ -1566,7 +1597,7 @@ pub(crate) mod tests {
             sink(&server, &counts);
             let free = server.call(0, |_probe, cx| cx.free_buffers());
             let mut socks = Vec::new();
-            // 연결은 열어 둔다(받기는 EOF가 아니라 취소로 끝난다).
+            // The connections stay open (the receives end with a cancellation, not EOF).
             let mut clients = Vec::new();
             let mut writers = Vec::new();
             for token in 0..CONNS {
@@ -1592,7 +1623,7 @@ pub(crate) mod tests {
                     cx.cancel_recv(sock, 100 + token as u64)
                 });
             }
-            // 받기마다 취소된 끝과 취소의 `Done`이 온다.
+            // Each receive gets a cancelled end and the cancellation's `Done`.
             for _ in 0..2 * CONNS {
                 match server.next() {
                     Seen::Recv(_, Err(error), false) => assert!(is_canceled(&error), "{error}"),
@@ -1600,7 +1631,8 @@ pub(crate) mod tests {
                     other => panic!("{other:?}"),
                 }
             }
-            // INC에서 부분 사용 중인 버퍼(묶음마다 많아야 하나)는 다음 받기가 이어 쓰도록 묶음에 남는다.
+            // With INC, a partially used buffer (at most one per ring) stays in the ring so the next receive
+            // continues filling it.
             until("the ring's buffers", Duration::from_millis(500), || {
                 server.call(0, |_probe, cx| {
                     let (inring, partial) = {
@@ -1616,8 +1648,8 @@ pub(crate) mod tests {
         }
     }
 
-    // INC(`IOU_PBUF_RING_INC`) 길의 테스트. 스레드가 INC로 등록했을 때만 돈다(`CORGIO_TEST_REQUIRE_URING=1`이면
-    // INC로 등록했어야 한다).
+    // Tests of INC (`IOU_PBUF_RING_INC`). They run only when the thread registered with INC (with
+    // `CORGIO_TEST_REQUIRE_URING=1`, it must have registered with INC).
     mod inc {
         use super::*;
         use crate::release::KEEP_MIN;
@@ -1629,11 +1661,12 @@ pub(crate) mod tests {
 
         const BUFFER: usize = crate::buf::DEFAULT_BUFFER_SIZE;
 
-        // 스레드가 INC로 등록했는가. `CORGIO_TEST_REQUIRE_URING=1`이면 등록했어야 한다.
+        // Whether the thread registered with INC. With `CORGIO_TEST_REQUIRE_URING=1`, it must have.
         fn inc_on(server: &Server, name: &str) -> bool {
             let on = server.call(0, |_probe, _cx| INC.get());
             if !on {
-                // INC는 6.12부터다. io_uring이 필수인 줄에서도 6.11 이하 커널이면 건너뛴다.
+                // INC starts at 6.12. Even in a CI job that requires io_uring, it is skipped on kernels 6.11 or
+                // earlier.
                 assert!(
                     std::env::var("CORGIO_TEST_REQUIRE_URING").as_deref() != Ok("1")
                         || kernel() < (6, 12, 0),
@@ -1644,7 +1677,7 @@ pub(crate) mod tests {
             on
         }
 
-        // 커널 판(`uname`의 release 앞 세 수).
+        // The kernel version (the first three numbers of `uname`'s release).
         fn kernel() -> (u32, u32, u32) {
             crate::uring::kernel::parse(&crate::uring::kernel::release().unwrap())
         }
@@ -1656,14 +1689,14 @@ pub(crate) mod tests {
             }
         }
 
-        // 무늬를 흐름의 `offset`부터 `len`바이트 쓴다.
+        // Writes `len` bytes of the pattern, starting at `offset` of the stream.
         fn write_pattern(client: &mut TcpStream, offset: &mut u64, len: usize) {
             let bytes: Vec<u8> = (0..len as u64).map(|at| pattern(*offset + at)).collect();
             client.write_all(&bytes).unwrap();
             *offset += len as u64;
         }
 
-        // 핸들러가 쥔 조각의 바이트 합이 `total`이 될 때까지 기다린다.
+        // Waits until the bytes of the pieces the handler holds add up to `total`.
         fn wait_held(server: &Server, total: u64) {
             let deadline = Instant::now() + TIMEOUT;
             loop {
@@ -1678,7 +1711,7 @@ pub(crate) mod tests {
             }
         }
 
-        // 조각이 흐름의 `base + start`부터의 무늬와 같은가.
+        // Whether the piece matches the pattern from `base + start` of the stream.
         fn intact(cx: &Context<'_, Job>, buf: &Buf, base: u64) -> bool {
             let start = base + buf.start as u64;
             cx.bytes(buf)
@@ -1687,7 +1720,7 @@ pub(crate) mod tests {
                 .all(|(at, &byte)| byte == pattern(start + at as u64))
         }
 
-        // 연결 하나를 받아 받은 조각을 모두 쥐는 받기를 건다.
+        // Accepts one connection and arms a receive that holds every piece it receives.
         fn keeping(server: &Server) -> (TcpStream, Sock) {
             let (client, sock) = server.accept();
             server.call(0, move |probe, cx| {
@@ -1697,8 +1730,8 @@ pub(crate) mod tests {
             (client, sock)
         }
 
-        /// INC-1. 잡는 결함: 작은 받기마다 버퍼 하나를 쓴다. 100 B 메시지를 버퍼 8개어치 받아 모두 쥐어도 그룹의
-        /// 버퍼는 9개 이하이고, 바이트는 차례대로다.
+        /// INC-1. Defect caught: each small receive uses one buffer. Receiving 8 buffers' worth of 100 B messages
+        /// and holding them all, the group holds at most 9 buffers, and the bytes are in order.
         #[test]
         fn small_messages_share_buffers() {
             if !available("small_messages_share_buffers") {
@@ -1715,7 +1748,7 @@ pub(crate) mod tests {
                 wait_held(&server, offset);
             }
             let (held, pieces, intact) = server.call(0, |probe, cx| {
-                // 조각을 받은 차례대로 이으면 흐름이다.
+                // Joining the pieces in the order received gives the stream.
                 let mut at = 0u64;
                 let intact = probe.held.iter().all(|buf| {
                     let base = at - buf.start as u64;
@@ -1735,7 +1768,7 @@ pub(crate) mod tests {
             server.stop();
         }
 
-        // 조각을 놓는 차례: 앞부터, 뒤부터, 가운데 먼저.
+        // The order in which pieces are released: front first, back first, middle first.
         fn orders(n: usize) -> [Vec<usize>; 3] {
             let front: Vec<usize> = (0..n).collect();
             let back = front.iter().rev().copied().collect();
@@ -1744,14 +1777,17 @@ pub(crate) mod tests {
             [front, back, middle]
         }
 
-        /// INC-2. 잡는 결함: 커널이 다 쓰기 전에, 또는 쥔 조각이 남았는데 버퍼를 빈 줄로 돌려준다(그러면 그 버퍼를
-        /// 꺼내 쓴 곳과 커널·쥔 조각이 겹친다).
+        /// INC-2. Defect caught: a buffer is returned to the free list before the kernel is done with it, or while
+        /// pieces are still held (then whoever takes and writes that buffer overlaps the kernel and the held
+        /// pieces).
         ///
-        /// 한 판은 버퍼 하나를 1000 B 조각 셋과 나머지로 채운다. 놓을 때마다 빈 버퍼 하나를 꺼내 0xEE로 채워 쥔다.
-        /// - 부분 사용 중: 앞 조각 셋을 여러 차례로 모두 놓은 뒤 나머지를 받는다. 꺼낸 버퍼가 0xEE 그대로이고, 그
-        ///   버퍼는 마지막 조각을 놓은 뒤에만 빈 줄로 간다.
-        /// - 다 쓴 뒤: 조각을 모두 쥔 채 여러 차례로 하나씩 놓는다. 남은 조각의 바이트가 그대로이고, 마지막 조각
-        ///   뒤에만 빈 줄로 간다.
+        /// One pass fills one buffer with three 1000 B pieces and the rest. After each release it takes one free
+        /// buffer, fills it with 0xEE, and holds it.
+        /// - Partially used: release all three leading pieces in various orders, then receive the rest. The taken
+        ///   buffers stay 0xEE, and the buffer goes to the free list only after the last piece is released.
+        /// - After the kernel is done: hold all pieces, then release them one at a time in various orders. The
+        ///   bytes of the remaining pieces stay unchanged, and the buffer goes to the free list only after the
+        ///   last piece.
         #[test]
         fn a_buffer_returns_after_its_last_piece() {
             if !available("a_buffer_returns_after_its_last_piece") {
@@ -1827,8 +1863,8 @@ pub(crate) mod tests {
             server.stop();
         }
 
-        /// INC-3. 잡는 결함: 조각을 이을 때 시작이나 끝을 잘못 센다. 작은 쓰기와 큰 쓰기를 섞은 16 MiB가 차례대로
-        /// 온다.
+        /// INC-3. Defect caught: the start or end is miscounted when joining pieces. 16 MiB mixing small and large
+        /// writes arrives in order.
         #[test]
         fn a_mixed_stream_arrives_in_order() {
             if !available("a_mixed_stream_arrives_in_order") {
@@ -1867,10 +1903,12 @@ pub(crate) mod tests {
             server.stop();
         }
 
-        /// INC-4. 잡는 결함: 받기가 끝난 묶음에 부분 사용 중인 버퍼만 남았는데 거둔다(시스템 콜 2번과 남은 자리를
-        /// 버린다). 또 묶음을 해제할 때 부분 사용 중인 버퍼를 쥔 조각과 상관없이 빈 줄로 보내거나, 영영 돌려받지
-        /// 않는다. 받기를 끝내도 그 버퍼는 묶음에 남고, 그룹을 없애 묶음을 해제하면 조각의 바이트가 그대로이고 놓은
-        /// 뒤 빈 줄로 간다.
+        /// INC-4. Defect caught: a ring whose receives ended is withdrawn when only a partially used buffer is
+        /// left in it (wasting 2 system calls and the remaining space). Also: when the ring is unregistered, the
+        /// partially used buffer is sent to the free list regardless of held pieces, or is never taken back.
+        /// After the receive ends the buffer stays in the ring, and when the group is removed and its ring
+        /// unregistered, the pieces' bytes stay unchanged and the buffer goes to the free list after they are
+        /// released.
         #[test]
         fn a_withdrawn_ring_keeps_held_pieces() {
             if !available("a_withdrawn_ring_keeps_held_pieces") {
@@ -1896,7 +1934,7 @@ pub(crate) mod tests {
             }
             server.call(0, move |_probe, cx| cx.cancel_recv(sock, CANCEL));
             while !matches!(server.next(), Seen::Done(CANCEL, Ok(()))) {}
-            // 바퀴 끝을 하나 더 지나도 부분 사용 중인 버퍼는 묶음에 남는다.
+            // Even after one more end of round, the partially used buffer stays in the ring.
             server.call(0, |_probe, _cx| ());
             let (bid, bgid, loc) = server.call(0, move |probe, cx| {
                 let bid = probe.held[0].bid;
@@ -1918,7 +1956,7 @@ pub(crate) mod tests {
                 Loc::Held,
                 "the released ring's buffer is no longer written"
             );
-            // 다른 버퍼를 꺼내 쓰고 다시 받아도 쥔 조각은 그대로다.
+            // Even after taking and writing other buffers and receiving again, the held pieces are unchanged.
             server.call(0, move |_probe, cx| cx.recv(sock, 2));
             write_pattern(&mut client, &mut offset, 3000);
             wait_held(&server, offset);
@@ -1934,8 +1972,9 @@ pub(crate) mod tests {
             server.stop();
         }
 
-        /// INC-5. 잡는 결함: 메모리 돌려주기가 부분 사용 중인 버퍼를 돌려준다. 조각을 쥔 채 `KEEP_MIN`의 3배를 쓰고
-        /// 돌려준 뒤 창이 여러 번 지나도 쥔 조각의 바이트가 그대로다.
+        /// INC-5. Defect caught: memory release releases a partially used buffer. Holding pieces, it uses 3
+        /// times `KEEP_MIN` and gives it back, and after several windows pass the bytes of the held pieces are
+        /// unchanged.
         #[test]
         fn releasing_memory_spares_held_pieces() {
             if !available("releasing_memory_spares_held_pieces") {

@@ -1,4 +1,4 @@
-//! 끝과 오류: `close_notify` 뒤 바이트, TCP만 닫힘, 보내기 오류와 읽기, `close_write`.
+//! Endings and errors: bytes after `close_notify`, only TCP closed, a send error and reading, `close_write`.
 
 use crate::common::*;
 use socket2::SockRef;
@@ -7,7 +7,7 @@ use std::net::Shutdown;
 use std::thread;
 use std::time::Duration;
 
-// 연결의 읽기가 끝나기를 기다려 읽은 평문과 끝(오류면 그 종류)을 받아 온다.
+// Waits for the connection's reading to end, and fetches the plaintext read and the end (its kind, if an error).
 fn ended(server: &Server, id: u64) -> (Vec<u8>, Result<(), ErrorKind>) {
     server.wait("the end of the read", move |host| {
         let conn = host.conn(id);
@@ -23,11 +23,12 @@ fn ended(server: &Server, id: u64) -> (Vec<u8>, Result<(), ErrorKind>) {
     })
 }
 
-// 이 테스트가 잡는 결함: `close_notify` 뒤 바이트에서 `read_tls`의 `Ok(0)`을 되풀이하는 헛돌기(그때는 제한
-// 시간 안에 끝나지 않는다), `close_notify` 앞의 평문을 잃음. 상대는 평문, `close_notify`, TLS가 아닌 16바이트를
-// 버퍼 하나로 만들어 한 번에 쓴다. `close_notify` 뒤의 바이트는 rustls처럼 말없이 버리므로(RFC 8446 6.1) 읽기는
-// `Ok(0)`으로 끝난다. `close_notify`가 rustls의 `read_tls` 한 조각(4096바이트) 안에서 끝나는 판과, 그 경계에서
-// 끝나 `Ok(0)` 갈래를 타는 판을 둘 다 본다.
+// Defects this test catches: spinning on bytes after `close_notify` by repeating `read_tls`'s `Ok(0)` (the test
+// then does not finish within the timeout), and losing the plaintext before `close_notify`. The peer puts
+// plaintext, `close_notify`, and 16 non-TLS bytes into one buffer and writes it at once. Bytes after
+// `close_notify` are silently discarded as rustls does (RFC 8446 6.1), so the read ends with `Ok(0)`. The test
+// covers both the case where `close_notify` ends inside one piece of rustls's `read_tls` (4096 bytes) and the
+// case where it ends exactly at that boundary and takes the `Ok(0)` branch.
 #[test]
 fn bytes_after_close_notify_are_dropped_after_the_plaintext() {
     let pki = Pki::new();
@@ -47,8 +48,8 @@ fn bytes_after_close_notify_are_dropped_after_the_plaintext() {
     }
 }
 
-// 이 테스트가 잡는 결함: 받기의 EOF를 세션에 알리지 않아 `WouldBlock`으로 멈춤. 상대가 `close_notify` 없이
-// 평문 뒤에 TCP를 닫는다.
+// Defect this test catches: getting stuck on `WouldBlock` because a receive's EOF is not reported to the session.
+// The peer closes TCP after the plaintext without `close_notify`.
 #[test]
 fn a_tcp_close_without_close_notify_is_unexpected_eof() {
     let pki = Pki::new();
@@ -58,8 +59,9 @@ fn a_tcp_close_without_close_notify_is_unexpected_eof() {
         let plain = payload(10_000);
         client.write_all(&plain).unwrap();
         client.flush().unwrap();
-        // close_notify 없이 TCP FIN만 보낸다. 소켓을 버리면 읽지 않은 바이트(TLS 1.3 세션 티켓) 때문에 RST가
-        // 나가므로, 보내기만 닫고 끝날 때까지 쥐고 있는다.
+        // Sends only a TCP FIN, without close_notify. Dropping the socket would send an RST because of unread
+        // bytes (the TLS 1.3 session ticket), so only the sending side is closed and the socket is held until the
+        // end.
         client.sock.shutdown(Shutdown::Write).unwrap();
         let id = server.first_conn();
         let (got, end) = ended(&server, id);
@@ -70,9 +72,9 @@ fn a_tcp_close_without_close_notify_is_unexpected_eof() {
     }
 }
 
-// 이 테스트가 잡는 결함: 보내기 오류를 `read`가 돌려줌. 상대가 평문과 `close_notify`를 보내고 소켓을 RST로
-// 닫는다. 런타임이 쓰려다 보내기 오류가 나도, `read`는 평문과 `Ok(0)`을 먼저 내주고 다음 `write`가 오류를
-// 돌려준다.
+// Defect this test catches: `read` returning a send error. The peer sends plaintext and `close_notify` and closes
+// the socket with an RST. Even when the runtime gets a send error while writing, `read` first yields the
+// plaintext and `Ok(0)`, and the next `write` returns the error.
 #[test]
 fn a_send_error_does_not_hide_what_was_received() {
     const WORDS: &[u8] = b"last words";
@@ -81,7 +83,7 @@ fn a_send_error_does_not_hide_what_was_received() {
         let server = Server::start(Some((pki.server_config(versions), Policy::MANUAL)));
         let mut client = client(server.addr(), pki.client_config(versions));
         finish_handshake(&mut client).unwrap();
-        // 평문과 close_notify를 한 번의 쓰기로 보내 한 번의 받기에 함께 오게 한다.
+        // Sends the plaintext and close_notify in one write so that they arrive together in one receive.
         client.conn.writer().write_all(WORDS).unwrap();
         client.conn.send_close_notify();
         let mut wire = Vec::new();
@@ -90,7 +92,7 @@ fn a_send_error_does_not_hide_what_was_received() {
         }
         client.sock.write_all(&wire).unwrap();
         let id = server.first_conn();
-        // 평문과 close_notify가 세션에 들어왔다. 받기는 더 걸리지 않는다.
+        // The plaintext and close_notify are in the session. No further receive is armed.
         server.wait("the plaintext", move |host| {
             let tls = host.conn(id).tls();
             tls.buffered_plaintext() == WORDS.len() && tls.in_flight() == 0
@@ -99,10 +101,10 @@ fn a_send_error_does_not_hide_what_was_received() {
             .set_linger(Some(Duration::ZERO))
             .unwrap();
         drop(client);
-        // RST가 닿을 시간을 준다.
+        // Gives the RST time to arrive.
         thread::sleep(Duration::from_millis(100));
 
-        // 받아 준다. 보내기는 그 뒤 오류로 끝난다.
+        // The write accepts it. The send then ends with an error.
         let taken = server.call(move |host, cx| host.conn(id).tls().write(cx, b"reply").unwrap());
         assert_eq!(taken, 5);
         server.wait("the failed send", move |host| {
@@ -129,12 +131,14 @@ fn a_send_error_does_not_hide_what_was_received() {
     }
 }
 
-// 이 테스트가 잡는 결함: FIN이 남은 암호문보다 먼저 나감(보내는 중에 `shutdown_write`를 넣으면 패닉한다),
-// `close_notify`가 두 번 나감. 런타임이 300 KiB를 쓰고 곧바로 `close_write`를 두 번 부른다. 상대는 천천히 읽어
-// 평문을 다 받은 뒤 `close_notify`를 보고, 그 뒤 소켓에는 TCP 끝만 있다.
+// Defects this test catches: the FIN going out before the remaining ciphertext (putting in `shutdown_write`
+// while sending panics), and `close_notify` going out twice. The runtime writes 300 KiB and immediately calls
+// `close_write` twice. The peer reads slowly, receives all the plaintext, then sees `close_notify`, and after
+// that the socket has only the end of the TCP stream.
 //
-// 상대는 레코드 머리 5바이트와 몸통을 따로 읽어 `read_tls`에 넣는다. 한 번에 넣으면 rustls가 `close_notify`와 같은
-// 조각에 든 두 번째 `close_notify`를 말없이 버려, 두 번 나간 것을 알아채지 못한다.
+// The peer reads the 5-byte record header and the body separately and feeds them to `read_tls`. Fed at once,
+// rustls would silently discard a second `close_notify` in the same piece as the first, and the duplicate would
+// go unnoticed.
 #[test]
 fn close_write_sends_close_notify_once_after_the_data_and_then_fin() {
     let pki = Pki::new();
@@ -168,7 +172,7 @@ fn close_write_sends_close_notify_once_after_the_data_and_then_fin() {
             client.conn.process_new_packets().unwrap();
             loop {
                 match client.conn.reader().read(&mut plain) {
-                    // close_notify를 받았다.
+                    // close_notify was received.
                     Ok(0) => break 'records,
                     Ok(n) => received.extend_from_slice(&plain[..n]),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => break,
@@ -181,7 +185,8 @@ fn close_write_sends_close_notify_once_after_the_data_and_then_fin() {
             received == data,
             "the peer did not receive exactly the data"
         );
-        // close_notify 뒤에는 TCP 끝만 온다. close_notify가 한 번 더 나갔다면 그 레코드가 소켓에 남아 읽힌다.
+        // After close_notify only the end of the TCP stream comes. If close_notify had gone out once more, that
+        // record would remain in the socket and be read here.
         assert_eq!(client.sock.read(&mut [0; 64]).unwrap(), 0);
         server.wait("on_done", move |host| host.conn(id).done.is_some());
         let (done, closes) = server.call(move |host, _cx| {

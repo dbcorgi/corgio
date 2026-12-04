@@ -1,19 +1,19 @@
-//! 스레드를 CPU 하나에 고정한다.
+//! Pins a thread to one CPU.
 //!
-//! CPU 고정은 OS의 시스템 콜(Linux의 `sched_setaffinity`, Windows의 `SetThreadGroupAffinity`)로만 할 수
-//! 있고, 표준 라이브러리에도 `mio`에도 그 안전한 감싸개가 없다. 그래서 이 크레이트에서 `unsafe`는 이
-//! 모듈과 CPU 배치를 읽는 [`topology`](crate::topology)에만 있다. 밖으로는 안전한 함수
-//! [`pin_current_thread`] 하나만 내놓는다.
+//! CPU pinning can be done only with OS system calls (`sched_setaffinity` on Linux, `SetThreadGroupAffinity` on
+//! Windows), and neither the standard library nor `mio` has a safe wrapper for them. So in this crate `unsafe`
+//! appears only in this module and in [`topology`](crate::topology), which reads the CPU layout. It exposes only
+//! one safe function, [`pin_current_thread`].
 
 #![allow(unsafe_code)]
 
 use std::io;
 
-/// 부른 스레드를 `cpu`번 CPU에만 돌게 고정한다. 번호를 매기는 법은
-/// [`Placement`](crate::Placement)에 적혀 있다.
+/// Pins the calling thread to run only on CPU number `cpu`. How CPUs are numbered is described in
+/// [`Placement`](crate::Placement).
 ///
-/// 번호가 이 OS가 다룰 수 있는 범위 밖이면 OS를 부르지 않고 `InvalidInput`을, 고정을 지원하지 않는
-/// OS에서는 `Unsupported`를 돌려준다.
+/// Returns `InvalidInput` without calling the OS if the number is outside the range this OS can handle, and
+/// `Unsupported` on an OS that does not support pinning.
 #[cfg(target_os = "linux")]
 pub(crate) fn pin_current_thread(cpu: usize) -> io::Result<()> {
     use std::mem;
@@ -25,12 +25,13 @@ pub(crate) fn pin_current_thread(cpu: usize) -> io::Result<()> {
             format!("cpu {cpu} is not below CPU_SETSIZE ({setsize})"),
         ));
     }
-    // SAFETY: cpu_set_t는 정수 배열일 뿐이라 0으로 채운 값이 올바른 빈 집합이다(CPU_ZERO와 같다).
+    // SAFETY: cpu_set_t is just an array of integers, so a zero-filled value is a valid empty set (same as
+    // CPU_ZERO).
     let mut set: libc::cpu_set_t = unsafe { mem::zeroed() };
-    // SAFETY: cpu가 CPU_SETSIZE보다 작음을 위에서 확인했으므로 집합 안의 비트 하나만 켠다.
+    // SAFETY: cpu was checked above to be smaller than CPU_SETSIZE, so this sets only one bit inside the set.
     unsafe { libc::CPU_SET(cpu, &mut set) };
-    // SAFETY: set은 살아 있는 cpu_set_t이고 그 크기를 그대로 넘긴다. 커널은 읽기만 한다. pid 0은 부른
-    // 스레드다.
+    // SAFETY: set is a live cpu_set_t and its size is passed as is. The kernel only reads it. pid 0 is the
+    // calling thread.
     let result = unsafe { libc::sched_setaffinity(0, mem::size_of::<libc::cpu_set_t>(), &set) };
     if result == 0 {
         Ok(())
@@ -39,10 +40,11 @@ pub(crate) fn pin_current_thread(cpu: usize) -> io::Result<()> {
     }
 }
 
-/// 부른 스레드를 `cpu`번 CPU에만 돌게 고정한다. 번호를 매기는 법은
-/// [`Placement`](crate::Placement)에 적혀 있다.
+/// Pins the calling thread to run only on CPU number `cpu`. How CPUs are numbered is described in
+/// [`Placement`](crate::Placement).
 ///
-/// 번호가 모든 프로세서 그룹을 넘으면 OS의 고정 함수를 부르지 않고 `InvalidInput`을 돌려준다.
+/// Returns `InvalidInput` without calling the OS's pinning function if the number is beyond all processor
+/// groups.
 #[cfg(windows)]
 pub(crate) fn pin_current_thread(cpu: usize) -> io::Result<()> {
     use std::ptr;
@@ -52,10 +54,10 @@ pub(crate) fn pin_current_thread(cpu: usize) -> io::Result<()> {
         SetThreadGroupAffinity,
     };
 
-    // SAFETY: 인자가 없고 값만 돌려주는 함수다.
+    // SAFETY: A function with no arguments that only returns a value.
     let groups = unsafe { GetActiveProcessorGroupCount() };
     let counts = (0..groups).map(|group| {
-        // SAFETY: 값만 돌려주는 함수다. 없는 그룹이면 0을 돌려준다.
+        // SAFETY: A function that only returns a value. It returns 0 for a group that does not exist.
         unsafe { GetActiveProcessorCount(group) as usize }
     });
     let Some((group, number)) = locate(cpu, counts) else {
@@ -69,8 +71,9 @@ pub(crate) fn pin_current_thread(cpu: usize) -> io::Result<()> {
         Group: group,
         Reserved: [0; 3],
     };
-    // SAFETY: GetCurrentThread는 부른 스레드를 가리키는 의사 핸들을 돌려주고 닫을 필요가 없다. affinity는
-    // 이 호출 동안 살아 있는 GROUP_AFFINITY이고, 옛 값을 받지 않으므로 마지막 인자는 null이어도 된다.
+    // SAFETY: GetCurrentThread returns a pseudo handle to the calling thread that need not be closed. affinity
+    // is a GROUP_AFFINITY that lives for this call, and the old value is not requested, so the last argument
+    // may be null.
     let set = unsafe { SetThreadGroupAffinity(GetCurrentThread(), &affinity, ptr::null_mut()) };
     if set != 0 {
         Ok(())
@@ -79,7 +82,7 @@ pub(crate) fn pin_current_thread(cpu: usize) -> io::Result<()> {
     }
 }
 
-/// 고정을 지원하지 않는 OS. 언제나 `Unsupported`를 돌려준다.
+/// An OS that does not support pinning. Always returns `Unsupported`.
 #[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn pin_current_thread(_cpu: usize) -> io::Result<()> {
     Err(io::Error::new(
@@ -88,8 +91,9 @@ pub(crate) fn pin_current_thread(_cpu: usize) -> io::Result<()> {
     ))
 }
 
-/// 프로세서 그룹을 그룹 순서대로 이어 붙여 센 번호 `cpu`를 (그룹, 그룹 안의 번호)로 바꾼다. `counts`는
-/// 그룹마다 활성 프로세서의 수다. 모든 그룹을 넘는 번호면 `None`이다.
+/// Converts `cpu`, a number counted across the processor groups joined in group order, into (group, number
+/// within the group). `counts` is the number of active processors per group. `None` if the number is beyond
+/// all groups.
 #[cfg(any(windows, test))]
 fn locate(cpu: usize, counts: impl IntoIterator<Item = usize>) -> Option<(u16, usize)> {
     let mut first = 0;

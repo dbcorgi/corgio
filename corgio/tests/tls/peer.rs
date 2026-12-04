@@ -1,6 +1,7 @@
-//! 옛 준비 방식 TLS 테스트에서 옮긴 테스트(`handshake`, `midstream`, `pair`)가 쓰는 것: 인증서를 키우고 ALPN을
-//! 고를 수 있는 [`Certs`], 핸드셰이크 제한 시간과 핸드셰이크 중의 보내기 수를 적는 핸들러 [`Peer`]와 그것을
-//! 돌리는 런타임 [`PeerRuntime`]. [`crate::common::Host`]는 이것들을 적지 않아 따로 둔다.
+//! What the tests moved from the old readiness-based TLS tests (`handshake`, `midstream`, `pair`) use: [`Certs`],
+//! which can enlarge the certificate and choose ALPN, the handler [`Peer`], which records the handshake timeout
+//! and the number of sends during the handshake, and the runtime [`PeerRuntime`] that runs it.
+//! [`crate::common::Host`] does not record these, so they are kept separately.
 
 #![allow(dead_code)]
 
@@ -24,20 +25,20 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// 테스트용 인증 기관 하나와 그것이 서명한 [`NAME`]의 인증서 하나.
+/// One test certificate authority and one certificate for [`NAME`] signed by it.
 pub struct Certs {
     ca: CertificateDer<'static>,
-    /// 서버가 내미는 인증서.
+    /// The certificate the server presents.
     pub leaf: CertificateDer<'static>,
     key: Vec<u8>,
 }
 
 impl Certs {
-    /// 새로 만든다. `padding`이 0이 아니면 인증서에 그만큼의 확장을 넣어 인증서를 키운다. 그러면
-    /// 핸드셰이크에서 서버가 보내는 답이 그만큼 커진다.
+    /// Creates a new one. If `padding` is not 0, it enlarges the certificate by adding an extension of that size.
+    /// The server's reply in the handshake then grows by that much.
     pub fn new(padding: usize) -> Certs {
-        // 인증 기관마다 이름이 달라야 한다. 이름이 같으면 검증하는 쪽이 다른 기관의 인증서를 "모르는
-        // 발급자"가 아니라 "서명이 틀린 것"으로 본다.
+        // Each certificate authority must have a different name. With the same name, the verifier treats another
+        // authority's certificate as "a bad signature" rather than "an unknown issuer".
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let name = format!("corgio moved tls test ca {}", SERIAL.fetch_add(1, Relaxed));
         let ca_key = KeyPair::generate().unwrap();
@@ -50,7 +51,7 @@ impl Certs {
         let key = KeyPair::generate().unwrap();
         let mut leaf = CertificateParams::new(vec![NAME.to_string()]).unwrap();
         if padding > 0 {
-            // 아무도 쓰지 않는 사설 OID다. 검증하는 쪽은 모르는 확장을 건너뛴다.
+            // A private OID nobody uses. The verifier skips unknown extensions.
             let oid = [1, 3, 6, 1, 4, 1, 55555, 1];
             let extension = CustomExtension::from_oid_content(&oid, vec![0; padding]);
             leaf.custom_extensions.push(extension);
@@ -63,7 +64,7 @@ impl Certs {
         }
     }
 
-    /// 이 인증서를 내미는 서버 설정. ALPN으로 `alpn`을 받는다.
+    /// A server configuration that presents this certificate. It accepts `alpn` via ALPN.
     pub fn server_config(&self, versions: Versions, alpn: &[&[u8]]) -> Arc<ServerConfig> {
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.clone()));
         let mut config = ServerConfig::builder_with_protocol_versions(versions)
@@ -74,7 +75,7 @@ impl Certs {
         Arc::new(config)
     }
 
-    /// 이 인증 기관만 믿는 클라이언트 설정. ALPN으로 `alpn`을 내민다.
+    /// A client configuration that trusts only this certificate authority. It offers `alpn` via ALPN.
     pub fn client_config(&self, versions: Versions, alpn: &[&[u8]]) -> Arc<ClientConfig> {
         let mut roots = RootCertStore::empty();
         roots.add(self.ca.clone()).unwrap();
@@ -86,46 +87,47 @@ impl Certs {
     }
 }
 
-/// 맺어진 연결에서 핸들러가 하는 일.
+/// What the handler does on an established connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// 읽은 것을 그대로 돌려보내고, 상대의 `close_notify`를 받으면 이쪽도 `close_write`로 끝낸다.
+    /// Sends back what it reads as is, and when the peer's `close_notify` arrives, ends this side with
+    /// `close_write` too.
     Echo,
-    /// 읽은 것을 모은다.
+    /// Collects what it reads.
     Collect,
-    /// 읽지 않는다. 테스트가 스트림을 직접 다룬다.
+    /// Does not read. The test handles the stream directly.
     Manual,
 }
 
-/// TLS 연결 하나와 그 핸들러 쪽 상태.
+/// One TLS connection and its handler-side state.
 pub struct Link {
     pub sock: Sock,
     pub tls: Option<TlsStream>,
     pub mode: Mode,
-    /// 연결이 맺어지기를 기다리는 클라이언트 쪽의 설정과 이름.
+    /// The configuration and name of a client side waiting for its connection to be established.
     connecting: Option<(Arc<ClientConfig>, ServerName<'static>)>,
     pub established: bool,
-    /// 읽은 평문.
+    /// The plaintext read.
     pub got: Vec<u8>,
-    /// `read`가 끝(`Ok(0)`이면 `Ok`)이나 오류로 끝났으면 그 결과.
+    /// The result if `read` ended with the end (`Ok` for `Ok(0)`) or an error.
     pub end: Option<io::Result<()>>,
-    /// 연결 맺기, `start`, `on_recv`, `resume`이 돌려준 오류.
+    /// The error returned by connecting, `start`, `on_recv`, or `resume`.
     pub failed: Option<io::Error>,
-    /// 쓸 평문. 맺어진 뒤에, 그리고 `Sent`가 올 때마다 쓴다.
+    /// The plaintext to write. It is written once established, and again whenever `Sent` arrives.
     pub out: Vec<u8>,
-    /// 다 쓰면 `close_write`를 부른다.
+    /// Calls `close_write` once everything is written.
     pub close_when_drained: bool,
     closed_write: bool,
     pub write_error: Option<io::Error>,
-    /// `on_done`의 결과.
+    /// The result of `on_done`.
     pub done: Option<io::Result<()>>,
-    /// 핸드셰이크 제한 시간에 걸려 닫았다.
+    /// It was closed because the handshake timeout ran out.
     pub timed_out: bool,
-    /// 핸드셰이크 중에 온 `Sent` 완료의 수.
+    /// The number of `Sent` completions that arrived during the handshake.
     pub handshake_sends: usize,
-    /// `established_now`를 받았을 때 세션에 평문이 이미 들어 있던 횟수.
+    /// The number of times the session already held plaintext when `established_now` was received.
     pub plaintext_at_establish: usize,
-    /// 버퍼가 돌아오면 `resume`한다.
+    /// Calls `resume` when buffers come back.
     starved: bool,
 }
 
@@ -156,7 +158,7 @@ impl Link {
         self.tls.as_mut().expect("the stream exists")
     }
 
-    // 스트림 토큰으로 온 완료를 넘긴다(핸들러 규칙 1번).
+    // Passes on completions that arrived with the stream token (handler rule 1).
     fn complete(&mut self, cx: &mut Context<'_, PeerJob>, id: u64, completion: Completion) {
         if let Some((config, name)) = self.connecting.take() {
             let Completion::Done(result) = completion else {
@@ -205,7 +207,7 @@ impl Link {
             if self.tls().buffered_plaintext() > 0 {
                 self.plaintext_at_establish += 1;
             }
-            // 핸들러 규칙 2번: 맺어진 자리에서 읽고 미뤄 둔 것을 쓴다.
+            // Handler rule 2: reads right where it is established and writes what was deferred.
             self.established = true;
             self.write_out(cx);
         }
@@ -214,7 +216,7 @@ impl Link {
         }
     }
 
-    // 핸들러 규칙 3번: `WouldBlock`까지 읽고 `resume`한다.
+    // Handler rule 3: reads until `WouldBlock` and calls `resume`.
     fn pump(&mut self, cx: &mut Context<'_, PeerJob>) {
         let mut buf = vec![0; 64 * 1024];
         while self.end.is_none() && self.failed.is_none() {
@@ -247,7 +249,8 @@ impl Link {
         }
     }
 
-    /// 쓸 평문을 쓴다. 다 썼고 `close_when_drained`면 `close_write`를 부른다.
+    /// Writes the plaintext to write. Once everything is written and `close_when_drained` is set, calls
+    /// `close_write`.
     pub fn write_out(&mut self, cx: &mut Context<'_, PeerJob>) {
         let Some(tls) = self.tls.as_mut() else { return };
         if tls.is_handshaking() || self.write_error.is_some() {
@@ -282,26 +285,26 @@ impl Link {
     }
 }
 
-/// 스레드에서 돌릴 일.
+/// Work to run on the thread.
 pub struct PeerJob(pub Box<PeerWork>);
 
 pub type PeerWork = dyn for<'a> FnOnce(&mut Peer, &mut Context<'a, PeerJob>) + Send;
 
-/// TLS 연결들을 돌리는 핸들러. 받은 연결은 `server`가 있으면 TLS 서버 쪽으로 돌리고, 없으면 `accepted`에
-/// 모아 테스트가 다룬다. 연결의 열쇠는 그 스트림 토큰이다.
+/// A handler that runs TLS connections. With `server`, accepted connections run as the TLS server side; without
+/// it, they are collected in `accepted` for the test to handle. A connection's key is its stream token.
 pub struct Peer {
     pub server: Option<(Arc<ServerConfig>, Mode)>,
     pub links: HashMap<u64, Link>,
     next: u64,
     pub accepted: Vec<Sock>,
-    /// 닫기 요청의 결과. 열쇠는 그 토큰에서 [`CLOSE`]를 뺀 값이다.
+    /// The results of close requests. The key is the token minus [`CLOSE`].
     pub closed: HashMap<u64, io::Result<()>>,
-    /// 있으면 연결마다 이만큼 뒤에 울릴 핸드셰이크 제한 시간 타이머를 건다.
+    /// If set, a handshake timeout timer that fires this long later is set for each connection.
     pub handshake_timeout: Option<Duration>,
 }
 
 impl Peer {
-    /// `sock`에 TLS 서버 쪽을 얹고 시작한다. 스트림 토큰(연결의 열쇠)을 돌려준다.
+    /// Puts a TLS server side on `sock` and starts it. Returns the stream token (the connection's key).
     pub fn serve(
         &mut self,
         cx: &mut Context<'_, PeerJob>,
@@ -320,7 +323,8 @@ impl Peer {
         id
     }
 
-    /// `addr`에 연결하고, 맺어지면 TLS 클라이언트 쪽을 얹어 시작한다. 스트림 토큰을 돌려준다.
+    /// Connects to `addr` and, once established, puts a TLS client side on it and starts it. Returns the stream
+    /// token.
     pub fn dial(
         &mut self,
         cx: &mut Context<'_, PeerJob>,
@@ -339,7 +343,7 @@ impl Peer {
         id
     }
 
-    // 핸드셰이크 제한 시간 타이머를 건다.
+    // Sets the handshake timeout timer.
     fn arm(&self, cx: &mut Context<'_, PeerJob>, id: u64) {
         if let Some(timeout) = self.handshake_timeout {
             cx.set_timer_after(timeout, id as usize);
@@ -350,7 +354,8 @@ impl Peer {
         self.links.get_mut(&id).expect("a connection with this id")
     }
 
-    /// 연결의 소켓을 닫는다(스트림 토큰이 아닌 토큰으로). 결과는 `closed[&id]`에 온다.
+    /// Closes the connection's socket (with a token other than the stream token). The result arrives in
+    /// `closed[&id]`.
     pub fn close(&mut self, cx: &mut Context<'_, PeerJob>, id: u64) {
         let sock = self.link(id).sock;
         cx.close(sock, id | CLOSE);
@@ -380,7 +385,7 @@ impl Handler for Peer {
         self.link(token).complete(cx, token, completion);
     }
 
-    // 핸들러 규칙 4번: 버퍼가 돌아온 뒤 `resume`한다.
+    // Handler rule 4: calls `resume` after buffers come back.
     fn after_completions(&mut self, cx: &mut Context<'_, PeerJob>) {
         for link in self.links.values_mut() {
             if link.starved && link.tls.is_some() && cx.free_buffers() > 0 {
@@ -396,7 +401,7 @@ impl Handler for Peer {
         (job.0)(self, cx);
     }
 
-    // 핸드셰이크 제한 시간. 그때까지 맺어지지 않은 연결의 소켓을 닫는다.
+    // The handshake timeout. Closes the socket of a connection not established by then.
     fn timer(&mut self, cx: &mut Context<'_, PeerJob>, _timer: TimerId, id: usize) {
         let id = id as u64;
         let link = self.link(id);
@@ -407,12 +412,12 @@ impl Handler for Peer {
     }
 }
 
-/// 테스트가 띄운 런타임(스레드 하나, 리슨 소켓 하나). 멈추고 기다리는 데 제한 시간이 있고, 테스트가 실패해
-/// 그냥 버려질 때는 기다리지 않는다.
+/// A runtime the test started (one thread, one listening socket). Stopping and waiting have a timeout, and when it
+/// is simply dropped because the test failed, it does not wait.
 pub struct PeerRuntime(Option<Runtime<PeerJob>>);
 
 impl PeerRuntime {
-    /// 받은 연결을 `server`대로 다루는 런타임을 띄운다.
+    /// Starts a runtime that handles accepted connections according to `server`.
     pub fn start(server: Option<(Arc<ServerConfig>, Mode)>) -> PeerRuntime {
         let runtime = builder()
             .threads(1)
@@ -438,7 +443,7 @@ impl PeerRuntime {
         self.runtime().local_addrs()[0]
     }
 
-    /// 런타임 스레드에서 `f`를 돌리고 그 값을 받아 온다.
+    /// Runs `f` on the runtime thread and fetches its value.
     pub fn call<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Peer, &mut Context<'_, PeerJob>) -> R + Send + 'static,
@@ -449,7 +454,7 @@ impl PeerRuntime {
         answer.recv_timeout(TIMEOUT).unwrap()
     }
 
-    /// `done`이 참이 될 때까지 런타임 스레드에 묻는다.
+    /// Asks the runtime thread until `done` is true.
     pub fn wait(&self, what: &str, done: impl Fn(&mut Peer) -> bool + Clone + Send + 'static) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -462,19 +467,19 @@ impl PeerRuntime {
         }
     }
 
-    /// 연결 하나가 생길 때까지 기다려 그 열쇠를 돌려준다.
+    /// Waits until a connection appears and returns its key.
     pub fn first_link(&self) -> u64 {
         self.wait("a connection", |peer| !peer.links.is_empty());
         self.call(|peer, _cx| *peer.links.keys().min().unwrap())
     }
 
-    /// 받은 소켓 하나를 기다린다(`server`가 없을 때).
+    /// Waits for one accepted socket (when there is no `server`).
     pub fn accepted(&self) -> Sock {
         self.wait("an accepted socket", |peer| !peer.accepted.is_empty());
         self.call(|peer, _cx| peer.accepted[0])
     }
 
-    /// 연결의 실패를 기다려 그 오류의 종류와 TLS 오류를 돌려준다.
+    /// Waits for a connection to fail and returns the error kind and the TLS error.
     pub fn failure(&self, id: u64) -> (ErrorKind, Option<corgio::tls::rustls::Error>) {
         self.wait("the failure", move |peer| peer.link(id).failed.is_some());
         self.call(move |peer, _cx| {
@@ -483,7 +488,7 @@ impl PeerRuntime {
         })
     }
 
-    /// 런타임을 멈추고 끝나기를 기다린다.
+    /// Stops the runtime and waits for it to finish.
     pub fn stop(mut self) {
         let runtime = self.0.take().expect("the runtime is running");
         runtime.stop();
@@ -509,8 +514,8 @@ impl Drop for PeerRuntime {
     }
 }
 
-/// 블로킹 클라이언트의 핸드셰이크를 끝낸다. 이쪽 차례에 보낼 것은 모아서 한 번의 쓰기로 보낸다. 그래서
-/// 핸드셰이크 전에 써 둔 평문이 있으면 클라이언트의 마지막 핸드셰이크 메시지와 같은 세그먼트로 간다.
+/// Completes a blocking client's handshake. What this side sends on its turn is gathered and sent in one write.
+/// So plaintext written before the handshake goes in the same segment as the client's last handshake message.
 pub fn finish_handshake_in_one_write(client: &mut BlockingClient) -> io::Result<()> {
     let (conn, sock) = (&mut client.conn, &mut client.sock);
     loop {
@@ -526,19 +531,19 @@ pub fn finish_handshake_in_one_write(client: &mut BlockingClient) -> io::Result<
             return Err(ErrorKind::UnexpectedEof.into());
         }
         if let Err(error) = conn.process_new_packets() {
-            // 세션이 넣어 둔 경보를 보내고 나서 실패를 알린다.
+            // Sends the alert the session queued, then reports the failure.
             let _ = conn.write_tls(sock);
             return Err(io::Error::new(ErrorKind::InvalidData, error));
         }
     }
 }
 
-/// 루프백에서 리슨 소켓을 열고, 그 주소와 연결 하나를 받아 오는 함수를 돌려준다. 제한 시간 안에
-/// 연결이 오지 않으면 그 함수가 패닉한다. 받은 연결의 받는 버퍼는 [`SOCKET_BUFFER`]이고, 읽기와 쓰기에
-/// 제한 시간이 걸려 있다.
+/// Opens a listening socket on loopback and returns its address and a function that fetches one accepted connection.
+/// That function panics if no connection arrives within the timeout. The accepted connection's receive buffer is
+/// [`SOCKET_BUFFER`], and reads and writes have a timeout.
 pub fn blocking_listener() -> (SocketAddr, impl FnOnce() -> TcpStream + Send + 'static) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    // 수락한 연결은 리슨 소켓의 버퍼 크기를 물려받는다.
+    // An accepted connection inherits the listening socket's buffer sizes.
     SockRef::from(&listener)
         .set_recv_buffer_size(SOCKET_BUFFER)
         .unwrap();

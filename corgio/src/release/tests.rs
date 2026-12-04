@@ -1,6 +1,7 @@
-// 메모리 돌려주기의 테스트. 런타임을 띄우는 테스트는 두 길(poll, 그리고 쓸 수 있으면 io_uring)로 돈다. 시험
-// 빌드의 `KEEP_WINDOW`는 200 ms다. B-2a·b·c는 버퍼 메모리가 mmap인 Linux·macOS에서 돈다. 남은 메모리는 Linux는
-// `resident`(mincore)로, macOS는 풀 상태(메모리가 붙은 버퍼 수)로 본다. macOS의 resident는 돌려줘도 줄지 않는다.
+// Tests for releasing memory. Tests that start a runtime run on both paths (poll, and io_uring if available). In
+// test builds `KEEP_WINDOW` is 200 ms. B-2a, b, and c run on Linux and macOS, where buffer memory is mmap. The
+// memory left is checked with `resident` (mincore) on Linux and with the pool state (the number of buffers with
+// memory attached) on macOS. On macOS, resident does not drop even after release.
 
 use super::keep_bufs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -12,11 +13,12 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-// 한가한 동안 깨도 되는 횟수의 상한(두 길의 같은 테스트와 같다).
+// The upper bound on wakeups allowed while idle (the same as the same test on both paths).
 const IDLE_WAKEUPS: usize = 4;
-// 소켓 쌍이 주고받는 메시지의 바이트.
+// The bytes of the message the socket pair exchanges.
 const MESSAGE: usize = 1024;
-// 토큰: 소켓 쌍의 `at`번 쪽 받기는 `RECV + at`, 보내기는 `SEND + at`. 맺기는 `CONNECT`.
+// Tokens: for side number `at` of the socket pair, receive is `RECV + at` and send is `SEND + at`. Connect is
+// `CONNECT`.
 const RECV: u64 = 10;
 const SEND: u64 = 20;
 const CONNECT: u64 = 30;
@@ -31,17 +33,18 @@ fn keep_bufs_keeps_the_peak_plus_a_tenth_within_bounds() {
     assert_eq!(keep_bufs(8000, 8192, 256), 8192);
 }
 
-/// 검수 P3-3. 잡는 결함: 돌려주기가 실패해도 같은 버퍼로 10 ms마다 끝없이 다시 시도해 한가한 스레드가 계속 깬다
-/// (Linux `mlockall` 아래의 `MADV_DONTNEED`는 늘 `EINVAL`). 늘 실패하는 `release`를 넘기면 첫 실패로 돌려주기가
-/// 꺼진다: 시계를 원하지 않고(`deadline`이 `None`), 다시 많이 써도 창을 켜지 않고, `release`를 다시 부르지 않는다.
+/// Review P3-3. The defect it catches: even when releasing fails, it retries the same buffer every 10 ms without
+/// end, so an idle thread keeps waking up (`MADV_DONTNEED` under Linux `mlockall` is always `EINVAL`). Given a
+/// `release` that always fails, the first failure turns releasing off: it wants no clock (`deadline` is `None`),
+/// does not open a window even after heavy use again, and does not call `release` again.
 #[test]
 fn a_failed_release_turns_releasing_off_for_good() {
     use super::{FreeBufs, KEEP_WINDOW};
     use crate::buf::Sizes;
     let sizes = Sizes::new(16 << 10, 64 << 10, 64 << 20).unwrap();
     let mut free = FreeBufs::new(sizes, true);
-    // 적어도 남기는 수의 3배를 꺼냈다가 모두 돌려준다. 창이 켜진다. 첫 창은 그만큼을 남기고, 아무것도 쓰지 않은
-    // 다음 창이 끝날 때 돌려준다.
+    // Takes three times the minimum kept count and returns them all. The window opens. The first window keeps
+    // that many, and they are released when the next window, in which nothing is used, ends.
     let used = |free: &mut FreeBufs| {
         let bids: Vec<u16> = (0..3 * free.keep_min_bufs())
             .map(|_| free.pop().expect("a free buffer").0)
@@ -82,26 +85,26 @@ type Work = dyn for<'a> FnOnce(&mut Probe, &mut Context<'a, Job>) + Send;
 
 struct Job(Box<Work>);
 
-// 소켓 쌍의 한쪽. 받은 바이트를 그대로 상대에게 돌려보낸다.
+// One side of the socket pair. It sends the received bytes back to the other side as is.
 struct Side {
     sock: Sock,
-    // 보내는 중인 버퍼.
+    // The buffer that is sending.
     sending: Option<Buf>,
-    // 아직 보내지 않은 바이트.
+    // Bytes not sent yet.
     queued: Vec<u8>,
 }
 
-// 소켓 쌍(이 스레드가 맺은 쪽이 0번, 받은 쪽이 1번)이 메시지 하나를 쉬지 않고 주고받게 하는 핸들러. 스레드에서
-// 할 일은 메시지로 보낸다.
+// A handler that makes a socket pair (the side this thread connected is number 0, the accepted side is number 1)
+// exchange one message without pause. Work to do on the thread is sent as messages.
 #[derive(Default)]
 struct Probe {
     sides: Vec<Side>,
-    // 받은 완료 수.
+    // The number of completions received.
     received: usize,
 }
 
 impl Probe {
-    // `at`번 쪽이 보내는 중이 아니고 보낼 바이트가 있으면 버퍼 하나에 담아 보낸다.
+    // If side number `at` is not sending and has bytes to send, puts them in one buffer and sends it.
     fn flush(&mut self, cx: &mut Context<'_, Job>, at: usize) {
         let side = &mut self.sides[at];
         if side.sending.is_some() || side.queued.is_empty() {
@@ -169,7 +172,8 @@ impl Handler for Probe {
     }
 }
 
-// 테스트할 길. io_uring 길은 쓸 수 있을 때만 든다(`CORGIO_TEST_REQUIRE_URING=1`이면 없을 때 실패한다).
+// The paths to test. The io_uring path is included only when available (with `CORGIO_TEST_REQUIRE_URING=1`, it
+// fails when not available).
 fn paths(name: &str) -> Vec<Io> {
     #[cfg(all(target_os = "linux", feature = "uring"))]
     if crate::uring::run::tests::available(name) {
@@ -200,7 +204,7 @@ fn call<R: Send + 'static>(
     answer.recv_timeout(TIMEOUT).unwrap()
 }
 
-// 버퍼 하나의 바이트.
+// The bytes of one buffer.
 fn buffer_size(cx: &Context<'_, Job>) -> usize {
     match &cx.buffers.store {
         Store::Poll(pool) => pool.sizes().buffer,
@@ -209,7 +213,7 @@ fn buffer_size(cx: &Context<'_, Job>) -> usize {
     }
 }
 
-// (메모리가 붙은 버퍼 수, 적어도 남기는 버퍼 수).
+// (the number of buffers with memory attached, the minimum number of buffers kept).
 fn warm(cx: &Context<'_, Job>) -> (usize, usize) {
     match &cx.buffers.store {
         Store::Poll(pool) => {
@@ -224,8 +228,8 @@ fn warm(cx: &Context<'_, Job>) -> (usize, usize) {
     }
 }
 
-// 남긴 버퍼 메모리의 바이트. Linux는 실제 메모리가 붙은 바이트(mincore), macOS는 메모리가 붙은 버퍼 수에 버퍼
-// 크기를 곱한 것이다.
+// The bytes of buffer memory kept. On Linux it is the bytes with real memory attached (mincore); on macOS it is
+// the number of buffers with memory attached times the buffer size.
 #[cfg(target_os = "linux")]
 fn kept(cx: &Context<'_, Job>) -> usize {
     match &cx.buffers.store {
@@ -240,13 +244,13 @@ fn kept(cx: &Context<'_, Job>) -> usize {
     warm(cx).0 * buffer_size(cx)
 }
 
-// 쓰는 중인 버퍼의 바이트(핸들러가 쥐었거나 보내는 중이거나 io_uring 묶음에 있는 것).
+// The bytes of buffers in use (held by the handler, sending, or in an io_uring buffer ring).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn in_use(cx: &Context<'_, Job>) -> usize {
     (cx.buffer_stats_total().limit - cx.free_buffers()) * buffer_size(cx)
 }
 
-// `bytes`어치 버퍼를 꺼내 버퍼마다 모든 바이트를 쓰고 모두 돌려준다.
+// Takes `bytes` worth of buffers, writes every byte of each buffer, and returns them all.
 fn touch(cx: &mut Context<'_, Job>, bytes: usize) {
     let mut bufs = Vec::new();
     for _ in 0..bytes / buffer_size(cx) {
@@ -259,7 +263,7 @@ fn touch(cx: &mut Context<'_, Job>, bytes: usize) {
     }
 }
 
-// 이 스레드에 맺은 소켓 쌍이 메시지 하나를 쉬지 않고 주고받게 한다.
+// Makes a socket pair connected on this thread exchange one message without pause.
 fn start_exchange(runtime: &Runtime<Job>) {
     let addr = runtime.local_addrs()[0];
     call(runtime, move |probe, cx| {
@@ -276,8 +280,9 @@ fn received(runtime: &Runtime<Job>) -> usize {
     call(runtime, |probe, _cx| probe.received)
 }
 
-/// B-2a. 잡는 결함: 쓰지 않는 버퍼 메모리를 돌려주지 않는다. `KEEP_MIN`의 3배를 쓰고 돌려준 뒤 아무것도 하지
-/// 않으면 3초 안에 남긴 메모리가 `KEEP_MIN` + 쓰는 중인 버퍼 이하가 된다.
+/// B-2a. The defect it catches: unused buffer memory is not released. After using and returning three times
+/// `KEEP_MIN` and then doing nothing, the memory kept drops to at most `KEEP_MIN` + buffers in use within 3
+/// seconds.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn unused_buffer_memory_is_returned() {
@@ -306,8 +311,8 @@ fn unused_buffer_memory_is_returned() {
     }
 }
 
-/// B-2b. 잡는 결함: 바쁜 스레드는 돌려주지 않는다. B-2a와 같이 쓰고 돌려준 뒤 소켓 쌍이 1 KiB 메시지를 쉬지 않고
-/// 주고받는 동안에도 3초 안에 같은 기준 이하가 된다.
+/// B-2b. The defect it catches: a busy thread does not release. After using and returning as in B-2a, it drops
+/// to the same bound within 3 seconds even while a socket pair exchanges a 1 KiB message without pause.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_busy_thread_still_returns_unused_memory() {
@@ -340,8 +345,9 @@ fn a_busy_thread_still_returns_unused_memory() {
     }
 }
 
-/// B-2c. 잡는 결함: 최근에 쓴 만큼을 남기지 않는다. 50 ms마다 `KEEP_MIN`의 3배를 쓰고 바로 돌려주기를 2초 동안
-/// 되풀이하면, 두 번째부터는 쓰기 직전에도 그만큼이 상주한다.
+/// B-2c. The defect it catches: what was recently used is not kept. When using three times `KEEP_MIN` and
+/// returning it right away is repeated every 50 ms for 2 seconds, from the second time on that much stays
+/// resident even right before use.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn memory_in_recent_use_is_kept() {
@@ -372,8 +378,8 @@ fn memory_in_recent_use_is_kept() {
     }
 }
 
-/// B-5. 잡는 결함: 돌려줄 것이 없는데도 돌려주기 때문에 깬다. 버퍼를 거의 쓰지 않은 스레드(받기 하나)는 300 ms
-/// 동안 4번 넘게 깨지 않는다.
+/// B-5. The defect it catches: the thread wakes up to release even when there is nothing to release. A thread that
+/// has used almost no buffers (one receive) does not wake up more than 4 times in 300 ms.
 #[test]
 fn no_excess_means_no_release_wakeups() {
     use std::io::Write;
@@ -386,10 +392,11 @@ fn no_excess_means_no_release_wakeups() {
             assert!(Instant::now() < deadline, "{io:?}: nothing received");
             thread::sleep(Duration::from_millis(10));
         }
-        // 받은 바이트를 돌려보낸 것을 읽어 둔다.
+        // Reads the received byte that was sent back.
         let mut byte = [0; 1];
         std::io::Read::read_exact(&mut client, &mut byte).unwrap();
-        // 잠든 스레드가 깬 횟수. 먼저 잠들 시간을 준다. 물음 때문에 스레드는 한 번 깬다.
+        // The number of times the sleeping thread woke up. It first gives the thread time to fall asleep. The
+        // query itself wakes the thread once.
         let wakeups = || {
             thread::sleep(Duration::from_millis(50));
             call(&runtime, move |_probe, cx| match io {
@@ -406,9 +413,9 @@ fn no_excess_means_no_release_wakeups() {
     }
 }
 
-// 이 프로세스의 메모리. Linux는 `/proc/self/status`의 `VmRSS`, macOS는 `ps -o rss=`와 phys_footprint(Activity
-// Monitor가 보여 주는 메모리, 돌려주기는 이것만 줄인다), Windows는 `Get-Process`의 `WorkingSet64`·
-// `PrivateMemorySize64`다.
+// This process's memory. On Linux it is `VmRSS` in `/proc/self/status`; on macOS, `ps -o rss=` and
+// phys_footprint (the memory Activity Monitor shows; releasing lowers only this); on Windows, `WorkingSet64` and
+// `PrivateMemorySize64` from `Get-Process`.
 #[cfg(target_os = "linux")]
 fn process_memory() -> String {
     std::fs::read_to_string("/proc/self/status")
@@ -449,7 +456,7 @@ fn process_memory() -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
-// 메모리가 붙은 버퍼가 적어도 남기는 수까지 줄 때까지 기다리고, 걸린 시간을 준다.
+// Waits until the buffers with memory attached drop to the minimum kept count, and returns the time it took.
 fn wait_until_returned(runtime: &Runtime<Job>) -> Duration {
     let started = Instant::now();
     loop {
@@ -462,9 +469,10 @@ fn wait_until_returned(runtime: &Runtime<Job>) -> Duration {
     }
 }
 
-/// 메모리 확인 프로그램: 버퍼를 64 MiB어치 꺼내 바이트를 쓰고 모두 돌려준 뒤, 한가할 때와 소켓 쌍이 쉬지 않고
-/// 주고받을 때 각각 돌려주기가 끝나기를 기다리며 시작·최고·돌려준 뒤의 프로세스 메모리를 찍는다.
-/// `cargo test -p corgio --lib buffer_memory_is_returned_when_idle -- --ignored --nocapture`로 돌린다.
+/// A memory check program: takes 64 MiB worth of buffers, writes their bytes, and returns them all; then, both
+/// while idle and while a socket pair exchanges without pause, it waits for releasing to finish and prints the
+/// process memory at start, at peak, and after release.
+/// Run it with `cargo test -p corgio --lib buffer_memory_is_returned_when_idle -- --ignored --nocapture`.
 #[test]
 #[ignore]
 fn buffer_memory_is_returned_when_idle() {

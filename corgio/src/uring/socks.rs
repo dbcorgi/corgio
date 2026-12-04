@@ -1,28 +1,35 @@
-//! io_uring 길의 소켓 표: 런타임이 가진 소켓, 링에 넣은 요청의 표, 런타임이 그 자리에서 끝내는 완료의 줄,
-//! 받기 방식, 닫기 기록.
+//! The socket table of the io_uring path: the sockets the runtime owns, the table of requests put in the ring,
+//! the queue of completions the runtime finishes on the spot, receive modes, and closing records.
 //!
-//! **요청 표.** 링에 넣는 요청마다 요청 표(`ops`)에 한 칸을 만들고, 그 번호(자리 번호와 세대)를 `user_data`로
-//! 싣는다. 완료가 오면 그 번호로 요청을 찾는다. 요청이 끝나면(`more`가 없는 완료) 칸을 비우고 세대를 올리므로,
-//! 닫은 소켓의 늦은 완료가 같은 자리를 다시 쓴 새 요청에 붙지 않는다. multishot 요청(accept, 연속 받기)은
-//! 마지막 완료가 올 때까지 칸을 지킨다.
+//! **Request table.** Each request put in the ring gets a slot in the request table (`ops`), and its number (slot
+//! number and generation) is carried as `user_data`. When a completion comes, the request is found by that
+//! number. When a request ends (a completion without `more`), its slot is emptied and the generation goes up, so
+//! a late completion of a closed socket does not attach to a new request that reuses the same slot. A multishot
+//! request (accept, continuous receive) keeps its slot until its last completion comes.
 //!
-//! **그 자리에서 끝내는 완료.** 죽은 `Sock`으로 한 요청, 걸린 받기가 없는 `cancel_recv`, 아직 걸지 않은 받기의
-//! `cancel_recv`, 그 자리에서 실패한 `connect`는 커널에 갈 요청이 없다. 런타임은 그 완료를 줄(`local`)에 넣고
-//! `NOP` 요청 하나를 링에 건다. `NOP`의 완료가 오면 줄의 완료를 넣은 순서대로 전한다. `request_turn`도 같은
-//! `NOP`을 건다. 그래서 완료는 늘 요청 메서드가 돌아간 뒤에 전해지고, 기다리기는 따로 바쁨 표시를 보지 않는다.
+//! **Completions finished on the spot.** A request made with a dead `Sock`, a `cancel_recv` with no armed
+//! receive, a `cancel_recv` of a receive not yet armed, and a `connect` that failed on the spot have no request
+//! to send to the kernel. The runtime puts such a completion in a queue (`local`) and puts one `NOP` request in
+//! the ring. When the `NOP`'s completion comes, the queued completions are delivered in the order they were
+//! put in. `request_turn` puts the same `NOP`. So a completion is always delivered after the request method
+//! returns, and waiting does not look at a separate busy flag.
 //!
-//! **받기.** 그룹마다 받기 묶음(bgid, `rings`)이 하나 있고, 소켓의 받기는 늘 자기 그룹의 묶음으로 건다. 연속
-//! 받기는 multishot `RecvMulti`, 한 번 받기는 버퍼를 골라 받는 `Recv` 하나다. 묶음에는 공용 풀의 버퍼를 바퀴
-//! 끝에 쓸 만큼만 넣는다([`Socks::fill_round`]). 받는 양은 그 채우기로 정해진다: 흐름 있는 그룹이 하나 이하이면
-//! 지난 바퀴에 쓴 만큼, 둘 이상이면 바퀴당 버퍼 `R / 버퍼 크기`개를 몫대로 나눈다. 묶음이 비어 받기가 `ENOBUFS`로
-//! 끝나면 핸들러에 보이지 않고, 채운 뒤 다시 건다(데이터는 소켓에 남는다). 공용 풀까지 바닥나 채우지 못했을
-//! 때만 `ENOBUFS`로 끝낸다. 방식이 바뀌어도 걸린 받기는 그대로다. 흐름은 poll 길과 같이 받기를 켜고 끄는
-//! 곳(`recv`와 `take_recv`)에서만 더하고 뺀다.
+//! **Receiving.** Each group has one receive buffer ring (bgid, `rings`), and a socket's receive is always armed
+//! on its own group's buffer ring. Continuous receive is a multishot `RecvMulti`, and one-shot receive is a
+//! single `Recv` that selects a buffer. At the end of a round, only as many buffers from the shared pool as will
+//! be used are put in a buffer ring ([`Socks::fill_round`]). That fill decides how much is received: with at
+//! most one group with flow, as much as was used in the last round; with two or more, `R / buffer size` buffers
+//! per round split by share. When a receive ends with `ENOBUFS` because the buffer ring is empty, the handler
+//! does not see it, and the receive is re-armed after the fill (the data stays in the socket). It ends with
+//! `ENOBUFS` only when even the shared pool is exhausted and the ring cannot be filled. An armed receive stays as
+//! it is when the mode changes. As on the poll path, flows are added and removed only where receiving is turned
+//! on and off (`recv` and `take_recv`).
 //!
-//! **닫기.** `close`는 표에서 소켓을 빼고(번호가 죽는다), 그 소켓의 걸린 요청에 닫기 기록을 달고, 소켓의 요청을
-//! 모두 취소하는 `AsyncCancel2`와 fd를 닫는 `Close`를 링에 넣는다. fd를 닫는 곳은 이 `Close` 하나뿐이다. 걸린
-//! 요청의 마지막 완료는 평소대로 전하고, 그 모두와 취소·닫기의 완료가 오면 `Done`을 전한다. 그래서 `Done`은
-//! 언제나 그 소켓의 마지막 완료다.
+//! **Closing.** `close` removes the socket from the table (its number dies), attaches a closing record to the
+//! socket's pending requests, and puts in the ring an `AsyncCancel2` that cancels all of the socket's requests
+//! and a `Close` that closes the fd. This `Close` is the only place that closes the fd. The last completions of
+//! the pending requests are delivered as usual, and when all of them and the completions of the cancel and the
+//! close have come, `Done` is delivered. So `Done` is always the socket's last completion.
 
 use super::pool::Pool;
 use super::ring::Ring;
@@ -44,37 +51,38 @@ use std::ptr;
 use std::rc::Rc;
 use std::time::Duration;
 
-/// 핸들러에 전할 완료 하나.
+/// One completion to deliver to the handler.
 pub(crate) struct Finished {
     pub(crate) token: u64,
     pub(crate) completion: Completion,
 }
 
-/// 완료 큐에서 하나를 거둔 결과 가운데 루프가 할 일.
+/// What the loop has to do as a result of taking one entry from the completion queue.
 pub(crate) enum Reaped {
-    /// 루프가 할 일은 없다(전할 완료가 있으면 [`Socks::pop_ready`]로 나온다).
+    /// The loop has nothing to do (a completion to deliver, if any, comes out of [`Socks::pop_ready`]).
     Nothing,
-    /// 리슨 소켓 `at`의 accept 완료. `result`는 새 fd이거나 음의 errno이고, `more`가 거짓이면 multishot이 끝났다.
+    /// An accept completion of listening socket `at`. `result` is the new fd or a negative errno, and if `more`
+    /// is false, the multishot has ended.
     Accept { at: usize, result: i32, more: bool },
-    /// eventfd가 읽혔다. 메시지 큐를 볼 차례다.
+    /// The eventfd was read. It is time to look at the message queue.
     Mail,
-    /// `request_turn`의 차례가 왔다.
+    /// The turn requested by `request_turn` has come.
     Turn,
 }
 
-// 받기 요청 하나. 값이 모두 복사되므로 multishot 완료에서 칸을 지킨 채 읽는다.
+// One receive request. All its values are copied, so a multishot completion reads it while keeping the slot.
 #[derive(Clone, Copy)]
 struct RecvOp {
     sock: Sock,
     token: u64,
-    // 받기를 건 묶음.
+    // The buffer ring the receive is armed on.
     bgid: u16,
-    // 사용자가 `cancel_recv`로 취소했다. 받기가 끝나면 그 뒤에 이 토큰의 `Done(Ok)`를 전한다.
+    // The user cancelled it with `cancel_recv`. After the receive ends, `Done(Ok)` of this token is delivered.
     cancel_done: Option<u64>,
     closing: Option<Key>,
 }
 
-// 링에 넣은 요청 하나.
+// One request put in the ring.
 enum Op {
     Accept {
         at: usize,
@@ -88,7 +96,7 @@ enum Op {
         bid: u16,
         closing: Option<Key>,
     },
-    // 주소는 이 요청이 끝날 때까지 산다(커널은 제출 때 읽는다).
+    // The address lives until this request ends (the kernel reads it at submission).
     Connect {
         sock: Sock,
         token: u64,
@@ -100,7 +108,7 @@ enum Op {
         token: u64,
         closing: Option<Key>,
     },
-    // 사용자의 `cancel_recv`. 결과는 받기 쪽(`RecvOp::cancel_done`)이 전한다.
+    // The user's `cancel_recv`. The receive side (`RecvOp::cancel_done`) delivers the result.
     CancelRecv,
     CancelAll {
         closing: Key,
@@ -111,7 +119,7 @@ enum Op {
 }
 
 impl Op {
-    // 닫는 소켓의 걸린 요청에 닫기 기록을 단다.
+    // Attaches a closing record to the pending requests of a socket being closed.
     fn set_closing(&mut self, key: Key) {
         match self {
             Op::Recv(RecvOp { closing, .. })
@@ -125,13 +133,15 @@ impl Op {
 
 struct RecvState {
     token: u64,
-    // 버퍼 하나를 받으면 끝나는 받기인가.
+    // Whether the receive ends after receiving one buffer.
     once: bool,
-    // 링에 건 받기 요청. `None`이면 걸려 있지 않다(묶음이 비어 채우기를 기다린다).
+    // The receive request armed in the ring. `None` means it is not armed (the buffer ring is empty and it waits
+    // for a fill).
     op: Option<Key>,
-    // `cancel_recv`로 취소를 넣었고 그 요청의 마지막 완료를 기다린다.
+    // A cancel was put in with `cancel_recv`, and it waits for that request's last completion.
     canceling: bool,
-    // 취소를 기다리는 동안 다시 건 받기(토큰, 한 번 받기인가). 옛 받기의 마지막 완료 뒤에 건다.
+    // A receive re-armed while waiting for the cancel (token, whether it is one-shot). It is armed after the old
+    // receive's last completion.
     next: Option<(u64, bool)>,
 }
 
@@ -145,7 +155,8 @@ struct Entry {
 }
 
 impl Entry {
-    // 걸린 받기를 끈다. 받기를 끄는 곳은 여기뿐이고(닫기는 따로), 걸려 있었으면 그 그룹의 흐름을 뺀다.
+    // Turns off the armed receive. This is the only place that turns receiving off (closing is separate), and if
+    // a receive was armed, it removes the group's flow.
     fn take_recv(&mut self, flows: &mut Flows<u16>) -> Option<RecvState> {
         let recv = self.recv.take()?;
         flows.end(self.group);
@@ -153,50 +164,55 @@ impl Entry {
     }
 }
 
-// 닫는 소켓 하나의 기록.
+// The record of one socket being closed.
 struct Closing {
     token: u64,
-    // 아직 오지 않은 완료 수: 걸린 요청의 마지막 완료, 취소 요청, 닫기 요청.
+    // The number of completions not yet come: the last completions of pending requests, the cancel request, and
+    // the close request.
     left: usize,
-    // 걸린 요청의 마지막 완료와 그 차례(받기, 보내기, 맺기, 쓰기 닫기). 다 오면 이 차례로 전하고 `Done`을
-    // 전한다. 커널이 취소를 끝내는 순서는 정해져 있지 않으므로, poll 길과 같은 차례로 맞춘다.
+    // The last completions of pending requests and their order (receive, send, connect, write shutdown). When
+    // all have come, they are delivered in this order and then `Done` is delivered. The order in which the kernel
+    // finishes cancels is not fixed, so they are put in the same order as on the poll path.
     held: Vec<(u8, Finished)>,
-    // 닫기 요청의 결과.
+    // The result of the close request.
     result: io::Result<()>,
 }
 
-// 닫는 소켓의 완료를 전하는 차례.
+// The order in which the completions of a socket being closed are delivered.
 const RECV_RANK: u8 = 0;
-// `cancel_recv`를 기다리는 동안 다시 건 받기. 옛 받기의 끝 뒤에 온다.
+// A receive re-armed while waiting for `cancel_recv`. It comes after the old receive ends.
 const RECV_NEXT_RANK: u8 = 1;
 const SEND_RANK: u8 = 2;
 const CONNECT_RANK: u8 = 3;
 const SHUTDOWN_RANK: u8 = 4;
 
 pub(crate) struct Socks {
-    // 첫 필드라 먼저 버려진다: 걸린 요청을 모두 끝낸 뒤에 요청 표(connect 주소)와 소켓 표(열린 fd)가 버려진다.
+    // The first field, so it is dropped first: the request table (connect addresses) and the socket table (open
+    // fds) are dropped after all pending requests have ended.
     ring: Ring,
     ops: Slab<Op>,
     table: Slab<Entry>,
     closings: Slab<Closing>,
     pool: Rc<Pool>,
     flows: Flows<u16>,
-    // 그 자리에서 끝낸 완료. `NOP`의 완료가 오면 `ready`로 옮긴다.
+    // Completions finished on the spot. They move to `ready` when the `NOP`'s completion comes.
     local: VecDeque<Finished>,
-    // 루프가 핸들러에 전할 완료.
+    // Completions the loop delivers to the handler.
     ready: VecDeque<Finished>,
-    // `NOP`이 걸려 있다.
+    // A `NOP` is pending.
     nop: bool,
-    // `request_turn`이 있었다.
+    // `request_turn` was called.
     turn: bool,
-    // 읽기를 걸어 둔 eventfd. 읽기가 끝날 때마다 다시 건다.
+    // The eventfd with a read armed on it. The read is re-armed each time it ends.
     eventfd: RawFd,
-    // 채우기가 쓰는 묶음 줄. 바퀴마다 할당하지 않도록 비워 두고 다시 쓴다.
+    // The list of buffer rings the fill uses. It is emptied and reused so that it is not allocated every round.
     filling: Vec<u16>,
-    // 몫 모드 채우기가 쓰는 묶음마다의 목표와, 예산이 다해 남은 묶음. `filling`처럼 비워 두고 다시 쓴다.
+    // The per-buffer-ring targets used by the share mode fill, and the buffer rings left when the budget runs
+    // out. Like `filling`, they are emptied and reused.
     wanted: Vec<(u16, usize)>,
     left: Vec<u16>,
-    // 한도에 걸린 뒤 버퍼가 돌아온 그룹. 바퀴 끝 채우기 처음에 그 묶음을 채울 줄에 넣는다.
+    // Groups whose buffers came back after they were at the limit. At the start of the end-of-round fill, their
+    // buffer rings are put in the fill queue.
     returned: Vec<Group>,
 }
 
@@ -237,19 +253,19 @@ impl Socks {
         self.ring.enters()
     }
 
-    /// 쌓인 요청을 제출하고 기다린다([`Ring::enter`]).
+    /// Submits the queued requests and waits ([`Ring::enter`]).
     pub(crate) fn enter(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.ring.enter(timeout)
     }
 
-    // 요청을 표에 넣고 그 번호를 `user_data`로 실어 링에 넣는다.
+    // Puts the request in the table and puts it in the ring with its number as `user_data`.
     fn submit(&mut self, op: Op, entry: squeue::Entry) -> Key {
         let key = self.ops.insert(op);
         self.ring.push(entry.user_data(key.as_usize() as u64));
         key
     }
 
-    // 그 자리에서 끝낸 완료를 줄에 넣고, `NOP`이 걸려 있지 않으면 건다.
+    // Queues a completion finished on the spot, and puts a `NOP` if none is pending.
     fn finish_local(&mut self, token: u64, completion: Completion) {
         self.local.push_back(Finished { token, completion });
         self.arm_nop();
@@ -267,7 +283,7 @@ impl Socks {
         self.arm_nop();
     }
 
-    /// eventfd에 8바이트 읽기를 건다. 다른 스레드가 깨우면 완료가 온다.
+    /// Arms an 8-byte read on the eventfd. A completion comes when another thread wakes this one.
     pub(crate) fn arm_eventfd(&mut self, eventfd: RawFd) {
         self.eventfd = eventfd;
         let buf = self.ring.wake_buf();
@@ -275,7 +291,7 @@ impl Socks {
         self.submit(Op::EventFd, entry);
     }
 
-    /// 리슨 소켓 `at`에 multishot accept를 건다. 받은 연결은 논블로킹이고 `CLOEXEC`이다.
+    /// Arms a multishot accept on listening socket `at`. Accepted connections are nonblocking and `CLOEXEC`.
     pub(crate) fn accept(&mut self, at: usize, listener: RawFd) {
         let entry = opcode::AcceptMulti::new(Fd(listener))
             .flags(libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK)
@@ -283,12 +299,13 @@ impl Socks {
         self.submit(Op::Accept { at }, entry);
     }
 
-    /// 전할 완료를 하나 꺼낸다.
+    /// Takes out one completion to deliver.
     pub(crate) fn pop_ready(&mut self) -> Option<Finished> {
         self.ready.pop_front()
     }
 
-    // 닫기 기록의 남은 수를 하나 줄인다. 다 왔으면 쥔 완료를 차례대로, 그 뒤에 `Done`을 전할 줄에 넣는다.
+    // Decrements the remaining count of a closing record. When everything has come, it puts the held completions
+    // in order, then `Done`, into the delivery queue.
     fn close_step(&mut self, key: Key) {
         let closing = self.closings.get_mut(key).expect("live closing record");
         closing.left -= 1;
@@ -296,7 +313,8 @@ impl Socks {
             return;
         }
         let mut closing = self.closings.remove(key).expect("live closing record");
-        // 같은 차례 안에서는 넣은 순서를 지킨다(받기의 끝 다음에 그 받기를 취소한 요청의 `Done`).
+        // Within the same position in the order, the insertion order is kept (the end of a receive, then the
+        // `Done` of the request that cancelled it).
         closing.held.sort_by_key(|(rank, _)| *rank);
         self.ready
             .extend(closing.held.into_iter().map(|(_, finished)| finished));
@@ -307,8 +325,8 @@ impl Socks {
         self.ready.push_back(Finished { token, completion });
     }
 
-    // 닫는 소켓의 요청이 낸 마지막 완료(`closing`이 있으면). 닫기 기록이 쥐었다가 차례대로 전한다. 아니면
-    // 곧바로 전할 줄에 넣는다.
+    // The last completion of a request of a socket being closed (if `closing` is set). The closing record holds
+    // it and delivers it in order. Otherwise it goes straight into the delivery queue.
     fn finish(&mut self, closing: Option<Key>, rank: u8, token: u64, completion: Completion) {
         let Some(key) = closing else {
             return self.ready(token, completion);
@@ -318,9 +336,10 @@ impl Socks {
         self.close_step(key);
     }
 
-    /// 완료 큐에서 완료 하나를 거둬 처리한다. 큐가 비었으면 `None`이다. 핸들러에 전할 완료는
-    /// [`pop_ready`](Socks::pop_ready)로 나온다. `budget`은 이번 바퀴에 더 전할 수 있는 완료 수다(`NOP`이
-    /// 그 자리에서 끝낸 완료를 옮기는 상한).
+    /// Takes one completion from the completion queue and handles it. `None` if the queue is empty. Completions
+    /// to deliver to the handler come out of [`pop_ready`](Socks::pop_ready). `budget` is the number of
+    /// completions that can still be delivered in this round (the cap on how many completions finished on the
+    /// spot a `NOP` moves).
     pub(crate) fn reap(&mut self, budget: usize) -> Option<Reaped> {
         let entry = self.ring.next()?;
         let (result, flags) = (entry.result(), entry.flags());
@@ -333,7 +352,7 @@ impl Socks {
             return Some(Reaped::Nothing);
         };
         if more {
-            // multishot 요청은 칸을 지킨다.
+            // A multishot request keeps its slot.
             return Some(match op {
                 Op::Accept { at } => Reaped::Accept {
                     at: *at,
@@ -366,7 +385,8 @@ impl Socks {
                 bid,
                 closing,
             } => {
-                // 「보내는 중」을 끈 바로 뒤에 `Sent`를 전한다(루프가 곧바로 `pop_ready`로 꺼낸다).
+                // Delivers `Sent` right after turning off "sending" (the loop takes it out right away with
+                // `pop_ready`).
                 self.pool.end_send(bid);
                 if closing.is_none() {
                     self.table.get_mut(sock.key()).expect("live socket").send = None;
@@ -389,7 +409,7 @@ impl Socks {
                 if closing.is_none() {
                     let entry = self.table.get_mut(sock.key()).expect("live socket");
                     entry.connect = None;
-                    // 맺어진 뒤에 `TCP_NODELAY`를 켠다(poll 길과 같다).
+                    // Turns on `TCP_NODELAY` after connecting (the same as on the poll path).
                     connected = connected.and_then(|()| entry.stream.set_nodelay(true));
                 }
                 self.finish(closing, CONNECT_RANK, token, Completion::Done(connected));
@@ -428,7 +448,8 @@ impl Socks {
         })
     }
 
-    // `NOP`의 완료: 그 자리에서 끝낸 완료를 상한까지 전할 줄로 옮기고, 남으면 `NOP`을 다시 건다.
+    // The `NOP`'s completion: moves completions finished on the spot into the delivery queue up to the cap, and
+    // puts the `NOP` again if any remain.
     fn on_nop(&mut self, budget: usize) -> Reaped {
         self.nop = false;
         for _ in 0..budget.max(1) {
@@ -447,9 +468,9 @@ impl Socks {
         }
     }
 
-    // 묶음 `bgid`의 받기 완료가 실어 온 버퍼 `bid`의 `len`바이트 조각을 호출자 몫으로 넘기고 그 조각의 시작을
-    // 돌려준다. `more`는 완료의 `IORING_CQE_F_BUF_MORE`다. 묶음의 셈(`inring`, `used`)은 커널이 그 버퍼를 다 썼을
-    // 때만 고친다.
+    // Hands the `len`-byte piece of buffer `bid`, carried by a receive completion of buffer ring `bgid`, to the
+    // caller and returns the start of that piece. `more` is the completion's `IORING_CQE_F_BUF_MORE`. The buffer
+    // ring's counts (`inring`, `used`) are updated only when the kernel has used up that buffer.
     fn consume(&mut self, bgid: u16, bid: u16, len: usize, more: bool) -> usize {
         let rings = &mut self.ring.rings;
         let ring = rings.get_mut(bgid);
@@ -473,9 +494,10 @@ impl Socks {
         piece.start
     }
 
-    // 묶음 `bgid`로 걸린 받기 요청 하나가 끝났다. 그 묶음의 그룹이 없어졌고 마지막 받기였으면 해제한다. 그룹이
-    // 살아 있고 마지막 받기였으면 바퀴 끝에 남은 버퍼를 거두도록 채울 줄에 넣는다(`fill_round`. INC에서 부분 사용
-    // 중인 버퍼만 남았으면 거두지 않는다).
+    // One receive request armed on buffer ring `bgid` has ended. If the buffer ring's group is gone and this was
+    // the last receive, the buffer ring is freed. If the group is alive and this was the last receive, the buffer
+    // ring is put in the fill queue so that the remaining buffers are withdrawn at the end of the round
+    // (`fill_round`; if only buffers partly used under INC remain, they are not withdrawn).
     fn disarm(&mut self, bgid: u16) {
         let ring = self.ring.rings.get_mut(bgid);
         ring.armed -= 1;
@@ -488,9 +510,10 @@ impl Socks {
         }
     }
 
-    // 받기의 완료. `buf_more`는 `IORING_CQE_F_BUF_MORE`, `last`면 그 요청의 마지막 완료다. multishot 받기가 완료
-    // 큐가 차서 끝나면 커널은 데이터가 실린 마지막 완료를 `IORING_CQE_F_MORE` 없이 보낸다(커널 6.12 `net.c`
-    // 854-888). 그 데이터는 평소대로 전하고 받기를 다시 건다(아래 「연속 받기의 요청 하나가 끝났다」).
+    // A receive completion. `buf_more` is `IORING_CQE_F_BUF_MORE`, and `last` means the request's last
+    // completion. When a multishot receive ends because the completion queue is full, the kernel sends the last
+    // completion carrying data without `IORING_CQE_F_MORE` (kernel 6.12 `net.c` 854-888). That data is delivered
+    // as usual and the receive is re-armed (below, "One request of a continuous receive has ended").
     fn on_recv(
         &mut self,
         key: Key,
@@ -504,7 +527,7 @@ impl Socks {
             (len, Some(bid)) if len > 0 => {
                 let start = self.consume(recv.bgid, bid, len as usize, buf_more);
                 let end = start + len as usize;
-                // INC 조각은 더 채울 수 없다(뒤 조각을 커널이 쓴다).
+                // An INC piece cannot be filled further (the kernel writes the following piece).
                 let cap = if self.ring.rings.inc() {
                     end
                 } else {
@@ -513,7 +536,7 @@ impl Socks {
                 Ok(Some(Buf::piece(bid, start, end, cap)))
             }
             (result, bid) => {
-                // 데이터 없이 버퍼가 실려 오면 곧바로 돌려준다.
+                // A buffer that comes without data is returned right away.
                 if let Some(bid) = bid {
                     self.consume(recv.bgid, bid, 0, buf_more);
                     self.pool.give(bid);
@@ -528,8 +551,9 @@ impl Socks {
         if last {
             self.disarm(recv.bgid);
         }
-        // 닫는 소켓: 번호는 이미 죽었으므로 받은 데이터는 전하지 않고 버퍼를 돌려준다. 받기는 poll 길과 같이
-        // `ECANCELED`로 끝난다(취소가 닿기 전에 EOF나 오류로 끝났으면 그 결과). 받기를 다시 걸지 않는다.
+        // A socket being closed: its number is already dead, so the received data is not delivered and the buffer
+        // is returned. As on the poll path, the receive ends with `ECANCELED` (or with EOF or an error if it ended
+        // that way before the cancel arrived). The receive is not re-armed.
         if let Some(closing) = recv.closing {
             let received = match received {
                 Ok(Some(buf)) => {
@@ -566,11 +590,12 @@ impl Socks {
         let entry = self.table.get_mut(recv.sock.key()).expect("live socket");
         let state = entry.recv.as_mut().expect("pending receive");
         debug_assert_eq!(state.op, Some(key));
-        // `cancel_recv`로 취소한 받기의 마지막 완료: 데이터가 실려 왔으면 먼저 전하고(취소 전에 받은 것), 받기는
-        // poll 길과 같이 `ECANCELED`로 끝낸다. 다만 취소가 닿기 전에 소켓 오류로 끝났으면 그 오류로 끝낸다. 소켓
-        // 오류는 한 번 읽으면 지워지므로(커널 `sock_error`) 다시 건 받기는 그것을 다시 보지 못하고 EOF를 본다. EOF와
-        // 묶음이 비어 끝난 것(`ENOBUFS`, 데이터는 소켓에 남는다)은 다시 건 받기가 다시 본다. 그동안 다시 건 받기가
-        // 있으면 이제 건다.
+        // The last completion of a receive cancelled with `cancel_recv`: if it carries data, that is delivered
+        // first (received before the cancel), and as on the poll path the receive ends with `ECANCELED`. But if it
+        // ended with a socket error before the cancel arrived, it ends with that error. A socket error is cleared
+        // once read (kernel `sock_error`), so a re-armed receive would not see it again and would see EOF. EOF and
+        // an end because the buffer ring was empty (`ENOBUFS`, the data stays in the socket) are seen again by the
+        // re-armed receive. If a receive was re-armed in the meantime, it is armed now.
         if let Some(done_token) = recv.cancel_done {
             let (received, ended) = match received {
                 Ok(Some(buf)) => (Some(buf), canceled()),
@@ -592,8 +617,10 @@ impl Socks {
             }
             return;
         }
-        // 묶음이 비어 끝났다(`ENOBUFS`). 데이터는 소켓에 남아 있다. 핸들러에 보이지 않고, 바퀴 끝에 묶음을 채운 뒤
-        // 다시 건다(`fill_round`). 공용 풀까지 바닥나 채우지 못하면 그때 `ENOBUFS`로 끝낸다.
+        // It ended because the buffer ring was empty (`ENOBUFS`). The data is still in the socket. The handler
+        // does not see this; the receive is re-armed after the buffer ring is filled at the end of the round
+        // (`fill_round`). Only if even the shared pool is exhausted and the ring cannot be filled does it end
+        // with `ENOBUFS`.
         if result == -libc::ENOBUFS {
             state.op = None;
             let rings = &mut self.ring.rings;
@@ -604,7 +631,7 @@ impl Socks {
             return;
         }
         if !state.once && matches!(received, Ok(Some(_))) {
-            // 연속 받기의 요청 하나가 끝났다(커널이 multishot을 끝냈다). 받기는 이어진다.
+            // One request of a continuous receive has ended (the kernel ended the multishot). Receiving continues.
             state.op = None;
             self.ready(recv.token, Completion::Recv(received, true));
             return self.arm_recv(recv.sock);
@@ -613,9 +640,10 @@ impl Socks {
         self.ready(recv.token, Completion::Recv(received, false));
     }
 
-    // 받기가 켜졌고 요청이 걸리지 않은 소켓에 그 그룹 묶음으로 받기를 건다: 연속 받기는 multishot, 한 번 받기는
-    // 버퍼 하나를 받는 `Recv`다. 묶음이 비었으면 빈 묶음으로 걸지 않고(곧바로 `ENOBUFS`로 끝난다) 바퀴 끝의
-    // 채우기를 기다린다.
+    // Arms a receive on the group's buffer ring for a socket with receiving on and no request armed: continuous
+    // receive is multishot, and one-shot receive is a `Recv` that receives one buffer. If the buffer ring is
+    // empty, it does not arm on the empty ring (that would end with `ENOBUFS` right away) and waits for the fill
+    // at the end of the round.
     fn arm_recv(&mut self, sock: Sock) {
         let entry = self.table.get(sock.key()).expect("live socket");
         let recv = entry.recv.as_ref().expect("pending receive");
@@ -633,7 +661,8 @@ impl Socks {
         entry.recv.as_mut().expect("pending receive").op = Some(op);
     }
 
-    // 묶음 `bgid`로 받기 요청을 넣는다. `multishot`이면 `RecvMulti`, 아니면 버퍼 하나를 받는 `Recv`다.
+    // Puts a receive request on buffer ring `bgid`. `RecvMulti` if `multishot`, otherwise a `Recv` that receives
+    // one buffer.
     fn recv_request(
         &mut self,
         sock: Sock,
@@ -660,21 +689,27 @@ impl Socks {
         self.submit(Op::Recv(op), entry)
     }
 
-    /// 바퀴 끝의 채우기. 이번 바퀴에 버퍼를 쓴 묶음과 다시 걸기를 기다리는 묶음에 공용 풀의 버퍼를 넣고, 버퍼가
-    /// 생긴 묶음의 기다리던 받기를 다시 건다.
+    /// The fill at the end of a round. Puts buffers from the shared pool into the buffer rings that used buffers
+    /// in this round and the buffer rings waiting for re-arming, and re-arms the waiting receives of buffer rings
+    /// that got buffers.
     ///
-    /// - 흐름 있는 그룹이 하나 이하: 묶음마다 목표(`GroupRing::target`)까지 채운다. 몫과 시계를 보지 않는다.
-    /// - 둘 이상: 받기만 걸리고 쓴 것이 없는 묶음에 대기용 1개를 넣고(매기지 않는다), 그다음 바퀴 예산
-    ///   `R / 버퍼 크기`개를 몫대로 하나씩 나눈다. 채운 버퍼 하나마다 버퍼 크기를 그 그룹에 매긴다. 예산이 모자라 남은 다시
-    ///   걸기는 다음 바퀴에 보고, 그 묶음은 다음 바퀴에 대기용을 받지 않는다(`GroupRing::short`). 그룹의 몫 앞섬은
-    ///   바퀴를 넘어 이어진다(`Flows::drain`).
-    /// - 공용 풀이 바닥나 버퍼를 하나도 못 받은 묶음의 기다리던 받기는 `ENOBUFS`로 끝낸다.
-    /// - 걸린 받기가 없고 다시 걸기를 기다리는 받기도 없는 묶음은 채우지 않고, 조각을 넘기지 않은 버퍼가 남았으면
-    ///   빈 줄로 거둔다. INC에서 부분 사용 중인 버퍼만 남은 묶음은 거두지 않고 둔다(다음 받기가 이어 쓴다). 거둔
-    ///   묶음을 다시 등록하지 못하면 그 오류를 돌려준다.
+    /// - At most one group with flow: fills each buffer ring up to its target (`GroupRing::target`). It does not
+    ///   look at shares or the clock.
+    /// - Two or more: puts 1 standby buffer in each buffer ring that has a receive armed but used nothing (not
+    ///   charged), then splits the round budget of `R / buffer size` buffers by share, one at a time. Each buffer
+    ///   filled charges the buffer size to its group. Re-arms left over because the budget ran short are handled
+    ///   in the next round, and that buffer ring gets no standby buffer in the next round (`GroupRing::short`). A
+    ///   group's lead in shares carries over across rounds (`Flows::drain`).
+    /// - The waiting receives of a buffer ring that got no buffer because the shared pool was exhausted end with
+    ///   `ENOBUFS`.
+    /// - A buffer ring with no armed receive and no receive waiting for re-arming is not filled, and if buffers
+    ///   with no piece handed out remain, they are withdrawn to the free list. A buffer ring with only buffers
+    ///   partly used under INC is left as it is (the next receive continues using them). If a withdrawn buffer
+    ///   ring cannot be registered again, that error is returned.
     pub(crate) fn fill_round(&mut self) -> io::Result<()> {
         let mut bgids = std::mem::take(&mut self.filling);
-        // 한도에 걸린 뒤 버퍼가 돌아왔거나 한도가 올라간 그룹의 묶음을 다시 본다.
+        // Looks again at the buffer rings of groups whose buffers came back after they were at the limit, or whose
+        // limit went up.
         {
             let mut groups = self.pool.groups();
             if self.flows.take_limit_rose() {
@@ -721,8 +756,9 @@ impl Socks {
                 let ring = self.ring.rings.get(bgid);
                 let target = ring.target().min(RING_ENTRIES as usize);
                 let allowed = target.min(ring.inring + room);
-                // 대기용: 받기만 걸리고 지난 바퀴에 쓴 것이 없는 묶음. 예산 밖이고 매기지 않는다. 지난 바퀴 예산이
-                // 다해 못 채운 묶음은 한가한 것이 아니므로 뺀다. 그룹 한도 안에서만 넣는다.
+                // Standby buffer: for a buffer ring with a receive armed that used nothing in the last round. It
+                // is outside the budget and not charged. A buffer ring left unfilled because the last round's
+                // budget ran out is not idle, so it is excluded. It is put in only within the group's limit.
                 let idle = ring.used == 0 && !ring.dry && !ring.short && ring.inring == 0;
                 if idle && allowed > 0 && !self.publish(bgid) {
                     exhausted = true;
@@ -760,10 +796,12 @@ impl Socks {
                     self.flows.push(self.ring.rings.get(bgid).group, bgid);
                 }
             }
-            // 예산이 다해 남은 것은 매기지 않고 버린다. 다음 바퀴에 목표를 새로 셈한다.
+            // What remains when the budget runs out is dropped without charging. The targets are counted anew in
+            // the next round.
             let mut left = std::mem::take(&mut self.left);
             self.flows.drain(&mut left);
-            // 예산이 다했는데 채우고 싶던 묶음이 남은 바퀴(포화된 바퀴)에서 그룹마다 채운 버퍼 수를 모은다.
+            // In a round where the budget ran out while buffer rings still wanted filling (a saturated round),
+            // collects the number of buffers filled per group.
             #[cfg(test)]
             if self.flows.left() == 0 && !left.is_empty() {
                 super::run::FULL_FILLS.with(|full| {
@@ -814,7 +852,7 @@ impl Socks {
             super::run::PER_ROUND_BUFS_MAX.with(|max| max.set(max.get().max(bufs)));
         }
         for &bgid in &bgids {
-            // 그룹이 한도 안에서 더 쥘 수 있는 버퍼 수. 0이면 한도에 이른 것이다.
+            // The number of buffers the group can still hold within its limit. 0 means it is at the limit.
             let room = self.room(bgid);
             let ring = self.ring.rings.get_mut(bgid);
             ring.used = 0;
@@ -837,9 +875,10 @@ impl Socks {
                     }
                 }
             } else if room == 0 && (self.pool.free() > 0 || self.flows.shared()) {
-                // 그룹 한도에 걸렸다. 받기는 끝내지 않고 그대로 기다린다. 다시 보는 것은 그 그룹의 버퍼가 돌아온
-                // 뒤거나 한도가 올라간 뒤다(`GroupBufs::returned`). 그때까지 이 묶음은 채울 줄에 넣지 않는다.
-                // `deferred`는 받기가 처음 미뤄질 때 소켓마다 한 번 센다: 줄에 새로 든 소켓만 센다.
+                // The group is at its limit. The receive does not end and keeps waiting. It is looked at again
+                // after the group's buffers come back or its limit goes up (`GroupBufs::returned`). Until then
+                // this buffer ring is not put in the fill queue. `deferred` counts once per socket when its
+                // receive is first deferred: only sockets newly added to the queue are counted.
                 let group = ring.group;
                 ring.starved = starved;
                 let waiting = ring.starved.len().saturating_sub(ring.counted);
@@ -850,8 +889,9 @@ impl Socks {
                     groups.defer(group);
                 }
             } else if (exhausted || room == 0) && self.pool.free() == 0 {
-                // 공용 풀이 바닥났다. 지금 약속대로 받기를 `ENOBUFS`로 끝낸다. 바퀴 끝이라 전할 줄에 바로 넣으면
-                // 루프가 잠들어 버리므로 `NOP`의 완료로 전한다.
+                // The shared pool is exhausted. As currently promised, the receive ends with `ENOBUFS`. This is
+                // the end of the round, so putting it straight into the delivery queue would let the loop fall
+                // asleep; it is delivered through the `NOP`'s completion.
                 ring.counted = 0;
                 for sock in starved {
                     let Some(entry) = self.table.get_mut(sock.key()) else {
@@ -864,8 +904,8 @@ impl Socks {
                     }
                 }
             } else {
-                // 한도 아래인데 몫 모드의 예산이 다했다. 다음 바퀴에 다시 본다(`deferred`로 세지 않는다). 그 바퀴에
-                // 대기용을 받지 않게 표시한다.
+                // Below the limit, but the share mode budget ran out. It is looked at again in the next round (not
+                // counted in `deferred`). It is marked so that it gets no standby buffer in that round.
                 let rings = &mut self.ring.rings;
                 let ring = rings.get_mut(bgid);
                 ring.starved = starved;
@@ -878,9 +918,10 @@ impl Socks {
         Ok(())
     }
 
-    // 묶음 `bgid`의 기다리는 줄에서 다시 걸 받기가 없는 소켓(닫았거나, 받기를 끝냈거나, 이미 걸었다)을 뺀다. 그런
-    // 소켓만 남은 묶음은 채우지 않고 거두며, 한도에 걸렸을 때 `deferred`로 세지도 않는다. 앞쪽의 센 수
-    // (`counted`)는 남은 소켓 가운데 센 것으로 맞춘다.
+    // Removes from buffer ring `bgid`'s waiting queue the sockets with no receive to re-arm (closed, receive
+    // ended, or already armed). A buffer ring left with only such sockets is withdrawn instead of filled, and is
+    // not counted in `deferred` when at the limit. The count at the front (`counted`) is adjusted to the counted
+    // sockets that remain.
     fn prune_starved(&mut self, bgid: u16) {
         let table = &self.table;
         let ring = self.ring.rings.get_mut(bgid);
@@ -899,7 +940,8 @@ impl Socks {
         ring.counted = kept;
     }
 
-    // 묶음 `bgid`의 그룹이 한도 안에서 더 쥘 수 있는 버퍼 수. 받기로 넘긴 것과 묶음에 넣어 둔 것을 함께 센다.
+    // The number of buffers the group of buffer ring `bgid` can still hold within its limit. Buffers handed out
+    // by receives and buffers put in the buffer ring are counted together.
     fn room(&self, bgid: u16) -> usize {
         let ring = self.ring.rings.get(bgid);
         let limit = self
@@ -909,7 +951,7 @@ impl Socks {
         limit.saturating_sub(self.pool.groups().held(ring.group) + ring.unreceived())
     }
 
-    // 묶음 `bgid`에 빈 버퍼 하나를 넣는다. 공용 풀이 비었으면 `false`다.
+    // Puts one free buffer in buffer ring `bgid`. `false` if the shared pool is empty.
     fn publish(&mut self, bgid: u16) -> bool {
         let published = self.ring.publish(bgid);
         #[cfg(test)]
@@ -919,15 +961,15 @@ impl Socks {
         published
     }
 
-    /// 바퀴 끝에 채울 묶음이 남았는가(다시 걸기를 기다리는 받기, 한도에 걸렸다가 버퍼가 돌아온 그룹). 남았으면
-    /// 기다리지 않고 다음 바퀴를 돈다.
+    /// Whether buffer rings remain to fill at the end of the round (receives waiting for re-arming, groups whose
+    /// buffers came back after being at the limit). If so, the next round runs without waiting.
     pub(crate) fn waiting(&self) -> bool {
         self.ring.rings.pending()
             || self.pool.groups().has_returned()
             || (self.flows.limit_rose() && self.pool.groups().any_blocked())
     }
 
-    // 소켓을 표에 넣고 기본 그룹에 넣는다.
+    // Puts the socket in the table and in the default group.
     fn insert(&mut self, stream: TcpStream) -> Sock {
         let key = self.table.insert(Entry {
             stream,
@@ -943,13 +985,14 @@ impl Socks {
         Sock::from_key(key)
     }
 
-    /// 받은 연결을 넣는다(`TCP_NODELAY`는 부른 쪽이 켰다).
+    /// Adds an accepted connection (the caller has turned on `TCP_NODELAY`).
     pub(crate) fn adopt(&mut self, stream: TcpStream) -> Sock {
         self.insert(stream)
     }
 
-    /// 연결을 시작한다. 소켓 만들기는 동기 시스템 콜이고, `Connect` 요청만 링에 넣는다. 표에 넣었으면 `true`도
-    /// 돌려준다. 그 자리에서 실패하면 죽은 번호와 `Done(Err)`다.
+    /// Starts a connection. Creating the socket is a synchronous system call, and only the `Connect` request is
+    /// put in the ring. Also returns `true` if the socket was put in the table. If it fails on the spot, the
+    /// result is a dead number and `Done(Err)`.
     pub(crate) fn connect(&mut self, addr: SocketAddr, token: u64) -> (Sock, bool) {
         let socket = Socket::new(
             Domain::for_address(addr),
@@ -984,7 +1027,7 @@ impl Socks {
         Ok(self.insert(stream))
     }
 
-    /// 소켓을 떼어 낸다. 둘째 값은 표에서 자리를 뺐는가다.
+    /// Detaches the socket. The second value tells whether its slot was removed from the table.
     pub(crate) fn detach(&mut self, sock: Sock) -> (io::Result<TcpStream>, bool) {
         let Some(entry) = self.table.get(sock.key()) else {
             return (Err(not_found()), false);
@@ -1017,13 +1060,14 @@ impl Socks {
 
     pub(crate) fn remove_group(&mut self, group: Group) -> io::Result<()> {
         self.flows.remove(group)?;
-        // 그 그룹에는 소켓이 없다. 닫는 소켓의 받기가 남았으면 그 마지막 완료 뒤에 묶음을 해제한다.
+        // The group has no sockets. If a receive of a socket being closed remains, the buffer ring is freed after
+        // its last completion.
         self.ring.remove_group(group);
         Ok(())
     }
 
-    /// 그룹의 받기 버퍼 지표. 쥔 수에 그룹 묶음에 넣어 둔 버퍼도 센다(INC에서 부분 사용 중인 버퍼는 한 번만 센다).
-    /// 죽은 번호면 `NotFound`다.
+    /// The group's receive buffer metrics. The held count includes the buffers put in the group's buffer ring (a
+    /// buffer partly used under INC is counted once). `NotFound` for a dead number.
     pub(crate) fn buffer_stats(&self, group: Group) -> io::Result<BufferStats> {
         let limit = self.flows.limit(group, self.pool.sizes().count)?;
         let unreceived = self
@@ -1039,7 +1083,8 @@ impl Socks {
         })
     }
 
-    /// 스레드 전체의 받기 버퍼 지표. 쥔 수에 묶음들에 넣어 둔 버퍼도 센다.
+    /// The receive buffer metrics of the whole thread. The held count includes the buffers put in the buffer
+    /// rings.
     pub(crate) fn buffer_stats_total(&self) -> BufferStats {
         let (held, deferred) = self.pool.groups().totals();
         BufferStats {
@@ -1049,7 +1094,7 @@ impl Socks {
         }
     }
 
-    /// 소켓을 `group`으로 옮긴다. 받기가 걸려 있으면 `ResourceBusy`다(poll 길과 같다).
+    /// Moves the socket to `group`. `ResourceBusy` if a receive is armed (the same as on the poll path).
     pub(crate) fn set_group(&mut self, sock: Sock, group: Group) -> io::Result<()> {
         let entry = self.table.get_mut(sock.key()).ok_or_else(not_found)?;
         if entry.group == group {
@@ -1072,7 +1117,8 @@ impl Socks {
             return self.finish_local(token, Completion::Recv(Err(not_found()), false));
         };
         if let Some(recv) = entry.recv.as_mut() {
-            // `cancel_recv`한 받기의 마지막 완료를 기다리는 중이면 그 뒤에 건다(poll 길처럼 곧바로 다시 걸 수 있다).
+            // If it is waiting for the last completion of a receive cancelled with `cancel_recv`, it is armed
+            // after that (as on the poll path, it can be re-armed right away).
             assert!(
                 recv.canceling && recv.next.is_none(),
                 "a receive is already pending on this socket"
@@ -1083,7 +1129,7 @@ impl Socks {
         self.start_recv(sock, token, once);
     }
 
-    // 받기를 켜고 건다. 소켓에 켜진 받기가 없어야 한다.
+    // Turns receiving on and arms it. The socket must have no receive turned on.
     fn start_recv(&mut self, sock: Sock, token: u64, once: bool) {
         let entry = self.table.get_mut(sock.key()).expect("live socket");
         debug_assert!(entry.recv.is_none());
@@ -1107,18 +1153,18 @@ impl Socks {
             .as_mut()
             .map(|recv| (recv.op, recv.canceling, recv.next.take()));
         let target = match pending {
-            // 취소를 기다리는 동안 다시 건 받기: 아직 걸지 않았으므로 그 자리에서 끝낸다.
+            // A receive re-armed while waiting for the cancel: it is not armed yet, so it ends on the spot.
             Some((_, true, Some((next, _)))) => {
                 self.finish_local(next, Completion::Recv(Err(canceled()), false));
                 return self.finish_local(token, Completion::Done(Ok(())));
             }
-            // 이미 취소했다. 받기는 그 취소로 끝난다.
+            // Already cancelled. The receive ends with that cancel.
             Some((_, true, None)) => {
                 let none = io::Error::new(ErrorKind::NotFound, "no receive is pending");
                 return self.finish_local(token, Completion::Done(Err(none)));
             }
-            // 걸려 있지 않은(묶음이 비어 채우기를 기다리는) 받기: 그 자리에서 끝낸다. 소켓은 기다리는 줄에
-            // 남지만 다시 걸 때 받기가 없으면 건너뛴다.
+            // A receive that is not armed (the buffer ring is empty and it waits for a fill): it ends on the spot.
+            // The socket stays in the waiting queue, but is skipped at re-arming if it has no receive.
             Some((None, false, _)) => {
                 let recv = entry.take_recv(&mut self.flows).expect("pending receive");
                 self.finish_local(recv.token, Completion::Recv(Err(canceled()), false));
@@ -1184,7 +1230,7 @@ impl Socks {
         entry.shutdowns.push(op);
     }
 
-    /// 소켓을 닫는다. 살아 있는 소켓의 자리를 닫았으면 `true`다.
+    /// Closes the socket. `true` if it closed the slot of a live socket.
     pub(crate) fn close(&mut self, sock: Sock, token: u64) -> bool {
         let Some(mut entry) = self.table.remove(sock.key()) else {
             self.finish_local(token, Completion::Done(Err(not_found())));
@@ -1204,7 +1250,7 @@ impl Socks {
             }
             match recv.op {
                 Some(op) => ops.push(op),
-                // 아직 걸지 않은 받기는 그 자리에서 취소로 끝낸다.
+                // A receive not yet armed ends on the spot as cancelled.
                 None => held.push((
                     RECV_RANK,
                     Finished {
@@ -1218,7 +1264,7 @@ impl Socks {
         ops.extend(entry.send);
         ops.extend(entry.connect);
         ops.append(&mut entry.shutdowns);
-        // 걸린 요청의 마지막 완료, 취소 요청, 닫기 요청.
+        // The last completions of pending requests, the cancel request, and the close request.
         let left = ops.len() + 2;
         let closing = self.closings.insert(Closing {
             token,
@@ -1233,8 +1279,10 @@ impl Socks {
                 .set_closing(closing);
         }
         let fd = entry.stream.into_raw_fd();
-        // 취소가 끝난 뒤에 닫도록 잇는다(`IO_HARDLINK`: 취소할 것이 없어 실패해도 닫기는 한다). fd로 찾는 취소가
-        // 닫기보다 먼저 돌아야 그 소켓의 요청을 찾는다. 둘은 같은 제출에 들어야 하므로 한꺼번에 넣는다.
+        // Links them so that the close runs after the cancel ends (`IO_HARDLINK`: the close runs even if the
+        // cancel fails because there is nothing to cancel). The cancel that matches by fd must run before the
+        // close to find the socket's requests. The two must be in the same submission, so they are put in
+        // together.
         let cancel_key = self.ops.insert(Op::CancelAll { closing });
         let close_key = self.ops.insert(Op::Close { closing });
         let cancel = opcode::AsyncCancel2::new(CancelBuilder::fd(Fd(fd)).all())
@@ -1245,7 +1293,8 @@ impl Socks {
             .build()
             .user_data(close_key.as_usize() as u64);
         self.ring.push_linked(&[cancel, close]);
-        // 취소와 닫기가 같은 제출 큐 묶음에 들었는지(시험 빌드). 갈라졌으면 닫기만 남는다.
+        // Whether the cancel and the close went into the same submission queue batch (test build). If they were
+        // split, only the close would remain.
         #[cfg(test)]
         if self.ring.sq_len() < 2 {
             super::run::LINK_SPLITS.with(|count| count.set(count.get() + 1));
@@ -1253,7 +1302,7 @@ impl Socks {
         true
     }
 
-    /// 이 스레드의 링(시험 빌드).
+    /// This thread's ring (test build).
     #[cfg(test)]
     pub(crate) fn ring(&mut self) -> &mut Ring {
         &mut self.ring

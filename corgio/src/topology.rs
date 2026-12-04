@@ -1,10 +1,11 @@
-//! 장비의 CPU 배치(NUMA 노드와 물리 코어)를 읽고, 자동 배치([`Placement::Auto`](crate::Placement::Auto))가
-//! 스레드에 줄 CPU의 순서를 정한다.
+//! Reads the machine's CPU layout (NUMA nodes and physical cores) and decides the order of CPUs that automatic
+//! placement ([`Placement::Auto`](crate::Placement::Auto)) gives to threads.
 //!
-//! 후보 CPU 집합은 OS의 시스템 콜(Linux의 `sched_getaffinity`, Windows의 `GetProcessAffinityMask`)로,
-//! Windows의 코어와 NUMA 노드는 `GetLogicalProcessorInformationEx`로만 읽을 수 있다. 표준 라이브러리에도
-//! `mio`에도 그 안전한 감싸개가 없어 이 모듈도 [`affinity`](crate::affinity)처럼 `unsafe`를 쓴다(OS 호출에만
-//! 쓰고, OS가 채운 버퍼는 바이트로 읽는다). 밖으로는 안전한 함수 [`allowed`]와 [`ordered`]만 내놓는다.
+//! The candidate CPU set can be read only through OS system calls (`sched_getaffinity` on Linux,
+//! `GetProcessAffinityMask` on Windows), and Windows cores and NUMA nodes only through
+//! `GetLogicalProcessorInformationEx`. Neither the standard library nor `mio` has safe wrappers for them, so this
+//! module, like [`affinity`](crate::affinity), uses `unsafe` (only for OS calls; buffers the OS fills are read
+//! as bytes). It exposes only the safe functions [`allowed`] and [`ordered`].
 
 #![allow(unsafe_code)]
 
@@ -13,33 +14,34 @@ use crate::builder::Numa;
 use std::collections::BTreeMap;
 use std::io;
 
-/// 논리 CPU 하나가 놓인 자리.
+/// Where one logical CPU sits.
 #[cfg(any(target_os = "linux", windows, test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Cpu {
-    /// 논리 CPU 번호. 매기는 법은 [`Placement`](crate::Placement)에 적혀 있다.
+    /// The logical CPU number. How it is numbered is described in [`Placement`](crate::Placement).
     cpu: usize,
-    /// NUMA 노드 번호.
+    /// The NUMA node number.
     node: usize,
-    /// 이 CPU가 든 물리 코어를 가리키는 값: 그 코어의 논리 CPU(하이퍼스레드) 가운데 가장 작은 번호.
-    /// 장비 전체에서 코어마다 다르고, 코어의 순서도 이 값의 순서다.
+    /// A value identifying the physical core this CPU is in: the smallest number among that core's logical CPUs
+    /// (hyperthreads). It differs for every core across the machine, and the order of cores is the order of this
+    /// value.
     core: usize,
 }
 
-/// 이 프로세스가 돌 수 있는 CPU를 읽어 [`Numa`]에 따라 늘어놓는다. i번 스레드는 i번째 CPU를 받는다.
-/// `allowed`는 [`allowed`]가 돌려준 목록이고, 돌려주는 목록은 그 CPU들을 하나씩 모두 담는다.
+/// Reads the CPUs this process may run on and arranges them according to [`Numa`]. Thread i gets the ith CPU.
+/// `allowed` is the list [`allowed`] returned, and the returned list holds each of those CPUs exactly once.
 ///
-/// CPU 배치를 읽지 못하면(파일이 없거나, 이 OS가 지원하지 않으면) 그 오류를 돌려준다.
+/// If the CPU layout cannot be read (a file is missing, or this OS does not support it), returns that error.
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) fn ordered(allowed: &[usize], numa: Numa) -> io::Result<Vec<usize>> {
     Ok(order(&read(allowed)?, allowed, numa))
 }
 
-/// `topology`에서 `allowed`(오름차순)에 든 CPU만 골라 늘어놓는다.
+/// Picks only the CPUs of `topology` that are in `allowed` (ascending) and arranges them.
 ///
-/// 노드 안에서는 물리 코어마다 CPU를 하나씩(코어에서 가장 작은 번호, 코어는 오름차순) 먼저 놓고, 남은
-/// 하이퍼스레드를 그 뒤에 같은 방식으로 놓는다. [`Numa::Fill`]은 노드를 오름차순으로 하나씩 다 채우고,
-/// [`Numa::Interleave`]는 노드를 돌아가며 하나씩 꺼내되 다 쓴 노드는 건너뛴다.
+/// Within a node, one CPU per physical core (the smallest number in the core, cores ascending) comes first, and
+/// the remaining hyperthreads follow in the same way. [`Numa::Fill`] fills the nodes one at a time in ascending
+/// order, and [`Numa::Interleave`] takes one CPU from each node in turn, skipping nodes that are used up.
 #[cfg(any(target_os = "linux", windows, test))]
 fn order(topology: &[Cpu], allowed: &[usize], numa: Numa) -> Vec<usize> {
     let mut nodes: BTreeMap<usize, Vec<Cpu>> = BTreeMap::new();
@@ -65,7 +67,7 @@ fn order(topology: &[Cpu], allowed: &[usize], numa: Numa) -> Vec<usize> {
     }
 }
 
-// 한 노드의 CPU를 (코어 안에서 몇 번째 하이퍼스레드인가, 코어) 순으로 늘어놓는다.
+// Arranges one node's CPUs in order of (which hyperthread within the core it is, core).
 #[cfg(any(target_os = "linux", windows, test))]
 fn order_node(mut cpus: Vec<Cpu>) -> Vec<usize> {
     cpus.sort_unstable_by_key(|cpu| (cpu.core, cpu.cpu));
@@ -81,19 +83,19 @@ fn order_node(mut cpus: Vec<Cpu>) -> Vec<usize> {
     ranked.into_iter().map(|(_, _, cpu)| cpu).collect()
 }
 
-/// 부른 스레드가 돌 수 있는 CPU들, 오름차순. `taskset`과 cgroup의 cpuset이 줄인 집합을 따른다. 따로
-/// 고정하지 않은 스레드는 프로세스의 것을 그대로 물려받는다.
+/// The CPUs the calling thread may run on, ascending. Follows the set narrowed by `taskset` and the cgroup's
+/// cpuset. A thread not pinned separately inherits the process's set as is.
 #[cfg(target_os = "linux")]
 pub(crate) fn allowed() -> io::Result<Vec<usize>> {
-    // 커널이 다루는 CPU 수보다 작은 집합을 주면 EINVAL이므로, cpu_set_t의 크기(1024개)에서 시작해 두
-    // 배씩 키운다. 그래도 모자라면 그 EINVAL을 돌려준다.
+    // A set smaller than the number of CPUs the kernel handles gives EINVAL, so this starts at the size of
+    // cpu_set_t (1024 CPUs) and doubles. If that is still not enough, returns that EINVAL.
     const MAX_CPUS: usize = 1 << 16;
     const WORD_BITS: usize = libc::c_ulong::BITS as usize;
     let mut cpus = libc::CPU_SETSIZE as usize;
     loop {
         let mut set: Vec<libc::c_ulong> = vec![0; cpus / WORD_BITS];
-        // SAFETY: set은 넘기는 크기(바이트)만큼 살아 있는 버퍼이고, 커널은 거기에 쓰기만 한다. CPU 집합은
-        // c_ulong 배열의 비트이므로 정렬도 맞다. pid 0은 부른 스레드다.
+        // SAFETY: set is a live buffer of the size (in bytes) passed, and the kernel only writes to it. The CPU
+        // set is bits of a c_ulong array, so the alignment is right too. pid 0 is the calling thread.
         let result = unsafe {
             libc::sched_getaffinity(
                 0,
@@ -114,22 +116,22 @@ pub(crate) fn allowed() -> io::Result<Vec<usize>> {
     }
 }
 
-// `allowed`의 CPU마다 sysfs에서 노드와 코어를 읽는다.
+// Reads the node and core of each CPU in `allowed` from sysfs.
 #[cfg(target_os = "linux")]
 fn read(allowed: &[usize]) -> io::Result<Vec<Cpu>> {
     read_sysfs(std::path::Path::new("/sys/devices/system"), allowed)
 }
 
-/// `root`(보통 `/sys/devices/system`) 밑의 sysfs 파일에서 `allowed`의 CPU마다 노드와 코어를 읽는다.
+/// Reads the node and core of each CPU in `allowed` from sysfs files under `root` (usually `/sys/devices/system`).
 ///
-/// 노드는 `node/node*/cpulist`에서 읽고, `node` 디렉터리가 없으면(NUMA를 끄고 빌드한 커널) 모두 노드
-/// 0이다. 코어는 `cpu/cpuN/topology/core_cpus_list`(없으면 옛 이름 `thread_siblings_list`)에 적힌 같은 코어의
-/// CPU들 가운데 가장 작은 번호다.
+/// Nodes are read from `node/node*/cpulist`; without a `node` directory (a kernel built without NUMA) everything
+/// is node 0. The core is the smallest number among the CPUs of the same core listed in
+/// `cpu/cpuN/topology/core_cpus_list` (or the old name `thread_siblings_list` if that is missing).
 #[cfg(any(target_os = "linux", test))]
 fn read_sysfs(root: &std::path::Path, allowed: &[usize]) -> io::Result<Vec<Cpu>> {
     use std::fs;
 
-    // CPU 번호 -> 노드 번호. NUMA 노드가 없는 커널이면 None.
+    // CPU number -> node number. None on a kernel without NUMA nodes.
     let nodes = match fs::read_dir(root.join("node")) {
         Ok(entries) => {
             let mut nodes = BTreeMap::new();
@@ -182,14 +184,14 @@ fn read_sysfs(root: &std::path::Path, allowed: &[usize]) -> io::Result<Vec<Cpu>>
         .collect()
 }
 
-// 파일을 읽는다. 오류에는 그 경로를 붙인다.
+// Reads a file. Errors get the path attached.
 #[cfg(any(target_os = "linux", test))]
 fn read_file(path: &std::path::Path) -> io::Result<String> {
     std::fs::read_to_string(path)
         .map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", path.display())))
 }
 
-// sysfs의 CPU 목록(`0-3,8-11` 꼴, 비어 있을 수 있다)을 CPU 번호들로 푼다.
+// Parses a sysfs CPU list (of the form `0-3,8-11`, possibly empty) into CPU numbers.
 #[cfg(any(target_os = "linux", test))]
 fn parse_list(list: &str) -> io::Result<Vec<usize>> {
     let invalid = || {
@@ -209,20 +211,20 @@ fn parse_list(list: &str) -> io::Result<Vec<usize>> {
     Ok(cpus)
 }
 
-/// 후보 CPU들, 오름차순. 프로세서 그룹이 하나면 프로세스의 친화도 마스크를 따르고, 여럿이면 모든 그룹의
-/// 활성 프로세서다(프로세스의 마스크는 그룹 하나만 나타내기 때문이다).
+/// The candidate CPUs, ascending. With one processor group this follows the process's affinity mask; with
+/// several, it is the active processors of all groups (because the process's mask represents only one group).
 #[cfg(windows)]
 pub(crate) fn allowed() -> io::Result<Vec<usize>> {
     use windows_sys::Win32::System::Threading::{
         GetActiveProcessorGroupCount, GetCurrentProcess, GetProcessAffinityMask,
     };
 
-    // SAFETY: 인자가 없고 값만 돌려주는 함수다.
+    // SAFETY: the function takes no arguments and only returns a value.
     let groups = unsafe { GetActiveProcessorGroupCount() };
     if groups == 1 {
         let (mut process, mut system) = (0, 0);
-        // SAFETY: GetCurrentProcess는 이 프로세스를 가리키는 의사 핸들을 돌려주고 닫을 필요가 없다. 두
-        // 마스크는 이 호출 동안 살아 있는 쓸 수 있는 usize다.
+        // SAFETY: GetCurrentProcess returns a pseudo handle to this process that need not be closed. The two
+        // masks are writable usizes that live for the duration of this call.
         let ok = unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
         if ok == 0 {
             return Err(io::Error::last_os_error());
@@ -233,31 +235,32 @@ pub(crate) fn allowed() -> io::Result<Vec<usize>> {
     Ok((0..total).collect())
 }
 
-// 그룹마다 첫 프로세서의 번호(앞선 그룹들의 활성 프로세서 수의 합). 마지막 값은 모든 활성 프로세서의 수다.
+// The number of each group's first processor (the sum of the active processor counts of the preceding groups).
+// The last value is the number of all active processors.
 #[cfg(windows)]
 fn group_offsets() -> Vec<usize> {
     use windows_sys::Win32::System::Threading::{
         GetActiveProcessorCount, GetActiveProcessorGroupCount,
     };
 
-    // SAFETY: 인자가 없고 값만 돌려주는 함수다.
+    // SAFETY: the function takes no arguments and only returns a value.
     let groups = unsafe { GetActiveProcessorGroupCount() };
     let mut offsets = vec![0];
     for group in 0..groups {
-        // SAFETY: 값만 돌려주는 함수다. 없는 그룹이면 0을 돌려준다.
+        // SAFETY: the function only returns a value. For a group that does not exist it returns 0.
         let count = unsafe { GetActiveProcessorCount(group) } as usize;
         offsets.push(offsets[offsets.len() - 1] + count);
     }
     offsets
 }
 
-// 마스크에서 켜진 비트의 번호들.
+// The indices of the bits set in the mask.
 #[cfg(any(windows, test))]
 fn bits(mask: u64) -> impl Iterator<Item = usize> {
     (0..u64::BITS as usize).filter(move |bit| mask >> bit & 1 != 0)
 }
 
-// `allowed`의 CPU마다 GetLogicalProcessorInformationEx로 노드와 코어를 읽는다.
+// Reads the node and core of each CPU in `allowed` with GetLogicalProcessorInformationEx.
 #[cfg(windows)]
 fn read(allowed: &[usize]) -> io::Result<Vec<Cpu>> {
     use std::ptr;
@@ -267,51 +270,53 @@ fn read(allowed: &[usize]) -> io::Result<Vec<Cpu>> {
     };
 
     let mut length = 0u32;
-    // SAFETY: 버퍼 없이 길이 0으로 부르면 필요한 길이만 length에 적고 ERROR_INSUFFICIENT_BUFFER로 실패한다.
+    // SAFETY: called with no buffer and length 0, it only writes the needed length to length and fails with
+    // ERROR_INSUFFICIENT_BUFFER.
     let ok = unsafe { GetLogicalProcessorInformationEx(RelationAll, ptr::null_mut(), &mut length) };
     let error = io::Error::last_os_error();
     if ok != 0 || error.raw_os_error() != Some(ERROR_INSUFFICIENT_BUFFER as i32) {
         return Err(error);
     }
-    // 기록 안의 GROUP_AFFINITY가 8바이트 경계에 놓이도록 u64로 잡는다.
+    // Allocated as u64 so that the GROUP_AFFINITY inside each record sits on an 8-byte boundary.
     let mut buffer = vec![0u64; (length as usize).div_ceil(8)];
-    // SAFETY: buffer는 length바이트 이상이고 이 호출 동안 살아 있다.
+    // SAFETY: buffer is at least length bytes and lives for the duration of this call.
     let ok = unsafe {
         GetLogicalProcessorInformationEx(RelationAll, buffer.as_mut_ptr().cast(), &mut length)
     };
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    // u64 낱말들을 메모리에 놓인 그대로의 바이트로 옮긴다.
+    // Copies the u64 words into bytes exactly as they lie in memory.
     let records: Vec<u8> = buffer.iter().flat_map(|word| word.to_ne_bytes()).collect();
     let length = (length as usize).min(records.len());
     parse_records(&records[..length], &group_offsets(), allowed)
 }
 
-// 64비트 Windows에서 SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX 기록의 배치(바이트 자리). OS가 채운 버퍼를
-// 구조체로 보지 않고 이 자리에서 바이트로 읽는다. Windows에서는 아래 const 단언이 windows-sys의 정의와
-// 맞는지 컴파일할 때 확인한다.
+// The layout (byte offsets) of a SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX record on 64-bit Windows. The buffer
+// the OS fills is not viewed as structs but read as bytes at these offsets. On Windows the const assertions below
+// check at compile time that they match the definitions in windows-sys.
 #[cfg(any(windows, test))]
 mod layout {
-    /// `Relationship` 값: 물리 코어 하나.
+    /// `Relationship` value: one physical core.
     pub(super) const RELATION_PROCESSOR_CORE: i32 = 0;
-    /// `Relationship` 값: NUMA 노드 하나.
+    /// `Relationship` value: one NUMA node.
     pub(super) const RELATION_NUMA_NODE: i32 = 1;
-    /// `Relationship` 값: NUMA 노드 하나(모든 그룹의 마스크를 담는 형식).
+    /// `Relationship` value: one NUMA node (the form that holds the masks of all groups).
     pub(super) const RELATION_NUMA_NODE_EX: i32 = 6;
-    /// 기록의 정렬. 기록의 크기는 이 값의 배수다.
+    /// The alignment of a record. A record's size is a multiple of this value.
     pub(super) const ALIGN: usize = 8;
-    /// 기록의 머리(`Relationship: i32`, `Size: u32`)의 크기. 그 뒤에 관계마다 다른 몸이 온다.
+    /// The size of a record's header (`Relationship: i32`, `Size: u32`). A body that differs per relationship
+    /// follows it.
     pub(super) const HEADER: usize = 8;
-    /// `NUMA_NODE_RELATIONSHIP::NodeNumber`(u32)의 자리.
+    /// The offset of `NUMA_NODE_RELATIONSHIP::NodeNumber` (u32).
     pub(super) const NODE_NUMBER: usize = HEADER;
-    /// `PROCESSOR_RELATIONSHIP`과 `NUMA_NODE_RELATIONSHIP`의 `GroupCount`(u16)의 자리.
+    /// The offset of `GroupCount` (u16) in `PROCESSOR_RELATIONSHIP` and `NUMA_NODE_RELATIONSHIP`.
     pub(super) const GROUP_COUNT: usize = HEADER + 22;
-    /// 두 구조체의 `GROUP_AFFINITY` 배열이 시작하는 자리.
+    /// The offset where the `GROUP_AFFINITY` array of both structs starts.
     pub(super) const GROUP_MASKS: usize = HEADER + 24;
-    /// `GROUP_AFFINITY`(`Mask: u64`, `Group: u16`, `Reserved: [u16; 3]`)의 크기.
+    /// The size of `GROUP_AFFINITY` (`Mask: u64`, `Group: u16`, `Reserved: [u16; 3]`).
     pub(super) const GROUP_AFFINITY_SIZE: usize = 16;
-    /// `GROUP_AFFINITY::Group`의 자리.
+    /// The offset of `GROUP_AFFINITY::Group`.
     pub(super) const GROUP: usize = 8;
 }
 
@@ -337,12 +342,14 @@ const _: () = {
     assert!(offset_of!(GROUP_AFFINITY, Group) == GROUP);
 };
 
-/// `GetLogicalProcessorInformationEx(RelationAll)`이 채운 기록들(`records`, 받은 길이만큼)을 읽어 `allowed`의
-/// CPU마다 노드와 코어를 정한다. `offsets[g]`는 그룹 `g`의 첫 프로세서 번호다.
+/// Reads the records filled by `GetLogicalProcessorInformationEx(RelationAll)` (`records`, up to the length
+/// returned) and determines the node and core of each CPU in `allowed`. `offsets[g]` is the number of the first
+/// processor of group `g`.
 ///
-/// 코어 기록과 노드 기록만 쓰고 다른 관계는 건너뛴다. 노드 기록의 `GroupCount`가 0이면(Windows 10
-/// 20H2보다 오래된 OS) 마스크가 하나 있는 것으로 본다. 기록이 잘렸거나, 크기가 정렬의 배수가 아니거나,
-/// 마스크 배열이 기록을 넘거나, `allowed`의 CPU가 코어나 노드에 없으면 `InvalidData`다.
+/// Only core records and node records are used; other relationships are skipped. If a node record's
+/// `GroupCount` is 0 (an OS older than Windows 10 20H2), it is taken to have one mask. If a record is cut off,
+/// its size is not a multiple of the alignment, the mask array runs past the record, or a CPU in `allowed` is in
+/// no core or no node, the result is `InvalidData`.
 #[cfg(any(windows, test))]
 fn parse_records(records: &[u8], offsets: &[usize], allowed: &[usize]) -> io::Result<Vec<Cpu>> {
     use layout::*;
@@ -357,7 +364,7 @@ fn parse_records(records: &[u8], offsets: &[usize], allowed: &[usize]) -> io::Re
     let u32_at = |bytes: &[u8], at: usize| {
         u32::from_le_bytes(bytes[at..at + 4].try_into().expect("4 bytes"))
     };
-    // CPU 번호 -> 코어, CPU 번호 -> 노드.
+    // CPU number -> core, CPU number -> node.
     let mut cores = BTreeMap::new();
     let mut nodes = BTreeMap::new();
     let mut offset = 0;
@@ -414,7 +421,7 @@ fn parse_records(records: &[u8], offsets: &[usize], allowed: &[usize]) -> io::Re
         .collect()
 }
 
-/// CPU 배치를 읽지 못하는 OS. 언제나 `Unsupported`를 돌려준다.
+/// An OS whose CPU layout cannot be read. Always returns `Unsupported`.
 #[cfg(not(any(target_os = "linux", windows)))]
 pub(crate) fn allowed() -> io::Result<Vec<usize>> {
     Err(unsupported())
@@ -446,8 +453,8 @@ mod tests {
         Cpu { cpu, node, core }
     }
 
-    // GetLogicalProcessorInformationEx의 기록 하나를 64비트 Windows의 배치대로 만든다. `masks`는 (그룹,
-    // 마스크)들이고, `group_count`는 기록에 적을 GroupCount다.
+    // Builds one GetLogicalProcessorInformationEx record in the 64-bit Windows layout. `masks` are (group, mask)
+    // pairs, and `group_count` is the GroupCount to write into the record.
     fn record(relationship: i32, node: u32, group_count: u16, masks: &[(u16, u64)]) -> Vec<u8> {
         let mut bytes = vec![0; GROUP_MASKS + masks.len() * GROUP_AFFINITY_SIZE];
         let size = bytes.len() as u32;
@@ -467,7 +474,7 @@ mod tests {
         record(RELATION_PROCESSOR_CORE, 0, 1, &[(group, mask)])
     }
 
-    // 그룹 두 개(각 4개 프로세서), 코어는 프로세서 둘씩.
+    // Two groups (4 processors each), two processors per core.
     fn two_group_cores() -> Vec<u8> {
         [
             core(0, 0b0011),
@@ -487,10 +494,10 @@ mod tests {
     fn windows_records_with_a_node_over_two_groups_are_read() {
         let records = [
             two_group_cores(),
-            // 노드 0은 그룹 0 전체와 그룹 1의 앞 둘, 노드 1은 그룹 1의 뒤 둘.
+            // Node 0 is all of group 0 and the first two of group 1; node 1 is the last two of group 1.
             record(RELATION_NUMA_NODE, 0, 2, &[(0, 0b1111), (1, 0b0011)]),
             record(RELATION_NUMA_NODE, 1, 1, &[(1, 0b1100)]),
-            // 캐시(2)와 알 수 없는 관계는 건너뛴다.
+            // Caches (2) and unknown relationships are skipped.
             record(2, 0, 1, &[(0, 0b1111)]),
             record(99, 7, 1, &[(1, 0b1111)]),
         ]
@@ -531,7 +538,7 @@ mod tests {
         let allowed = [0, 1, 2, 3, 4, 5, 6, 7];
         let offsets = [0, 4, 8];
         assert!(parse_records(&records, &offsets, &allowed).is_ok());
-        // 잘린 기록: 마지막 기록의 머리만 남았거나, Size보다 짧다.
+        // Cut-off records: only the header of the last record remains, or it is shorter than Size.
         let cut = records.len() - node.len();
         assert_invalid(parse_records(&records[..cut + 4], &offsets, &allowed));
         assert_invalid(parse_records(
@@ -539,21 +546,21 @@ mod tests {
             &offsets,
             &allowed,
         ));
-        // 크기가 정렬(8)의 배수가 아니다.
+        // The size is not a multiple of the alignment (8).
         let mut odd = records.clone();
         odd[cut + 4..cut + 8].copy_from_slice(&(node.len() as u32 - 4).to_le_bytes());
         assert_invalid(parse_records(&odd[..records.len() - 4], &offsets, &allowed));
-        // GroupCount가 기록에 든 마스크보다 많다.
+        // GroupCount is larger than the number of masks in the record.
         let mut over = records.clone();
         over[cut + GROUP_COUNT..cut + GROUP_COUNT + 2].copy_from_slice(&3u16.to_le_bytes());
         assert_invalid(parse_records(&over, &offsets, &allowed));
-        // 노드나 코어에 없는 CPU.
+        // A CPU in no node or no core.
         assert_invalid(parse_records(&records, &offsets, &[0, 8]));
         assert_invalid(parse_records(&two_group_cores(), &offsets, &[0]));
     }
 
-    // 노드 수 × 노드마다 코어 수 × 코어마다 하이퍼스레드 2개. Linux처럼 첫 하이퍼스레드들에 먼저 번호를
-    // 매긴다: 코어 c의 CPU는 c와 c + 코어 총수다.
+    // Number of nodes × cores per node × 2 hyperthreads per core. As on Linux, the first hyperthreads are
+    // numbered first: the CPUs of core c are c and c + the total number of cores.
     fn two_way(nodes: usize, cores_per_node: usize) -> Vec<Cpu> {
         let cores = nodes * cores_per_node;
         (0..cores)
@@ -578,7 +585,7 @@ mod tests {
 
     #[test]
     fn hyperthread_siblings_come_after_one_cpu_per_core() {
-        // Windows처럼 한 코어의 하이퍼스레드가 이웃한 번호를 받는 장비.
+        // A machine where the hyperthreads of one core get adjacent numbers, as on Windows.
         let topology: Vec<Cpu> = (0..6)
             .map(|number| cpu(number, 0, number / 2 * 2))
             .collect();
@@ -625,16 +632,17 @@ mod tests {
 
     #[test]
     fn cpus_outside_the_allowed_set_are_never_picked() {
-        // 코어 0..4, 코어 c의 CPU는 c와 c + 4. 코어 0과 코어 3은 첫 하이퍼스레드가, 코어 2는 둘째가 빠졌다.
+        // Cores 0..4; the CPUs of core c are c and c + 4. Cores 0 and 3 lack their first hyperthread, and core 2
+        // lacks its second.
         let topology = two_way(1, 4);
         let allowed = [1, 2, 4, 5, 7];
-        // 코어마다 남은 가장 작은 CPU(코어 순서로 4, 1, 2, 7) 다음에 남은 하이퍼스레드 5.
+        // The smallest remaining CPU of each core (4, 1, 2, 7 in core order), then the remaining hyperthread 5.
         assert_eq!(order(&topology, &allowed, Numa::Fill), [4, 1, 2, 7, 5]);
         assert_eq!(
             order(&topology, &allowed, Numa::Interleave),
             [4, 1, 2, 7, 5]
         );
-        // 다른 노드가 통째로 빠지면 그 노드는 없는 셈이다.
+        // If another node is left out entirely, that node is as good as absent.
         let topology = two_way(2, 2);
         assert_eq!(
             order(&topology, &[0, 1, 4, 5], Numa::Interleave),
@@ -650,7 +658,7 @@ mod tests {
         assert!(parse_list("0-x").is_err());
     }
 
-    // 테스트마다 따로 쓰는 임시 디렉터리. 버릴 때 지운다.
+    // A temporary directory of its own for each test. Removed when dropped.
     struct Root(PathBuf);
 
     impl Root {
@@ -680,7 +688,8 @@ mod tests {
     #[test]
     fn sysfs_nodes_and_cores_are_read() {
         let root = Root::new("sysfs-numa");
-        // 노드 0: 코어 0, 1(CPU 0, 1, 4, 5). 노드 1: 코어 2, 3(CPU 2, 3, 6, 7). 코어 c의 CPU는 c와 c + 4.
+        // Node 0: cores 0, 1 (CPUs 0, 1, 4, 5). Node 1: cores 2, 3 (CPUs 2, 3, 6, 7). The CPUs of core c are c and
+        // c + 4.
         root.write("node/node0/cpulist", "0-1,4-5\n");
         root.write("node/node1/cpulist", "2-3,6-7\n");
         root.write("node/online", "0-1\n");
@@ -688,7 +697,7 @@ mod tests {
         for number in 0..8 {
             let core = number % 4;
             let file = if number == 6 {
-                // 옛 커널은 core_cpus_list 대신 thread_siblings_list만 둔다.
+                // Old kernels have only thread_siblings_list instead of core_cpus_list.
                 "thread_siblings_list"
             } else {
                 "core_cpus_list"
@@ -721,7 +730,7 @@ mod tests {
             read_sysfs(root.path(), &[0, 1]).unwrap(),
             [cpu(0, 0, 0), cpu(1, 0, 0)]
         );
-        // 읽을 파일이 없는 CPU가 있으면 오류다.
+        // A CPU with no file to read is an error.
         let error = read_sysfs(root.path(), &[0, 2]).unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound, "{error}");
     }

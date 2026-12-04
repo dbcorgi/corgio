@@ -1,4 +1,5 @@
-//! 연결 맺기: 맺어지면 `Done(Ok)`, 거절되면 `Done(Err)`이고, 그 자리에서 실패한 연결은 처음부터 죽은 번호다.
+//! Connecting: `Done(Ok)` when established, `Done(Err)` when refused, and a connection that fails on the spot is a
+//! dead number from the start.
 
 use crate::common::*;
 use std::io::{ErrorKind, Read, Write};
@@ -43,16 +44,17 @@ fn a_refused_connection_ends_with_an_error_and_its_sock_is_closed_by_the_handler
     let sock = server.call(0, move |_t, cx| cx.connect(addr, 1));
     let error = expect_done(server.next(), 1).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
-    // 맺지 못한 소켓도 살아 있는 번호다. 핸들러가 닫는다.
+    // A socket that failed to connect is still a live number. The handler closes it.
     server.post(0, move |_t, cx| cx.close(sock, 2));
     expect_done(server.next(), 2).unwrap();
 }
 
-// 브로드캐스트 주소로는 그 자리에서 연결하지 못한다(Linux는 ENETUNREACH나 EACCES, macOS는 EAFNOSUPPORT).
-// Windows에서 어떻게 되는지는 확인하지 못했다.
+// Connecting to a broadcast address fails on the spot (ENETUNREACH or EACCES on Linux, EAFNOSUPPORT on macOS).
+// What happens on Windows has not been verified.
 //
-// poll 전용: poll 길은 `connect(2)`를 그 자리에서 불러 실패를 곧바로 안다. io_uring 길은 소켓만 그 자리에서
-// 만들고 맺기는 링에서 하므로, 이 실패는 살아 있는 번호의 `Done(Err)`로 온다.
+// Poll only: the poll path calls `connect(2)` on the spot and learns of the failure right away. The io_uring path
+// creates only the socket on the spot and connects on the ring, so this failure arrives as `Done(Err)` on a live
+// number.
 #[test]
 #[cfg(unix)]
 fn a_connection_that_fails_at_once_returns_a_dead_sock() {

@@ -1,11 +1,12 @@
-//! 신호가 스레드의 poll을 거듭 끊어도 타이머는 제때 울린다.
+//! A timer fires on time even when signals keep interrupting the thread's poll.
 //!
-//! 이 테스트는 프로세스에 신호 처리기를 단다. 테스트 파일마다 프로세스가 따로이므로, 다른 테스트에 번지지
-//! 않도록 이 파일에는 테스트를 하나만 둔다.
+//! This test installs a signal handler in the process. Each test file runs in its own process, so this file has
+//! only one test to keep the effect from spreading to other tests.
 
-// 유닉스에서만 한다. Windows에는 기다리는 스레드의 시스템 콜을 끊는 신호(EINTR)가 없다. 끊긴 poll을 다루는
-// 코드는 `src/poll/wait.rs`의 테스트(`interrupted_poll_ends_the_wait_instead_of_repeating_it`)가 OS를 가리지
-// 않고 보고, 타이머가 제때 울리는지는 `tests/runtime/timer.rs`가 Windows에서도 본다.
+// Unix only. Windows has no signal that interrupts a waiting thread's system call (EINTR). The code that handles
+// an interrupted poll is covered on every OS by the test in `src/poll/wait.rs`
+// (`interrupted_poll_ends_the_wait_instead_of_repeating_it`), and `tests/runtime/timer.rs` checks on Windows too
+// that timers fire on time.
 #![cfg(unix)]
 
 use corgio::{Builder, Completion, Context, Handler, Io, Runtime, Sock, TimerId};
@@ -14,8 +15,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// 테스트가 고른 길로 설정한 [`Builder`](`CORGIO_TEST_IO`: `poll`, `uring`, `auto`, 없으면 `auto`).
-/// `tests/runtime/common`의 같은 이름 함수와 같다.
+/// A [`Builder`] set to the path the test chose (`CORGIO_TEST_IO`: `poll`, `uring`, `auto`; `auto` if unset).
+/// The same as the function of the same name in `tests/runtime/common`.
 fn builder() -> Builder {
     let io = match std::env::var("CORGIO_TEST_IO").as_deref() {
         Err(_) | Ok("auto") => Io::Auto,
@@ -26,7 +27,7 @@ fn builder() -> Builder {
     Builder::new().io(io)
 }
 
-/// 런타임이 테스트가 요구한 길로 도는지 단언한다.
+/// Asserts that the runtime runs on the path the test requires.
 fn check_io<M>(runtime: &Runtime<M>) {
     if std::env::var("CORGIO_TEST_REQUIRE_URING").as_deref() == Ok("1") {
         assert_eq!(runtime.io(), Io::Uring, "CORGIO_TEST_REQUIRE_URING=1");
@@ -37,19 +38,21 @@ fn check_io<M>(runtime: &Runtime<M>) {
 }
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-// 타이머의 지연과, 그보다 훨씬 짧은 신호 간격.
+// The timer's delay, and a signal interval much shorter than it.
 const DELAY: Duration = Duration::from_millis(300);
 const SIGNAL_EVERY: Duration = Duration::from_millis(20);
-// 신호를 보내는 시간의 상한. 타이머가 울리면 그 전에 그친다.
+// The upper bound on how long signals are sent. They stop earlier once the timer fires.
 const SIGNAL_FOR: Duration = Duration::from_secs(5);
-// 타이머가 기한보다 늦어도 되는 폭. 신호가 그치고 나서야 울렸다면 이보다 훨씬 늦다.
+// How late the timer may fire past its deadline. If it fired only after the signals stopped, it is far later
+// than this.
 const LATE: Duration = Duration::from_secs(2);
 
-// 아무 일도 하지 않는 신호 처리기. 처리기가 달려 있으면 신호는 프로세스를 끝내지 않고, 받은 스레드가
-// 하던 시스템 콜만 끊는다(EINTR).
+// A signal handler that does nothing. With a handler installed, a signal does not end the process; it only
+// interrupts the system call the receiving thread was in (EINTR).
 extern "C" fn ignore(_signal: libc::c_int) {}
 
-// 메시지로 받은 시간 뒤에 울릴 타이머를 걸고, 울리면 그 시각을 알리는 핸들러.
+// A handler that sets a timer to fire after the time it receives in a message, and reports the time when it
+// fires.
 struct Alarm {
     fired: mpsc::Sender<Instant>,
 }
@@ -78,7 +81,8 @@ fn timer_fires_on_time_while_signals_keep_interrupting_poll() {
     let runtime = builder()
         .threads(1)
         .start(move |_cx| {
-            // SAFETY: pthread_self는 인자가 없고 실패하지 않는다. 부른 스레드 자신의 식별자를 돌려준다.
+            // SAFETY: pthread_self takes no arguments and cannot fail. It returns the identifier of the calling
+            // thread.
             thread_id.send(unsafe { libc::pthread_self() }).unwrap();
             Alarm {
                 fired: fired.clone(),
@@ -89,21 +93,22 @@ fn timer_fires_on_time_while_signals_keep_interrupting_poll() {
     let event_loop = thread_ids.recv_timeout(TIMEOUT).unwrap();
 
     let handler = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;
-    // SAFETY: 처리기는 아무 상태도 건드리지 않는 함수라 어느 시점에 불려도 안전하다.
+    // SAFETY: the handler is a function that touches no state, so it is safe to call at any point.
     let previous = unsafe { libc::signal(libc::SIGUSR1, handler) };
     assert_ne!(previous, libc::SIG_ERR);
 
     let set_at = Instant::now();
     runtime.handle().send(0, DELAY).unwrap();
 
-    // 타이머가 울릴 때까지, 기한까지 남은 시간보다 훨씬 짧은 간격으로 그 스레드에 신호를 보낸다.
-    // 끊긴 poll을 처음 잰 제한 시간으로 다시 부르는 구현이라면 신호가 그칠 때까지 타이머가 울리지 않는다.
+    // Until the timer fires, sends signals to that thread at an interval much shorter than the time left until
+    // the deadline. An implementation that calls an interrupted poll again with the timeout it first measured
+    // would not fire the timer until the signals stop.
     let done = AtomicBool::new(false);
     let fired_at = thread::scope(|scope| {
         scope.spawn(|| {
             while !done.load(Relaxed) && set_at.elapsed() < SIGNAL_FOR {
-                // SAFETY: 이벤트 루프 스레드는 이 테스트가 런타임을 멈출 때까지 살아 있고, 멈추는 것은
-                // 이 스레드가 끝난 뒤다. 그러니 식별자는 살아 있는 스레드의 것이다.
+                // SAFETY: the event loop thread lives until this test stops the runtime, and the runtime stops
+                // only after this thread ends. So the identifier belongs to a live thread.
                 let sent = unsafe { libc::pthread_kill(event_loop, libc::SIGUSR1) };
                 assert_eq!(sent, 0);
                 thread::sleep(SIGNAL_EVERY);

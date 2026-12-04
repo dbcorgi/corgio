@@ -1,24 +1,31 @@
-//! io_uring 길의 공용 버퍼 풀: 버퍼 `Sizes::count`개의 메모리(`mem::BufMem`, 익명 mmap 하나)와 빈 버퍼 줄, 버퍼마다의
-//! 자리.
+//! The shared buffer pool of the io_uring path: the memory of `Sizes::count` buffers (`mem::BufMem`, one
+//! anonymous mmap), the free list, and the location of each buffer.
 //!
-//! 받기와 보낼 버퍼(`alloc`)가 같은 풀을 쓴다. 그룹마다의 받기 묶음(`rings`)은 이 풀의 버퍼를 돌려 쓴다. 바퀴
-//! 끝에 묶음에 쓸 만큼만 빈 줄에서 꺼내 넣고, 받기 완료가 실어 온 버퍼는 호출자 몫이 되었다가 돌려받으면 빈
-//! 줄로 돌아온다. 공용 풀은 커널에 등록하지 않는다(등록하는 것은 묶음의 항목 배열뿐이다).
+//! Receives and buffers to send (`alloc`) use the same pool. The per-group receive buffer rings (`rings`) cycle
+//! through this pool's buffers. At the end of a round only as many buffers as a ring will use are taken from the
+//! free list and put in, and a buffer carried by a receive completion becomes caller-owned and returns to the
+//! free list when given back. The shared pool is not registered with the kernel (only the rings' entry arrays
+//! are).
 //!
-//! 버퍼 하나는 늘 한 자리에만 있다([`Loc`]): 빈 줄, 호출자 몫(핸들러가 쥐었거나 보내는 중), 또는 한 묶음.
-//! 커널은 이것을 검사하지 않으므로, 옮길 때마다 앞 자리를 디버그 단언으로 본다. 빈 줄은 LIFO라(끝에서 꺼내고
-//! 끝에 넣는다) 최근에 쓴 버퍼를 다시 쓴다.
+//! A buffer is always in exactly one location ([`Loc`]): the free list, caller-owned (held by the handler or
+//! sending), or one ring. The kernel does not check this, so every move checks the previous location with a
+//! debug assertion. The free list is LIFO (taken from the end and put at the end), so recently used buffers are
+//! reused.
 //!
-//! 버퍼를 꺼냈는지, 보내는 중인지는 poll 길과 같은 `BufState`가 본다. 그래서 검사와 패닉 문구가 두 길에서
-//! 같다. 같은 버퍼를 겹쳐 빌리면 `BufMem`의 셀이 패닉한다(`Buffers`의 「빌림」).
+//! Whether a buffer was taken and whether it is sending is tracked by `BufState`, the same as on the poll path.
+//! So the checks and panic messages are the same on both paths. Borrowing the same buffer overlappingly makes the
+//! `BufMem` cell panic ("Borrowing" in `Buffers`).
 //!
-//! 빈 줄은 쓰지 않는 메모리를 돌려주는 [`FreeBufs`]다. 묶음에 넣어 둔 버퍼는 빈 줄에 없으므로 돌려주지 않는다.
+//! The free list is [`FreeBufs`], which releases unused memory. Buffers put into rings are not on the free list,
+//! so their memory is not released.
 //!
-//! **INC**(`IOU_PBUF_RING_INC`): 커널이 버퍼 하나를 여러 받기에 이어 쓰면 받기 완료마다 그 버퍼의 조각
-//! `[start, end)`를 넘긴다. 버퍼마다 커널이 쓴 누적 바이트를 세고, 그 버퍼는 두 조건(쥔 조각이 없다, 커널이 다
-//! 썼다)이 모두 맞을 때만 빈 줄로 돌아간다. 커널이 다 썼다는 것은 완료에 `IORING_CQE_F_BUF_MORE`가 없거나, 누적이
-//! 버퍼 크기에 닿았거나(liburing discussion #1566, issue #1433: 플래그만 믿지 않는다), 묶음의 등록을 풀었을 때다.
-//! 부분 사용 중이거나 조각이 쥐어진 버퍼는 빈 줄에 들어가지 않으므로 메모리 돌려주기의 대상이 아니다.
+//! **INC** (`IOU_PBUF_RING_INC`): When the kernel fills one buffer across several receives, each receive
+//! completion hands over a piece `[start, end)` of that buffer. The cumulative bytes the kernel wrote are counted
+//! per buffer, and the buffer returns to the free list only when both conditions hold (no pieces are held, and the
+//! kernel is done with it). The kernel is done with it when the completion lacks `IORING_CQE_F_BUF_MORE`, when
+//! the cumulative count reaches the buffer size (liburing discussion #1566, issue #1433: the flag alone is not
+//! trusted), or when the ring is unregistered. A partially used buffer or one with pieces held does not go into
+//! the free list, so its memory is not released.
 
 use crate::buf::{Buf, BufState, GroupBufs, Sizes};
 use crate::mem::{self, BufMem};
@@ -28,26 +35,27 @@ use std::cell::{Ref, RefCell, RefMut};
 use std::io;
 use std::time::Instant;
 
-/// 버퍼 하나가 있는 자리.
+/// Where a buffer is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Loc {
-    /// 빈 줄.
+    /// The free list.
     Free,
-    /// 호출자 몫: 핸들러가 쥐었거나 보내는 중이다.
+    /// Caller-owned: held by the handler or sending.
     Held,
-    /// 이 번호(bgid)의 받기 묶음. 아직 조각을 하나도 넘기지 않았다.
+    /// The receive buffer ring with this number (bgid). No piece has been handed over yet.
     Ring(u16),
-    /// 이 번호(bgid)의 받기 묶음에 있고 커널이 아직 이어 쓴다. 앞 조각을 받기로 넘겼다(INC).
+    /// In the receive buffer ring with this number (bgid), and the kernel is still filling it. Earlier pieces
+    /// were handed over by receives (INC).
     Partial(u16),
 }
 
-/// 받기 완료 하나가 넘긴 조각.
+/// A piece handed over by one receive completion.
 pub(crate) struct Piece {
-    /// 그 버퍼에서 조각이 시작하는 곳(커널이 앞서 쓴 누적 바이트).
+    /// Where the piece starts in its buffer (the cumulative bytes the kernel wrote before it).
     pub(crate) start: usize,
-    /// 그 버퍼의 첫 조각이다.
+    /// It is the first piece of its buffer.
     pub(crate) first: bool,
-    /// 커널이 그 버퍼를 다 썼다.
+    /// The kernel is done with its buffer.
     pub(crate) done: bool,
 }
 
@@ -59,26 +67,27 @@ pub(crate) struct Pool {
 
 struct Inner {
     state: BufState,
-    // 빈 버퍼. 끝에서 꺼내고 끝에 넣는다.
+    // Free buffers. Taken from the end and put at the end.
     free: FreeBufs,
     loc: Box<[Loc]>,
-    // 버퍼마다 커널이 쓴 누적 바이트. 묶음에 넣을 때 0이 된다.
+    // The cumulative bytes the kernel wrote, per buffer. Reset to 0 when the buffer is put into a ring.
     written: Box<[u32]>,
-    // 묶음들에 넣어 두었고 아직 조각을 하나도 넘기지 않은 버퍼 수.
+    // The number of buffers put into rings that have not handed over any piece yet.
     ringed: usize,
-    // bgid마다 그 묶음에 있는 버퍼(`Loc::Ring`, `Loc::Partial`). 거둘 때 이것만 훑는다.
+    // The buffers in each bgid's ring (`Loc::Ring`, `Loc::Partial`). Only these are scanned when reclaiming.
     in_ring: Vec<Vec<u16>>,
-    // 묶음에 있는 버퍼마다 `in_ring` 목록 안의 자리.
+    // For each buffer in a ring, its position in the `in_ring` list.
     ring_at: Box<[u16]>,
-    // 그룹마다의 받기 버퍼 장부. 돌려받을 때 그 그룹의 쥔 수를 줄인다.
+    // The per-group accounting of receive buffers. Giving a buffer back lowers its group's held count.
     groups: GroupBufs,
-    // 한 번이라도 꺼낸 버퍼(시험 빌드).
+    // Buffers taken at least once (test builds).
     #[cfg(test)]
     touched: Box<[bool]>,
 }
 
 impl Pool {
-    /// 버퍼 메모리를 만든다. 버퍼는 모두 빈 줄에 있다. 페이지가 버퍼보다 크면 메모리를 돌려주지 않는다.
+    /// Creates the buffer memory. Every buffer is on the free list. If a page is larger than a buffer, memory is
+    /// not released.
     pub(crate) fn new(sizes: Sizes) -> io::Result<Pool> {
         Ok(Pool {
             sizes,
@@ -102,22 +111,22 @@ impl Pool {
         self.sizes
     }
 
-    /// 그룹마다의 받기 버퍼 장부.
+    /// The per-group accounting of receive buffers.
     pub(crate) fn groups(&self) -> RefMut<'_, GroupBufs> {
         RefMut::map(self.inner.borrow_mut(), |inner| &mut inner.groups)
     }
 
-    /// 묶음들에 넣어 두었고 아직 조각을 하나도 넘기지 않은 버퍼 수.
+    /// The number of buffers put into rings that have not handed over any piece yet.
     pub(crate) fn ringed(&self) -> usize {
         self.inner.borrow().ringed
     }
 
-    /// 버퍼 `bid`의 시작 주소. 묶음의 항목에 적는다.
+    /// The start address of buffer `bid`. Written into a ring entry.
     pub(crate) fn buffer(&self, bid: u16) -> *mut u8 {
         self.mem.ptr(bid)
     }
 
-    /// 보낼 빈 버퍼를 꺼낸다. 빈 줄이 비었으면 `None`이다.
+    /// Takes a free buffer to send. `None` if the free list is empty.
     pub(crate) fn take(&self) -> Option<u16> {
         let mut inner = self.inner.borrow_mut();
         let (bid, cold) = inner.free.pop()?;
@@ -134,9 +143,10 @@ impl Pool {
         Some(bid)
     }
 
-    /// 묶음 `bgid`에 넣을 빈 버퍼를 꺼낸다. 빈 줄이 비었으면 `None`이다.
+    /// Takes a free buffer to put into ring `bgid`. `None` if the free list is empty.
     ///
-    /// 커널 묶음에 넣는 버퍼는 빌림이 없어야 한다(넣은 뒤 커널이 쓴다). 그래서 셀이 비었는지 다시 본다.
+    /// A buffer put into a kernel ring must have no borrows (the kernel writes to it once it is in). So it checks
+    /// again that the cell is free.
     pub(crate) fn take_for_ring(&self, bgid: u16) -> Option<u16> {
         let mut inner = self.inner.borrow_mut();
         let (bid, cold) = inner.free.pop()?;
@@ -164,8 +174,9 @@ impl Pool {
         Some(bid)
     }
 
-    /// 묶음 `bgid`의 받기 완료가 실어 온 버퍼 `bid`의 `len`바이트 조각을 그룹 `group`의 호출자 몫으로 넘긴다.
-    /// `more`는 완료의 `IORING_CQE_F_BUF_MORE`다. 첫 조각에서 그 버퍼가 그룹의 쥔 수에 든다.
+    /// Hands the `len`-byte piece of buffer `bid`, carried by a receive completion of ring `bgid`, over to the
+    /// caller for group `group`. `more` is the completion's `IORING_CQE_F_BUF_MORE`. On the first piece the buffer
+    /// is counted in the group's held count.
     pub(crate) fn received(
         &self,
         bid: u16,
@@ -192,7 +203,7 @@ impl Pool {
         if done {
             let inner = &mut *inner;
             inner.loc[at] = Loc::Held;
-            // 묶음 목록에서 뺀다. 끝의 것을 그 자리로 옮긴다.
+            // Remove it from the ring's list. The last one moves into its position.
             let list = &mut inner.in_ring[bgid as usize];
             let index = inner.ring_at[at] as usize;
             list.swap_remove(index);
@@ -205,11 +216,12 @@ impl Pool {
         Piece { start, first, done }
     }
 
-    /// 버퍼(조각)를 돌려받는다. 그 버퍼에 쥔 조각이 더 없고 커널이 다 썼으면 빈 줄 끝에 넣고, 받기로 넘어간
-    /// 버퍼면 그 그룹의 쥔 수를 줄인다. 보내는 중이면 패닉한다(돌려준 버퍼를 커널이 다른 받기에 다시 쓰면
-    /// 보내기가 다른 연결의 바이트를 내보낸다). 빈 줄로 갈 때 빌림([`bytes`](Pool::bytes),
-    /// [`spare`](Pool::spare))이 살아 있어도 패닉한다(그 버퍼를 커널이 받기에 쓰면 살아 있는 빌림과 커널의 쓰기가
-    /// 겹친다).
+    /// Takes a buffer (piece) back. If the buffer has no more pieces held and the kernel is done with it, it is
+    /// put at the end of the free list, and if it was handed out by a receive, its group's held count is lowered.
+    /// Panics if the buffer is sending (if the kernel reused a returned buffer for another receive, the send
+    /// would put out another connection's bytes). Also panics if a borrow ([`bytes`](Pool::bytes),
+    /// [`spare`](Pool::spare)) is alive when the buffer goes to the free list (if the kernel used that buffer
+    /// for a receive, the live borrow and the kernel's write would overlap).
     pub(crate) fn give(&self, bid: u16) {
         let mut inner = self.inner.borrow_mut();
         if !inner.state.give(bid) {
@@ -223,14 +235,16 @@ impl Pool {
                 );
                 to_free(&mut inner, bid);
             }
-            // 커널이 아직 이어 쓴다. 다 쓴 조각이 오거나 묶음의 등록을 풀 때 돌아간다.
+            // The kernel is still filling it. It returns when the final piece comes or when the ring is
+            // unregistered.
             Loc::Partial(_) => {}
             loc => unreachable!("buffer {bid} given back from {loc:?}"),
         }
     }
 
-    /// 묶음 `bgid`의 등록을 푼 뒤 그 안에 남은 버퍼를 거둔다. 조각을 넘기지 않은 버퍼는 빈 줄로 돌아간다. 부분
-    /// 사용 중인 버퍼는 커널이 다 쓴 것으로 치고, 쥔 조각이 없으면 빈 줄로, 있으면 마지막 조각이 돌아올 때 간다.
+    /// Reclaims the buffers left in ring `bgid` after it is unregistered. Buffers that handed over no piece return
+    /// to the free list. A partially used buffer is treated as done by the kernel; it goes to the free list if no
+    /// pieces are held, and otherwise when the last piece comes back.
     pub(crate) fn reclaim(&self, bgid: u16) {
         let mut inner = self.inner.borrow_mut();
         let Some(list) = inner.in_ring.get_mut(bgid as usize) else {
@@ -250,100 +264,108 @@ impl Pool {
                 }
             }
         }
-        // 목록의 할당은 그 bgid의 다음 묶음이 다시 쓴다.
+        // The list's allocation is reused by the next ring with that bgid.
         list.clear();
         inner.in_ring[bgid as usize] = list;
     }
 
-    /// 빈 줄의 버퍼 수(받기와 `alloc`에 쓸 수 있는 수). 묶음에 넣어 둔 버퍼는 세지 않는다.
+    /// The number of buffers on the free list (the number available to receives and `alloc`). Buffers put into
+    /// rings are not counted.
     pub(crate) fn free(&self) -> usize {
         self.inner.borrow().free.len()
     }
 
-    /// 루프가 시계를 읽어 [`release_due`](Pool::release_due)를 불러야 하는 가장 이른 시각. `None`이면 시계가
-    /// 필요 없다.
+    /// The earliest time the loop must read the clock and call [`release_due`](Pool::release_due). `None` if the
+    /// clock is not needed.
     pub(crate) fn release_deadline(&self) -> Option<Instant> {
         self.inner.borrow().free.deadline()
     }
 
-    /// 쓰지 않는 버퍼 메모리를 돌려줄 때가 됐으면 돌려준다(`release::FreeBufs::due`).
-    /// 돌려주기가 실패해 이 스레드의 돌려주기를 껐으면 그 오류다.
+    /// Releases unused buffer memory if it is time to (`release::FreeBufs::due`).
+    /// If releasing failed and this thread's releasing was turned off, returns that error.
     pub(crate) fn release_due(&self, now: Instant) -> io::Result<()> {
         let mut inner = self.inner.borrow_mut();
         inner.free.due(now, |bid| self.mem.release(bid))
     }
 
-    /// 실제 메모리가 붙은 버퍼 메모리의 바이트(시험 빌드).
+    /// The bytes of buffer memory with real memory attached (test builds).
     #[cfg(test)]
     pub(crate) fn resident(&self) -> usize {
         self.mem.resident()
     }
 
-    /// 빈 버퍼 스택(시험 빌드).
+    /// The stack of free buffers (test builds).
     #[cfg(test)]
     pub(crate) fn free_bufs(&self) -> Ref<'_, FreeBufs> {
         Ref::map(self.inner.borrow(), |inner| &inner.free)
     }
 
-    /// 한 번이라도 꺼낸 버퍼 수(시험 빌드).
+    /// The number of buffers taken at least once (test builds).
     #[cfg(test)]
     pub(crate) fn touched(&self) -> usize {
         self.inner.borrow().touched.iter().filter(|&&t| t).count()
     }
 
-    /// 받기로 넘어간 버퍼의 그룹(시험 빌드). 그 버퍼를 실어 온 묶음의 그룹이다.
+    /// The group of a buffer handed out by a receive (test builds). It is the group of the ring that carried the
+    /// buffer.
     #[cfg(test)]
     pub(crate) fn owner(&self, bid: u16) -> Option<Group> {
         self.inner.borrow().groups.owner(bid)
     }
 
-    /// 버퍼가 있는 자리(시험 빌드).
+    /// Where a buffer is (test builds).
     #[cfg(test)]
     pub(crate) fn loc(&self, bid: u16) -> Loc {
         self.inner.borrow().loc[bid as usize]
     }
 
-    /// 보내기를 시작하고 `buf`의 쓰는 범위의 시작 주소를 준다. 보내기 요청에 넣는다.
+    /// Starts a send and returns the start address of `buf`'s used range. It goes into the send request.
     pub(crate) fn start_send(&self, buf: &Buf) -> *const u8 {
         self.inner.borrow_mut().state.start_send(buf.bid);
         assert!(
             buf.end as usize <= self.sizes.buffer,
             "range out of the buffer"
         );
-        // SAFETY: start <= end <= 버퍼 크기라 그 버퍼 안이다.
+        // SAFETY: start <= end <= the buffer size, so it is inside that buffer.
         unsafe { self.buffer(buf.bid).add(buf.start as usize) }
     }
 
-    /// 보내기가 끝났다. `Sent` 완료를 전하기 바로 앞에서 부른다.
+    /// The send ended. Called right before delivering the `Sent` completion.
     pub(crate) fn end_send(&self, bid: u16) {
         self.inner.borrow_mut().state.end_send(bid);
     }
 
-    /// 버퍼의 쓰는 범위.
+    /// The buffer's used range.
     pub(crate) fn bytes(&self, buf: &Buf) -> Ref<'_, [u8]> {
         self.inner.borrow().state.check(buf.bid);
-        // `check`가 호출자 몫임을 보았으므로 커널은 이 범위에 쓰지 않는다: 묶음 밖이거나, INC 묶음에서 커널이 이미
-        // 쓴 조각이다(커널은 조각 뒤에만 이어 쓴다. 커널 6.12 `io_uring/kbuf.h` 141-155의 `io_kbuf_commit`이 항목
-        // 주소를 받은 만큼 앞으로 옮긴다). 빌림은 이 범위만 준다. 빌림이 사는 동안에도 이 버퍼는 빈 줄로 가지 않는다:
-        // 빈 줄로 보내는 `give`와 묶음에 넣기(`take_for_ring`)가 셀이 비었는지 보고 아니면 패닉한다.
+        // `check` saw that it is caller-owned, so the kernel does not write to this range: the buffer is outside
+        // any ring, or it is a piece the kernel already wrote in an INC ring (the kernel only continues after the
+        // piece; `io_kbuf_commit` in kernel 6.12 `io_uring/kbuf.h` 141-155 moves the entry address forward by the
+        // amount received). The borrow covers only this range. While the borrow lives, this buffer does not go to
+        // the free list: `give`, which sends it to the free list, and putting it into a ring (`take_for_ring`)
+        // check that the cell is free and panic otherwise.
         self.mem.get(buf.bid, buf.start as usize, buf.end as usize)
     }
 
-    /// 버퍼 뒤쪽 빈 곳(쓰는 범위의 끝부터 [`Buf::fill`]이 채울 수 있는 끝까지. INC 조각은 0바이트다).
+    /// The free space at the back of the buffer (from the end of the used range to the end [`Buf::fill`] can
+    /// fill; 0 bytes for an INC piece).
     pub(crate) fn spare(&self, buf: &mut Buf) -> RefMut<'_, [u8]> {
         self.inner.borrow().state.check(buf.bid);
-        // `check`가 호출자 몫임을 보았다. INC 조각은 빈 곳이 0바이트라 커널이 이어 쓰는 곳을 빌리지 않는다. 빌림이
-        // 사는 동안에도 이 버퍼는 빈 줄로 가지 않는다(`give`와 `take_for_ring`이 셀을 본다).
+        // `check` saw that it is caller-owned. An INC piece has 0 bytes of free space, so this does not borrow
+        // where the kernel continues writing. While the borrow lives, this buffer does not go to the free list
+        // (`give` and `take_for_ring` check the cell).
         self.mem.get_mut(buf.bid, buf.end as usize, buf.cap())
     }
 
-    /// 링의 Drop이 묶음 등록을 풀지 못했다. 커널이 이 메모리에 쓸 수 있으므로 매핑을 일부러 남긴다.
+    /// The ring's Drop could not unregister a buffer ring. The kernel may write to this memory, so the mapping is
+    /// deliberately leaked.
     pub(crate) fn leak(&self) {
         self.mem.leak();
     }
 }
 
-// 쥔 조각이 없고 커널이 쓰지 않는 버퍼를 빈 줄로 보낸다. 받기로 넘어간 버퍼면 그 그룹의 쥔 수를 줄인다.
+// Sends a buffer to the free list; it has no pieces held and the kernel does not write to it. If it was handed
+// out by a receive, lowers its group's held count.
 fn to_free(inner: &mut Inner, bid: u16) {
     debug_assert!(!inner.state.taken(bid), "buffer {bid} has pieces held");
     debug_assert!(

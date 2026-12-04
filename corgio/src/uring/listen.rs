@@ -1,5 +1,6 @@
-//! io_uring 길의 리슨: 스레드마다 SO_REUSEPORT 리슨 소켓을 열고 multishot accept를 건다. 커널이 들어오는
-//! 연결을 그 소켓들에 나누므로 `Balance`를 쓰지 않고, 연결을 다른 스레드로 넘기지도 않는다.
+//! Listening on the io_uring path: each thread opens an SO_REUSEPORT listening socket and arms a multishot accept.
+//! The kernel splits incoming connections between those sockets, so `Balance` is not used and connections are
+//! never handed to another thread.
 
 use super::socks::Socks;
 use crate::handler::{Backend, Context, Handler};
@@ -10,9 +11,10 @@ use std::io;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd};
 
-/// 주소마다 스레드 수만큼 리슨 소켓을 연다. 돌려주는 첫째 값은 스레드마다의 리슨 소켓 목록(`Builder::listen`
-/// 순서)이고, 둘째 값은 주소마다 실제로 묶인 주소다. 포트 0이면 첫 소켓에 커널이 고른 포트를 나머지 스레드도
-/// 쓴다. 열지 못하면 `listen <주소>: <이유>`인 오류다.
+/// Opens as many listening sockets per address as there are threads. The first returned value is the list of
+/// listening sockets per thread (in `Builder::listen` order), and the second is the address actually bound for
+/// each address. With port 0, the other threads also use the port the kernel chose for the first socket. If a
+/// socket cannot be opened, the error is `listen <address>: <reason>`.
 pub(crate) fn open(
     addrs: &[SocketAddr],
     threads: usize,
@@ -32,8 +34,8 @@ pub(crate) fn open(
     Ok((listeners, local_addrs))
 }
 
-/// SO_REUSEPORT 리슨 소켓 하나(논블로킹, `CLOEXEC`). 같은 주소에 스레드 수만큼 열면 커널이 들어오는 연결을 그
-/// 소켓들에 나눈다.
+/// One SO_REUSEPORT listening socket (non-blocking, `CLOEXEC`). When as many are opened on the same address as
+/// there are threads, the kernel splits incoming connections between those sockets.
 fn listener(addr: SocketAddr) -> io::Result<TcpListener> {
     let socket = Socket::new(
         Domain::for_address(addr),
@@ -54,16 +56,17 @@ fn socks<'c, M>(cx: &'c mut Context<'_, M>) -> &'c mut Socks {
     }
 }
 
-/// 리슨 소켓 `at`의 multishot accept를 다시 건다.
+/// Re-arms the multishot accept of listening socket `at`.
 pub(crate) fn rearm<M>(cx: &mut Context<'_, M>, listeners: &[TcpListener], at: usize) {
     #[cfg(test)]
     super::run::ACCEPT_REARMS.with(|count| count.set(count.get() + 1));
     socks(cx).accept(at, listeners[at].as_raw_fd());
 }
 
-/// accept 완료 하나. 새 연결이면 `TCP_NODELAY`를 켜고 표에 넣어 핸들러에 준다. 연결 하나에 그치는 오류면
-/// 건너뛴다. 그 밖의 오류는 핸들러에 알리고, multishot이 끝났으면 0.5초 뒤에 다시 건다(poll 길과 같은 값).
-/// 오류 없이 multishot이 끝났으면 곧바로 다시 건다. 핸들러를 불렀으면 `true`다.
+/// One accept completion. For a new connection, turns on `TCP_NODELAY`, puts it in the table, and gives it to the
+/// handler. An error that affects only one connection is skipped. Any other error is reported to the handler, and
+/// if the multishot has ended, it is re-armed 0.5 seconds later (the same value as the poll path). If the
+/// multishot ended without an error, it is re-armed right away. Returns `true` if the handler was called.
 pub(crate) fn on_accept<H: Handler>(
     handler: &mut H,
     cx: &mut Context<'_, H::Message>,
@@ -76,7 +79,8 @@ pub(crate) fn on_accept<H: Handler>(
         if !more {
             rearm(cx, listeners, at);
         }
-        // SAFETY: 커널이 이 프로세스에 새로 연 fd이고(accept의 결과), 다른 곳에서 쓰거나 닫지 않는다.
+        // SAFETY: the fd is one the kernel just opened for this process (the result of accept), and nothing else
+        // uses or closes it.
         let stream = unsafe { TcpStream::from_raw_fd(result) };
         match stream.set_nodelay(true) {
             Ok(()) => {

@@ -1,6 +1,6 @@
-//! 멈추기: 손잡이로 몇 번이든 멈출 수 있고, 런타임을 버리면 멈추고 기다리며, 스레드 하나가 패닉하면 런타임
-//! 전체가 멈춘다. 옛 준비 방식 테스트(`tests/stop.rs`)에서 옮겼다. 자던 스레드가 곧바로 끝나는지는
-//! `runtime`의 `stop_ends_idle_threads_promptly`가 본다.
+//! Stopping: the handle can stop the runtime any number of times, dropping the runtime stops it and waits, and
+//! if one thread panics the whole runtime stops. Moved from the old readiness-based tests (`tests/stop.rs`).
+//! Whether a sleeping thread ends promptly is checked by `stop_ends_idle_threads_promptly` in `runtime`.
 
 use crate::common::builder;
 use corgio::{Completion, Context, Handler, Sock};
@@ -11,10 +11,11 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const THREADS: usize = 4;
-// "곧바로"의 기준. 자던 스레드를 깨워 끝내는 데는 보통 1밀리초도 걸리지 않는다. 느린 CI를 감안해 넉넉히 잡는다.
+// The bound for "promptly". Waking a sleeping thread and ending it usually takes less than 1 millisecond. It is
+// set generously to allow for slow CI.
 const PROMPT: Duration = Duration::from_secs(2);
 
-// 버려진 횟수를 세는 핸들러. 메시지를 받으면 패닉한다.
+// A handler that counts how many times it is dropped. It panics when it receives a message.
 struct Probe {
     dropped: Arc<AtomicUsize>,
 }
@@ -60,7 +61,7 @@ fn start() -> (corgio::Runtime<&'static str>, Arc<AtomicUsize>) {
 fn stop_is_idempotent_and_works_from_a_handle() {
     let (runtime, dropped) = start();
     let handle = runtime.handle().clone();
-    // join으로 막혀 있는 스레드 대신 다른 스레드가 손잡이로 멈춘다.
+    // Instead of the thread blocked in join, another thread stops the runtime with the handle.
     let stopper = thread::spawn(move || {
         thread::sleep(Duration::from_millis(50));
         handle.stop();
@@ -88,7 +89,7 @@ fn handler_panic_stops_every_thread_and_resurfaces_in_join() {
         .send(1, "deliberate panic in a handler (expected by the test)")
         .unwrap();
 
-    // 누구도 stop을 부르지 않았지만, 패닉한 스레드가 나머지를 멈추므로 join은 돌아온다.
+    // Nobody calls stop, but the panicking thread stops the rest, so join returns.
     let begin = Instant::now();
     let joined = panic::catch_unwind(AssertUnwindSafe(|| runtime.join()));
     assert!(begin.elapsed() < PROMPT);

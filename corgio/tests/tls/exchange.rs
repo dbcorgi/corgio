@@ -1,10 +1,10 @@
-//! 주고받기: 서버 쪽과 클라이언트 쪽 왕복, 큰 데이터의 바이트 정확성.
+//! Exchange: round trips on the server side and the client side, and byte accuracy for large data.
 
 use crate::common::*;
 use std::io::{Read, Write};
 
-// 이 테스트가 잡는 결함: 서버 쪽이 첫 비행(`prefix`의 답, 그 뒤의 핸드셰이크 메시지)을 보내지 않음, 핸드셰이크
-// 뒤 받기를 다시 걸지 않음.
+// Defects this test catches: the server side does not send its first flight (the reply to `prefix` and the
+// handshake messages after it), or does not re-arm the receive after the handshake.
 #[test]
 fn server_side_round_trips() {
     let pki = Pki::new();
@@ -18,7 +18,8 @@ fn server_side_round_trips() {
             client.read_exact(&mut echoed).unwrap();
             assert_eq!(echoed, message);
         }
-        // 이쪽이 끝내면 런타임도 close_write로 끝낸다. close_notify를 받으면 read_to_end가 끝난다.
+        // When this side finishes, the runtime finishes too with close_write. read_to_end ends on receiving
+        // close_notify.
         client.conn.send_close_notify();
         client.flush().unwrap();
         let mut rest = Vec::new();
@@ -31,7 +32,8 @@ fn server_side_round_trips() {
     }
 }
 
-// 이 테스트가 잡는 결함: 연결이 맺어지기 전에 첫 비행을 보냄, 이름(SNI)을 싣지 않음.
+// Defects this test catches: the first flight is sent before the connection is established, or the name (SNI)
+// is not included.
 #[test]
 fn client_side_round_trips_with_the_server_name() {
     let pki = Pki::new();
@@ -47,7 +49,7 @@ fn client_side_round_trips_with_the_server_name() {
         for at in 0..5 {
             let message = format!("request {at}").into_bytes();
             expected.extend_from_slice(&message);
-            // 맺어지기 전에 넣은 평문은 맺어진 자리에서 쓴다.
+            // Plaintext put in before the connection is established is written once it is established.
             runtime.call(move |host, cx| {
                 let conn = host.conn(id);
                 conn.out.extend_from_slice(&message);
@@ -77,8 +79,9 @@ fn client_side_round_trips_with_the_server_name() {
     }
 }
 
-// 이 테스트가 잡는 결함: `read_tls`가 덜 받은 뒤 `advance`를 잘못해 바이트를 잃거나 겹침, 덜 보낸 `Sent` 뒤
-// 나머지를 다시 보내지 않음. 상대의 받는 버퍼가 작아 런타임의 보내기는 덜 보내고 끝나는 일이 잦다.
+// Defects this test catches: after `read_tls` takes only part, a wrong `advance` loses or duplicates bytes, or
+// the rest is not sent again after a partial `Sent`. The peer's receive buffer is small, so the runtime's sends
+// often end partially sent.
 #[test]
 fn a_mebibyte_each_way_keeps_every_byte() {
     let pki = Pki::new();
@@ -93,8 +96,8 @@ fn a_mebibyte_each_way_keeps_every_byte() {
     }
 }
 
-// 이 테스트가 잡는 결함: 덜 보낸 `Sent` 뒤 나머지를 다시 보내지 않음, 한도에 찬 `write` 뒤 다시 쓴 바이트가
-// 어긋남. 300 KB 응답 하나를 한 번에 쓴다.
+// Defects this test catches: the rest is not sent again after a partial `Sent`, or bytes written again after a
+// `write` that hit the limit are misaligned. A single 300 KB reply is written at once.
 #[test]
 fn a_300_kb_reply_written_at_once_arrives_whole() {
     let pki = Pki::new();

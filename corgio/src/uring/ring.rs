@@ -1,10 +1,11 @@
-//! 스레드 하나의 링: 요청 넣기, 제출과 기다리기를 `io_uring_enter` 한 번으로, 완료 거두기, 버릴 때 걸린 요청을
-//! 모두 취소하고 기다리기.
+//! The ring of one thread: putting in requests, submitting and waiting with one `io_uring_enter`, reaping
+//! completions, and on drop cancelling all pending requests and waiting for them.
 //!
-//! 「요청이 가리키는 메모리」 규칙: 링에 넣는 요청이 가리키는 메모리는 그 요청의 마지막 완료가 올 때까지 산다.
-//! 받기와 보내기는 버퍼 묶음(`Pool`, 링이 `Rc`로 쥔다)을, eventfd 읽기는 링이 쥔 8바이트를, connect는 요청 표가
-//! 쥔 주소(`Box`)를 가리킨다. 링은 소켓 표의 첫 필드라 요청 표보다 먼저 버려지고, 버려질 때 걸린 요청을 모두
-//! 끝낸다. 나머지 요청은 메모리를 가리키지 않는다.
+//! The "Memory a request points to" rule: the memory a request put in the ring points to lives until that
+//! request's last completion comes. Receives and sends point to the buffer pool (`Pool`, which the ring holds
+//! through an `Rc`), the eventfd read to 8 bytes the ring holds, and connect to an address (`Box`) the request table
+//! holds. The ring is the first field of the socket table, so it is dropped before the request table, and when
+//! dropped it finishes all pending requests. The other requests do not point to memory.
 
 use super::pool::Pool;
 use super::rings::Rings;
@@ -15,26 +16,28 @@ use std::io;
 use std::rc::Rc;
 use std::time::Duration;
 
-// Drop이 넣는 취소 요청의 `user_data`. 요청 표의 번호는 자리 번호 부분이 u32::MAX일 수 없어 겹치지 않는다
-// (`slab::Slab::insert`).
+// The `user_data` of the cancel request Drop puts in. A request table number cannot have u32::MAX as its slot
+// number part, so they do not overlap (`slab::Slab::insert`).
 const DROP_CANCEL: u64 = u64::MAX;
 
 pub(crate) struct Ring {
     ring: IoUring,
-    // 링에 등록한 버퍼 묶음. Drop에서 걸린 요청이 다 끝나고 등록을 푼 뒤에 이 참조를 버린다.
+    // The buffer pool registered with the ring. Drop drops this reference after all pending requests have ended
+    // and the registration is undone.
     pool: Rc<Pool>,
-    // 완료가 다 오지 않은 요청 수. 완료가 `IORING_CQE_F_MORE` 없이 오면 그 요청은 끝났다.
+    // The number of requests whose completions have not all come. A request has ended when a completion comes
+    // without `IORING_CQE_F_MORE`.
     inflight: usize,
-    // `io_uring_enter`를 부른 횟수.
+    // The number of `io_uring_enter` calls.
     enters: u64,
-    // eventfd 읽기가 쓰는 8바이트. Drop이 걸린 요청을 끝내지 못하면 일부러 남긴다.
+    // The 8 bytes the eventfd read uses. If Drop cannot finish the pending requests, it leaks them on purpose.
     wake_buf: Option<Box<u64>>,
-    /// 그룹마다의 받기 묶음. Drop에서 걸린 요청이 다 끝난 뒤에 모두 해제한다.
+    /// The receive buffer ring of each group. Drop frees them all after all pending requests have ended.
     pub(crate) rings: Rings,
 }
 
 impl Ring {
-    /// `inc`이면 받기 묶음을 모두 `IOU_PBUF_RING_INC`로 등록한다([`Rings::new`]).
+    /// If `inc`, every receive buffer ring is registered with `IOU_PBUF_RING_INC` ([`Rings::new`]).
     pub(crate) fn new(ring: IoUring, pool: Rc<Pool>, inc: bool) -> Ring {
         Ring {
             ring,
@@ -50,19 +53,21 @@ impl Ring {
         self.enters
     }
 
-    /// eventfd 읽기가 쓸 8바이트의 주소. 링이 버려질 때까지 산다.
+    /// The address of the 8 bytes the eventfd read uses. It lives until the ring is dropped.
     pub(crate) fn wake_buf(&mut self) -> *mut u8 {
         let buf = self.wake_buf.as_mut().expect("the ring is alive");
         (&mut **buf as *mut u64).cast()
     }
 
-    /// 요청을 제출 큐에 넣는다. 큐가 차 있으면 먼저 제출한다(그 enter도 센다). 그 제출이 실패하면 패닉한다.
+    /// Puts a request in the submission queue. If the queue is full, submits first (that enter is counted too).
+    /// Panics if that submission fails.
     ///
-    /// 넣는 요청은 모두 모듈 문서의 「요청이 가리키는 메모리」 규칙을 지킨다.
+    /// Every request put in follows the "Memory a request points to" rule in the module documentation.
     pub(crate) fn push(&mut self, entry: squeue::Entry) {
         loop {
-            // SAFETY: 모듈 문서의 「요청이 가리키는 메모리」 규칙: 요청이 가리키는 메모리는 그 요청의 마지막
-            // 완료가 올 때까지 산다. 호출하는 곳(`socks`)이 그 규칙대로 요청을 만든다.
+            // SAFETY: the "Memory a request points to" rule in the module documentation: the memory a request
+            // points to lives until that request's last completion comes. The caller (`socks`) builds requests
+            // by that rule.
             if unsafe { self.ring.submission().push(&entry) }.is_ok() {
                 self.inflight += 1;
                 return;
@@ -76,12 +81,14 @@ impl Ring {
         }
     }
 
-    /// 링크로 묶은 요청들을 한꺼번에 제출 큐에 넣는다. 자리가 모자라면 아무것도 넣지 않고 먼저 제출한 뒤 다시
-    /// 넣는다. 그래서 묶은 요청이 서로 다른 제출로 갈라지지 않는다(갈라지면 제출 끝에 남은 링크 머리가 io-wq로
-    /// 넘어가 뒤 요청보다 늦게 돌 수 있다). `IO_LINK`·`IO_HARDLINK`로 잇는 요청은 모두 이것으로 넣는다.
+    /// Puts linked requests in the submission queue together. If there is not enough room, it puts nothing in,
+    /// submits first, and then puts them in. So linked requests are never split across submissions (if split, a
+    /// link head left at the end of a submission could move to io-wq and run later than the following request).
+    /// Every request linked with `IO_LINK` or `IO_HARDLINK` is put in through this.
     pub(crate) fn push_linked(&mut self, entries: &[squeue::Entry]) {
         loop {
-            // SAFETY: `push`와 같다. 모듈 문서의 「요청이 가리키는 메모리」 규칙대로 만든 요청이다.
+            // SAFETY: the same as `push`. The requests are built by the "Memory a request points to" rule in the
+            // module documentation.
             if unsafe { self.ring.submission().push_multiple(entries) }.is_ok() {
                 self.inflight += entries.len();
                 return;
@@ -95,21 +102,22 @@ impl Ring {
         }
     }
 
-    /// 제출 큐에 쌓여 아직 제출하지 않은 요청 수(시험 빌드).
+    /// The number of requests queued in the submission queue and not yet submitted (test build).
     #[cfg(test)]
     pub(crate) fn sq_len(&mut self) -> usize {
         self.ring.submission().len()
     }
 
-    /// 쌓인 요청을 제출하고 기다린다. 어느 경우든 `io_uring_enter`는 한 번이다.
+    /// Submits the queued requests and waits. In every case there is one `io_uring_enter`.
     ///
-    /// - `None`: 완료가 하나 올 때까지 기한 없이 기다린다(`submit_and_wait(1)`).
-    /// - `Some(0)`(할 일이 남았다): 기다리지 않는다. `GETEVENTS`를 붙여야 `DEFER_TASKRUN`의 task work가 돌아
-    ///   새 완료가 큐에 들어오므로, `submit()`(`GETEVENTS` 없음) 대신 `enter`를 직접 부른다.
-    /// - `Some(d)`: 완료가 하나 오거나 `d`가 지날 때까지 기다린다(EXT_ARG). 시간이 다 되면 `ETIME`이다.
+    /// - `None`: waits with no deadline until one completion comes (`submit_and_wait(1)`).
+    /// - `Some(0)` (work remains): does not wait. The task work of `DEFER_TASKRUN` runs and new completions enter
+    ///   the queue only with `GETEVENTS`, so it calls `enter` directly instead of `submit()` (no `GETEVENTS`).
+    /// - `Some(d)`: waits until one completion comes or `d` passes (EXT_ARG). When time runs out it is `ETIME`.
     ///
-    /// `ETIME`, `EINTR`, `EBUSY`·`EAGAIN`(완료 큐가 넘쳐 커널이 더 받지 못함)은 실패가 아니다. 거둘 수 있는
-    /// 완료를 거둔 뒤 다시 기다린다. 그 밖의 오류는 돌려준다.
+    /// `ETIME`, `EINTR`, and `EBUSY` or `EAGAIN` (the completion queue overflowed and the kernel cannot take
+    /// more) are not failures. It waits again after reaping the completions that can be reaped. Other errors are
+    /// returned.
     pub(crate) fn enter(&mut self, timeout: Option<Duration>) -> io::Result<()> {
         self.enters += 1;
         let result = match timeout {
@@ -117,8 +125,8 @@ impl Ring {
             Some(wait) if wait.is_zero() => {
                 let pending = self.ring.submission().len() as u32;
                 let getevents = EnterFlags::GETEVENTS.bits();
-                // SAFETY: 제출 큐에 든 요청은 모두 「요청이 가리키는 메모리」 규칙을 지킨다(`push`). 인자
-                // 구조체는 넘기지 않는다.
+                // SAFETY: every request in the submission queue follows the "Memory a request points to" rule
+                // (`push`). No argument struct is passed.
                 unsafe {
                     self.ring
                         .submitter()
@@ -145,8 +153,9 @@ impl Ring {
         }
     }
 
-    /// 완료 큐에서 완료 하나를 꺼낸다. 요청이 끝났는지(`more` 없음)는 여기서 센다: 핸들러가 묶음 중간에
-    /// 패닉해도 거둔 완료가 모두 세어져 있어야 Drop이 이미 온 완료를 기다리며 멈추지 않는다.
+    /// Takes one completion out of the completion queue. Whether the request has ended (no `more`) is counted
+    /// here: even if the handler panics in the middle of a batch, every reaped completion must already be counted
+    /// so that Drop does not hang waiting for completions that have already come.
     pub(crate) fn next(&mut self) -> Option<cqueue::Entry> {
         let entry = self.ring.completion().next()?;
         if !cqueue::more(entry.flags()) {
@@ -157,19 +166,20 @@ impl Ring {
 }
 
 impl Drop for Ring {
-    // 걸린 요청이 버퍼 묶음과 eventfd 읽기의 8바이트, connect의 주소를 가리킬 수 있으므로, 모두 취소하고 완료가
-    // 다 온 뒤에 묶음의 등록을 푼다. 기다리거나 풀다 실패하면 그 메모리를 일부러 남긴다(풀면 커널이 그 메모리에
-    // 쓸 수 있다). 스레드가 끝날 때(멈춤, 오류, 핸들러 패닉으로 풀릴 때) 여기에 온다.
+    // Pending requests can point to the buffer pool, the 8 bytes of the eventfd read, and connect addresses, so
+    // it cancels them all and unregisters the buffer rings after every completion has come. If waiting or
+    // unregistering fails, it leaks that memory on purpose (if freed, the kernel could write to it). It gets
+    // here when the thread ends (on stop, on error, or when unwinding from a handler panic).
     fn drop(&mut self) {
         if self.inflight > 0 {
             let cancel = opcode::AsyncCancel2::new(CancelBuilder::any())
                 .build()
                 .user_data(DROP_CANCEL);
-            // SAFETY: 메모리를 가리키지 않는 요청이다.
+            // SAFETY: the request points to no memory.
             if unsafe { self.ring.submission().push(&cancel) }.is_err() {
-                // 제출 큐가 찼으면 먼저 제출하고 한 번 더 넣어 본다.
+                // If the submission queue is full, submits first and tries putting it in once more.
                 let pushed = self.ring.submit().is_ok()
-                    // SAFETY: 위와 같다.
+                    // SAFETY: the same as above.
                     && unsafe { self.ring.submission().push(&cancel) }.is_ok();
                 if !pushed {
                     return self.leak();
@@ -192,34 +202,35 @@ impl Drop for Ring {
 }
 
 impl Ring {
-    /// 그룹 `group`의 받기 묶음을 만들어 등록하고 그 bgid를 돌려준다([`Rings::add`]).
+    /// Creates and registers the receive buffer ring of group `group` and returns its bgid ([`Rings::add`]).
     pub(crate) fn add_group(&mut self, group: Group) -> io::Result<u16> {
         self.rings.add(&self.ring, group)
     }
 
-    /// 그룹이 없어졌다([`Rings::remove_group`]). 곧바로 해제했으면 `true`다.
+    /// The group is gone ([`Rings::remove_group`]). `true` if the buffer ring was freed right away.
     pub(crate) fn remove_group(&mut self, group: Group) -> bool {
         self.rings.remove_group(&self.ring, &self.pool, group)
     }
 
-    /// 없어진 그룹의 묶음을 마지막 받기가 끝난 뒤 해제한다([`Rings::retire`]).
+    /// Frees the buffer ring of a removed group after its last receive ends ([`Rings::retire`]).
     pub(crate) fn retire(&mut self, bgid: u16) {
         self.rings.retire(&self.ring, &self.pool, bgid);
     }
 
-    /// 묶음 `bgid`에 빈 버퍼 하나를 넣는다([`Rings::publish`]).
+    /// Puts one free buffer in buffer ring `bgid` ([`Rings::publish`]).
     pub(crate) fn publish(&mut self, bgid: u16) -> bool {
         self.rings.publish(&self.pool, bgid)
     }
 
-    /// 걸린 받기가 없는 묶음의 버퍼를 빈 줄로 거둔다([`Rings::withdraw`]).
+    /// Withdraws the buffers of a buffer ring with no armed receive to the free list ([`Rings::withdraw`]).
     pub(crate) fn withdraw(&mut self, bgid: u16) -> io::Result<()> {
         self.rings.withdraw(&self.ring, &self.pool, bgid)
     }
 }
 
 impl Ring {
-    // 걸린 요청을 끝내지 못했거나 묶음의 등록을 풀지 못했다. 커널이 쓸 수 있는 메모리를 남긴다.
+    // The pending requests could not be finished or a buffer ring could not be unregistered. Leaks the memory the
+    // kernel may write to.
     fn leak(&mut self) {
         self.pool.leak();
         if let Some(buf) = self.wake_buf.take() {

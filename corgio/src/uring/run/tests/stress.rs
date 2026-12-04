@@ -1,12 +1,14 @@
-//! 그룹 묶음·한 번 받기·받기 취소·닫기·그룹 제거를 섞은 부하(검수 final6 P2-1의 재현). 연결이 모두 끝난 뒤
-//! 스레드마다 남은 연결이 없고 버퍼가 모두 공용 풀로 돌아왔는지 본다. 받은 조각, 놓는 조각, 보내기가 끝난
-//! 버퍼마다 바이트가 그 연결 흐름의 무늬와 같은지도 본다.
+//! A load that mixes group buffer rings, one-shot receive, receive cancellation, closing, and group removal (a
+//! reproduction of review final6 P2-1). After all connections end, it checks that no thread has connections
+//! left and that every buffer is back in the shared pool. It also checks, for every received piece, released
+//! piece, and buffer whose send finished, that the bytes match the pattern of that connection's stream.
 //!
-//! 길은 `CORGIO_TEST_IO=poll`이면 poll, 아니면 io_uring이다(쓸 수 없으면 건너뛴다).
+//! The path is poll if `CORGIO_TEST_IO=poll`, and io_uring otherwise (skipped if unavailable).
 //!
-//! 이 부하가 커널의 multishot 받기 깨움 버그를 드러냈다(`uring::kernel`): 6.12.77에서는 io_uring 길이 10번 모두
-//! 멈췄고 6.12.110과 6.12.115에서는 10번 모두 통과했다. 그 버그가 있는 커널에서는 io_uring 길을 쓸 수 없으므로
-//! 이 테스트도 건너뛴다. 12초가 걸려 `#[ignore]`로 두고 `--ignored`로 돌린다.
+//! This load exposed the kernel's multishot receive wakeup bug (`uring::kernel`): on 6.12.77 the io_uring path
+//! got stuck in all 10 runs, and on 6.12.110 and 6.12.115 it passed all 10 runs. The io_uring path cannot be
+//! used on a kernel with that bug, so this test is skipped there too. It takes 12 seconds, so it is marked
+//! `#[ignore]` and run with `--ignored`.
 
 use super::available;
 use crate::{Buf, Builder, Completion, Context, Group, Handler, Io, Sock, TimerId};
@@ -50,7 +52,7 @@ fn token(id: u64, kind: u64, seq: u64) -> u64 {
 struct Conn {
     sock: Sock,
     seed: u64,
-    // 다음에 올 흐름의 자리.
+    // The position in the stream of the next byte to come.
     next: u64,
     seq: u64,
     recv_on: bool,
@@ -60,7 +62,7 @@ struct Conn {
     close_after_send: bool,
     doomed: bool,
     own_group: Option<Group>,
-    // 보내는 중인 버퍼와 그 바이트가 흐름에서 시작하는 자리.
+    // The buffer being sent and the position in the stream where its bytes start.
     sending: Option<(Buf, u64)>,
 }
 
@@ -75,7 +77,7 @@ struct Stress {
     groups: Vec<Group>,
     held: Vec<(Buf, u64, u64)>,
     starved: Vec<u64>,
-    // 끝까지 받은 연결(상대 포트)의 받은 바이트.
+    // The bytes received by connections (by peer port) that received to the end.
     finished: Arc<Mutex<HashMap<u64, u64>>>,
     timer: bool,
 }
@@ -143,11 +145,11 @@ impl Stress {
             conn.recv_on = false;
         }
         if roll < 8 && conn.sending.is_none() {
-            // 받은 조각을 그대로 보낸다.
+            // Sends the received piece as is.
             cx.send(sock, &buf, token(id, SEND, 0));
             conn.sending = Some((buf, at));
         } else if roll < 14 && conn.sending.is_none() {
-            // 새 버퍼에 옮겨 보낸다(TLS 스트림과 같은 길).
+            // Copies it into a new buffer and sends that (the same way as the TLS stream).
             match cx.alloc() {
                 Some(mut copy) => {
                     let len = buf.len();
@@ -179,7 +181,7 @@ impl Stress {
             cx.cancel_recv(sock, token(id, CANCEL, 0));
             conn.recv_on = false;
             if extra >= 995 {
-                // 취소 바로 뒤에 다시 건다.
+                // Re-arms right after the cancel.
                 self.arm(cx, id);
             }
         }
@@ -266,7 +268,7 @@ impl Handler for Stress {
                 conn.recv_on = false;
                 let code = error.raw_os_error();
                 if code == Some(libc::ECANCELED) {
-                    // 다시 거는 것은 취소의 `Done`에서 한다.
+                    // Re-arming happens at the cancel's `Done`.
                 } else if code == Some(libc::ENOBUFS) {
                     self.starved.push(id);
                     self.release_held(cx, 0);
@@ -334,7 +336,7 @@ impl Handler for Stress {
     }
 }
 
-// 연결 하나: 무늬를 쓰고 쓰기를 닫은 뒤 서버가 닫을 때까지 읽는다.
+// One connection: writes the pattern, shuts down writing, and then reads until the server closes.
 fn live_client(
     addr: SocketAddr,
     rng: &mut Rng,
@@ -399,7 +401,7 @@ fn live_client(
     }
 }
 
-// 서버가 아무 때나 닫는 연결: 쓰다가 오류가 나면 그만둔다.
+// A connection the server closes at any time: stops if writing fails.
 fn doomed_client(addr: SocketAddr, rng: &mut Rng) {
     let Ok(mut stream) = TcpStream::connect(addr) else {
         return;
@@ -431,7 +433,7 @@ fn doomed_client(addr: SocketAddr, rng: &mut Rng) {
     }
 }
 
-// 스레드 하나의 끝 상태: 남은 연결, 빈 버퍼 수, 쥔 버퍼 수.
+// The final state of one thread: remaining connections, free buffer count, and held buffer count.
 type Settled = (usize, usize, usize);
 
 fn run(threads: usize, buffers: usize, load: Duration) {
@@ -499,7 +501,7 @@ fn run(threads: usize, buffers: usize, load: Duration) {
     for client in clients {
         client.join().unwrap();
     }
-    // 연결이 모두 닫히고 쥔 버퍼를 놓을 때까지 기다린다.
+    // Waits until all connections are closed and the held buffers are released.
     let settle = Instant::now() + Duration::from_secs(5);
     let mut report = Vec::new();
     for thread in 0..threads {
@@ -534,7 +536,8 @@ fn run(threads: usize, buffers: usize, load: Duration) {
     );
     for (thread, (conns, free, held)) in report.iter().enumerate() {
         assert_eq!(*conns, 0, "thread {thread} still has connections");
-        // INC에서 커널이 이어 쓰던 버퍼는 남은 그룹(4개)의 묶음에 하나씩까지 남는다.
+        // Under INC, up to one buffer the kernel was still writing into remains in the buffer ring of each
+        // remaining group (4).
         assert_eq!(
             free + held,
             buffers,
@@ -544,8 +547,8 @@ fn run(threads: usize, buffers: usize, load: Duration) {
     }
 }
 
-/// 검수 final6 P2-1. 잡는 결함: 받기가 켜진 연결이 상대가 끊은 뒤에도 EOF나 오류를 받지 못하고 멈추거나, 버퍼가
-/// 공용 풀로 돌아오지 않는다.
+/// Review final6 P2-1. Defect caught: a connection with receiving on gets stuck without receiving EOF or an
+/// error after the peer disconnects, or buffers do not come back to the shared pool.
 #[test]
 #[ignore = "a 12 s load test; run it with --ignored"]
 fn mixed_load_leaves_no_connection_or_buffer_behind() {

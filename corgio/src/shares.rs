@@ -1,77 +1,82 @@
-//! 스레드 하나의 그룹과 몫. 일이 큐에 들어 있는 그룹 가운데 다음에 일할 그룹을 고른다.
+//! The groups and shares of one thread. Picks, among the groups with jobs in their queues, the group to work next.
 //!
-//! 그룹마다 큐(먼저 온 것이 먼저 나간다) 하나와 몫, 가상 시간이 있다. 그룹의 일이 돌고 나면 그 일에 든
-//! 값(받은 바이트)을 몫으로 나눠 그 그룹의 가상 시간에 더하고, 다음 일은 큐가 비지 않은 그룹 가운데 가상
-//! 시간이 가장 작은 그룹에서 꺼낸다.
-//! 그래서 큐가 계속 차 있는 그룹들은 값을 몫에 비례해 나눠 쓰고, 혼자 큐가 차 있는 그룹은 몫과 상관없이
-//! 전부를 쓴다. glommio의 태스크 큐
-//! (`executor/mod.rs`의 `TaskQueue::account_vruntime`과 `run_one_task_queue`)와 Linux CFS가 쓰는
-//! 방식이다.
+//! Each group has a queue (first in, first out), a share, and a virtual time. After a group's job runs, the
+//! cost of that job (the bytes received) divided by the share is added to the group's virtual time, and the next
+//! job is taken from the group with the smallest virtual time among those whose queues are not empty.
+//! So groups whose queues stay full split the cost in proportion to their shares, and a group that alone has a
+//! full queue uses everything regardless of its share. This is the method used by glommio's task queues
+//! (`TaskQueue::account_vruntime` and `run_one_task_queue` in `executor/mod.rs`) and by Linux CFS.
 //!
-//! 큐가 비어 있던 그룹은 쉬는 동안 몫을 모아 두지 못한다. 다시 일이 생기면 그 그룹의 가상 시간을, 그때
-//! 일하고 있는 그룹들의 가장 작은 가상 시간(`floor`)보다 작게 두지 않는다. glommio(`maybe_activate`)는
-//! 이때 가상 시간을 그 값으로 덮어써서 더 쓴 것까지 잊지만, 여기서는 CFS(`place_entity`)처럼 둘 중 큰
-//! 쪽을 쓴다. 읽을 것이 드문드문 오는 그룹은 큐가 자주 비므로, 빌 때마다 더 쓴 것을 잊으면 몫이 지켜지지
-//! 않는다. 더 쓴 양은 많아야 일 하나의 값이다(일은 도중에 끊지 않는다).
+//! A group whose queue was empty cannot save up its share while it rests. When it gets work again, its virtual
+//! time is not set lower than the smallest virtual time of the groups working at that moment (`floor`). glommio
+//! (`maybe_activate`) overwrites the virtual time with that value at this point, forgetting even what the group
+//! overused, but here the larger of the two is used, as CFS (`place_entity`) does. A group whose reads arrive
+//! sparsely empties its queue often, so forgetting the overuse each time it empties would break the shares. The
+//! overuse is at most the cost of one job (a job is not cut off midway).
 //!
-//! `floor`는 마지막으로 일을 꺼낼 때의 값이라, 그 일의 값이 매겨지기 전의 자리다. 그래서 일이 도는
-//! 동안 다시 큐에 들어간 그룹은 그 일 하나의 값만큼 앞선 자리에서 시작할 수 있다. 덜 쓴 그룹만 이 자리를
-//! 얻으므로 쌓이지는 않는다.
+//! `floor` is the value when a job was last taken out, so it is the position before that job's cost is charged.
+//! So a group that re-enters the queue while a job runs can start from a position ahead by the cost of that one
+//! job. Only groups that used less get this position, so it does not accumulate.
 //!
-//! 이 모듈은 시계를 보지 않고, 큐에 들어가는 것이 무엇인지도 모른다. 값은 부르는 쪽이 재서 준다.
+//! This module does not look at the clock and does not know what goes into the queues. The caller measures and
+//! gives the cost.
 
 use std::cmp::Reverse;
 use std::collections::binary_heap::PeekMut;
 use std::collections::{BinaryHeap, VecDeque};
 use std::io;
 
-// 번호 = 세대(위 32비트) | 자리 번호(아래 32비트).
+// number = generation (upper 32 bits) | slot number (lower 32 bits).
 const _: () = assert!(usize::BITS == 64);
 
-/// 그룹에 줄 수 있는 가장 큰 몫. 몫은 1부터 이 값까지의 정수다
+/// The largest share a group can have. A share is an integer from 1 up to this value
 /// ([`Context::create_group`](crate::Context::create_group),
-/// [`Context::set_share`](crate::Context::set_share)). Linux cgroup v2의 `cpu.weight`와 같은 범위다.
+/// [`Context::set_share`](crate::Context::set_share)). The same range as `cpu.weight` in Linux cgroup v2.
 pub const MAX_SHARE: u32 = 10_000;
 
-/// 기본 그룹([`Group::default`])이 처음에 갖는 몫. 다른 그룹의 몫은 이 값에 견주어 정하면 된다.
-/// `cpu.weight`의 기본값과 같다.
+/// The share the default group ([`Group::default`]) starts with. Set the shares of other groups relative to this
+/// value. The same as the default of `cpu.weight`.
 pub const DEFAULT_SHARE: u32 = 100;
 
-/// 스레드가 맡은 소켓이 받는 바이트를 몫에 따라 나눠 갖는 그룹을 가리키는 번호.
+/// The number of a group whose sockets on a thread split the bytes they receive by share.
 ///
-/// 스레드 하나가 맡은 연결을 사용자 코드가 정한 기준으로 묶어, 연결이 많거나 받는 것이 많은 묶음이
-/// 스레드를 차지하지 못하게 하는 데 쓴다. [`Context::create_group`](crate::Context::create_group)으로
-/// 몫을 주어 그룹을 만들고, [`Context::set_group`](crate::Context::set_group)으로 소켓을 그 그룹에
-/// 넣는다. 그룹은 스레드마다 따로 있다. 번호는 그것을 만든 스레드에서만 뜻이 있고, 스레드를 건너
-/// 몫을 맞추는 일은 없다.
+/// Used to bundle the connections a thread handles by criteria the user code chooses, so that a bundle with many
+/// connections or much to receive cannot take over the thread. Create a group with a share using
+/// [`Context::create_group`](crate::Context::create_group), and put sockets into it with
+/// [`Context::set_group`](crate::Context::set_group). Groups exist separately per thread. A number has meaning
+/// only on the thread that created it, and shares are not balanced across threads.
 ///
-/// # 나누는 것
+/// # What is shared
 ///
-/// 나누는 것은 받은 바이트다.
+/// What is shared is the bytes received.
 ///
-/// - 받기가 걸린 소켓이 있는 그룹이 둘 이상일 때만 나눈다. 그런 그룹이 하나 이하이면 몫을 보지 않고 받기가
-///   걸린 소켓마다 루프 한 바퀴에 한 번 읽는다(버퍼 하나, 직전 읽기가 버퍼를 꽉 채웠으면 `read_size`만큼). 만든
-///   그룹 수가 아니라 받기가 걸린 그룹 수로 센다.
-/// - 나눌 때는 루프 한 바퀴에 읽는 바이트를 상한(512 KiB, 마지막 받기 하나만큼 넘을 수 있다)까지 두고, 읽을
-///   것이 있는 그룹들이 그 바이트를 몫에 비례해 나눠 받는다. 읽을 것이 있는 그룹이 하나뿐이면 그 그룹이 다
-///   받는다. 쉬던 그룹은 몫을 모아 두지 못한다.
-/// - 한 바퀴에 소켓 하나는 한 번 읽기(많아야 `read_size`, 기본 64 KiB)까지만 읽는다. 그래서 몫은 읽을 소켓이 한
-///   바퀴의 상한을 채울 만큼(기본값에서 8개) 넘을 때 작동하고, 바쁜 소켓이 그보다 적은 그룹은 몫보다 덜 받을 수
-///   있다.
-/// - 핸들러 호출에 걸린 시간은 재지 않는다. 그래서 바이트 하나에 드는 일이 무거운 그룹(TLS를 쓴다, 받은
-///   것을 해석한다)은 몫보다 CPU를 더 쓴다.
-/// - 보내기, 타이머, 메시지, 수락은 몫과 상관없이 전해진다.
+/// - Splitting happens only when two or more groups have sockets with receives armed. With one such group or
+///   none, shares are not consulted and each socket with a receive armed is read once per loop round (one buffer,
+///   or `read_size` worth if the previous read filled its buffer). The count is of groups with receives armed,
+///   not of groups created.
+/// - When splitting, the bytes read in one loop round are capped (512 KiB, which can be exceeded by one last
+///   receive), and the groups with something to read split those bytes in proportion to their shares. If only
+///   one group has something to read, that group gets everything. A group that was resting cannot save up its
+///   share.
+/// - In one round a socket reads at most one read (at most `read_size`, 64 KiB by default). So shares take
+///   effect when there are more sockets to read than it takes to fill a round's cap (8 with the defaults), and a
+///   group with fewer busy sockets than that can get less than its share.
+/// - The time spent in handler calls is not measured. So a group whose work per byte is heavy (it uses TLS, it
+///   parses what it receives) uses more CPU than its share.
+/// - Sends, timers, messages, and accepts are delivered regardless of shares.
 ///
-/// # 기본 그룹
+/// # The default group
 ///
-/// [`Group::default`]는 스레드마다 처음부터 있는 기본 그룹이다. 처음 몫은 [`DEFAULT_SHARE`]이고, 없앨
-/// 수 없다. 소켓은 이 스레드의 표에 들 때 여기에 든다. 기본 그룹의 번호는 모든 스레드에서 같다. 그룹을
-/// 만들지 않으면 모든 소켓이 이 한 그룹에 있으므로 나눌 것이 없다.
+/// [`Group::default`] is the default group every thread has from the start. Its initial share is
+/// [`DEFAULT_SHARE`], and it cannot be removed. A socket joins it when it enters this thread's table. The default
+/// group's number is the same on every thread. If no groups are created, every socket is in this one group, so
+/// there is nothing to split.
 ///
-/// # 죽은 번호
+/// # Dead numbers
 ///
-/// 그룹을 없애면([`Context::remove_group`](crate::Context::remove_group)) 번호는 죽는다. 같은 자리가
-/// 다시 쓰여도 새 번호는 세대가 달라 옛 번호와 같지 않으므로, 죽은 번호로는 새 그룹을 건드리지 못한다.
+/// When a group is removed ([`Context::remove_group`](crate::Context::remove_group)), its number is dead. Even
+/// when the same slot is reused, the new number has a different generation and does not equal the old one, so a
+/// dead number cannot touch the new group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Group(usize);
 
@@ -90,7 +95,7 @@ impl Group {
 }
 
 impl Default for Group {
-    /// 기본 그룹.
+    /// The default group.
     fn default() -> Group {
         Group::new(0, 0)
     }
@@ -98,9 +103,9 @@ impl Default for Group {
 
 struct State<T> {
     share: u32,
-    // 이 그룹의 일에 매겨진 값을 몫으로 나눠 쌓은 것. 작을수록 먼저 일한다.
+    // The accumulated costs charged to this group's jobs, divided by its share. The smaller, the sooner it works.
     vruntime: u64,
-    // 이 그룹에 등록된 소스의 수.
+    // The number of sources registered in this group.
     sources: usize,
     queue: VecDeque<T>,
 }
@@ -112,21 +117,22 @@ struct Slot<T> {
 
 pub(crate) struct Shares<T> {
     slots: Vec<Slot<T>>,
-    // 비어 있는 자리 번호.
+    // Free slot numbers.
     free: Vec<usize>,
-    // 큐가 비지 않은 그룹의 (가상 시간, 자리 번호). 가장 작은 것이 맨 위다. `running`은 여기 없다.
+    // (virtual time, slot number) of the groups whose queues are not empty. The smallest is on top. `running` is
+    // not here.
     active: BinaryHeap<Reverse<(u64, usize)>>,
-    // 마지막으로 일을 꺼낸 그룹의 자리 번호. 그 일의 값이 매겨지고 나서, 다음 일을 꺼낼 때 `active`로
-    // 돌아간다.
+    // The slot number of the group whose job was taken out last. After that job's cost is charged, it goes back
+    // to `active` when the next job is taken out.
     running: Option<usize>,
-    // 마지막으로 일을 꺼낼 때의 가장 작은 가상 시간. 줄어들지 않는다.
+    // The smallest virtual time when a job was last taken out. It never decreases.
     floor: u64,
-    // 모든 그룹의 큐에 들어 있는 것의 수.
+    // The number of entries in all groups' queues.
     queued: usize,
 }
 
 impl<T> Shares<T> {
-    /// 기본 그룹 하나만 있는 상태.
+    /// The state with only the default group.
     pub(crate) fn new() -> Shares<T> {
         let mut shares = Shares {
             slots: Vec::new(),
@@ -141,7 +147,8 @@ impl<T> Shares<T> {
         shares
     }
 
-    /// 몫이 `share`인 그룹을 만든다. 몫이 범위(1~[`MAX_SHARE`]) 밖이면 `InvalidInput`이다.
+    /// Creates a group with share `share`. If the share is out of range (1~[`MAX_SHARE`]), the error is
+    /// `InvalidInput`.
     pub(crate) fn create(&mut self, share: u32) -> io::Result<Group> {
         check(share)?;
         let slot = self.free.pop().unwrap_or_else(|| {
@@ -154,7 +161,8 @@ impl<T> Shares<T> {
         });
         self.slots[slot].state = Some(State {
             share,
-            // 새 그룹도 쉬다가 일이 생긴 그룹과 같은 자리에서 시작한다(`push`가 맞춘다).
+            // A new group also starts at the same position as a group that got work after resting (`push` sets
+            // it).
             vruntime: 0,
             sources: 0,
             queue: VecDeque::new(),
@@ -178,8 +186,8 @@ impl<T> Shares<T> {
             .ok_or_else(not_found)
     }
 
-    /// 그룹의 몫을 바꾼다. 이 뒤에 매기는 값부터 새 몫으로 나눈다. 죽은 번호면 `NotFound`, 몫이 범위
-    /// 밖이면 `InvalidInput`이고, 어느 쪽이든 아무것도 바꾸지 않는다.
+    /// Changes the group's share. Costs charged after this are divided by the new share. `NotFound` for a dead
+    /// number, `InvalidInput` if the share is out of range, and in either case nothing changes.
     pub(crate) fn set_share(&mut self, group: Group, share: u32) -> io::Result<()> {
         let state = self.state_mut(group)?;
         check(share)?;
@@ -187,15 +195,16 @@ impl<T> Shares<T> {
         Ok(())
     }
 
-    /// 그룹의 몫. 죽은 번호면 `NotFound`다.
+    /// The group's share. `NotFound` for a dead number.
     pub(crate) fn share(&self, group: Group) -> io::Result<u32> {
         Ok(self.state(group)?.share)
     }
 
-    /// 그룹을 없앤다. 죽은 번호면 `NotFound`, 기본 그룹이면 `InvalidInput`, 등록된 소스가 남아 있으면
-    /// `ResourceBusy`이고, 어느 쪽이든 아무것도 바꾸지 않는다.
+    /// Removes the group. `NotFound` for a dead number, `InvalidInput` for the default group, `ResourceBusy` if
+    /// registered sources remain, and in any of these cases nothing changes.
     ///
-    /// 큐에 남은 것은 버린다. 등록된 소스가 없으니 남은 것은 모두 이미 해제된 등록의 것이다.
+    /// Whatever is left in the queue is discarded. No sources are registered, so everything left belongs to
+    /// registrations already released.
     pub(crate) fn remove(&mut self, group: Group) -> io::Result<()> {
         let state = self.state(group)?;
         let (sources, queued) = (state.sources, state.queue.len());
@@ -224,19 +233,19 @@ impl<T> Shares<T> {
         Ok(())
     }
 
-    /// 그룹에 소스 하나가 등록됐다. 죽은 번호면 `NotFound`다.
+    /// One source was registered in the group. `NotFound` for a dead number.
     pub(crate) fn join(&mut self, group: Group) -> io::Result<()> {
         self.state_mut(group)?.sources += 1;
         Ok(())
     }
 
-    /// 그룹에서 소스 하나의 등록이 풀렸다.
+    /// One source was unregistered from the group.
     pub(crate) fn leave(&mut self, group: Group) {
         let state = self.state_mut(group).expect("a source's group is alive");
         state.sources -= 1;
     }
 
-    /// 그룹의 큐 뒤에 넣는다. 그룹은 살아 있어야 한다.
+    /// Pushes onto the back of the group's queue. The group must be live.
     pub(crate) fn push(&mut self, group: Group, item: T) {
         let (slot, floor) = (group.slot(), self.floor);
         let idle = self.running != Some(slot);
@@ -246,7 +255,7 @@ impl<T> Shares<T> {
         let activated = idle && state.queue.is_empty();
         state.queue.push_back(item);
         if activated {
-            // 쉬는 동안 다른 그룹이 일한 만큼을 몫으로 모아 두지 못하게 한다.
+            // Keeps the group from saving up, as share, the work other groups did while it rested.
             state.vruntime = state.vruntime.max(floor);
             let key = Reverse((state.vruntime, slot));
             self.active.push(key);
@@ -254,23 +263,24 @@ impl<T> Shares<T> {
         self.queued += 1;
     }
 
-    /// 다음 일을 꺼낸다: 큐가 비지 않은 그룹 가운데 가상 시간이 가장 작은 그룹의 맨 앞. 가상 시간이
-    /// 같으면 자리 번호가 작은 그룹이다. 큐에 들어간 것이 없으면 `None`이다.
+    /// Takes out the next job: the front of the group with the smallest virtual time among those whose queues
+    /// are not empty. On equal virtual times, the group with the smaller slot number. `None` if nothing is queued.
     ///
-    /// 이 뒤에 부르는 [`charge`](Shares::charge)는 이 그룹에 매겨진다.
+    /// A [`charge`](Shares::charge) called after this is charged to this group.
     pub(crate) fn pop(&mut self) -> Option<T> {
-        // 앞서 일한 그룹의 큐에 남은 것이 있으면, 값이 매겨진 가상 시간으로 다른 그룹들과 다시 견준다.
+        // If the group that worked before has something left in its queue, it is compared again with the other
+        // groups using its virtual time with the cost charged.
         let waiting = self.running.take().and_then(|slot| {
             let state = self.slots[slot].state.as_ref().expect("running group");
             (!state.queue.is_empty()).then_some((state.vruntime, slot))
         });
         let (vruntime, slot) = match (waiting, self.active.peek_mut()) {
-            // 더 작은 그룹이 있다. 그 그룹을 꺼내고 그 자리에 앞서 일한 그룹을 넣는다.
+            // There is a smaller group. Takes it out and puts the group that worked before in its place.
             (Some(key), Some(mut top)) if top.0 < key => {
                 std::mem::replace(&mut *top, Reverse(key)).0
             }
-            // 앞서 일한 그룹이 여전히 가장 작다. 일이 있는 그룹이 하나뿐이면 늘 이쪽이고, 힙을 건드리지
-            // 않는다.
+            // The group that worked before is still the smallest. With only one group that has work, it is always
+            // this case, and the heap is not touched.
             (Some(key), _) => key,
             (None, Some(top)) => PeekMut::pop(top).0,
             (None, None) => return None,
@@ -282,7 +292,8 @@ impl<T> Shares<T> {
         state.queue.pop_front()
     }
 
-    /// 방금 꺼낸 일에 든 값을 그 일의 그룹에 매긴다. 그 그룹이 그사이 없어졌으면 아무 일도 하지 않는다.
+    /// Charges the cost of the job just taken out to that job's group. If that group was removed in the meantime,
+    /// does nothing.
     pub(crate) fn charge(&mut self, cost: u64) {
         let Some(state) = self
             .running
@@ -290,17 +301,18 @@ impl<T> Shares<T> {
         else {
             return;
         };
-        // 몫이 클수록 가상 시간이 천천히 간다. 몫이 가장 큰 그룹의 가상 시간이 값 그대로다. 값이 0으로
-        // 재져도(시계가 그만큼 잘지 않다) 가상 시간은 나아가게 해서, 한 그룹만 거듭 골라지지 않게 한다.
+        // The larger the share, the slower virtual time advances. For the group with the largest share, virtual
+        // time advances by the cost as is. Even when the cost measures as 0 (the clock is not that fine-grained),
+        // virtual time advances, so that one group is not picked over and over.
         let scaled = cost.saturating_mul(u64::from(MAX_SHARE)) / u64::from(state.share);
         let scaled = scaled.max(1);
         if let Some(vruntime) = state.vruntime.checked_add(scaled) {
             state.vruntime = vruntime;
             return;
         }
-        // 가상 시간이 u64를 넘는다. 모든 그룹의 가상 시간을 `floor`만큼 당겨 자리를 만든다. 그룹
-        // 사이의 차이는 그대로다. `floor`보다 작던 그룹은 0이 되는데, 큐가 빈 그룹뿐이고 일이 생기면
-        // 어차피 `floor`에 맞춰진다.
+        // Virtual time overflows u64. Makes room by pulling every group's virtual time back by `floor`. The
+        // differences between groups stay the same. Groups below `floor` become 0, but those are only groups with
+        // empty queues, and they are set to `floor` anyway when they get work.
         let floor = std::mem::take(&mut self.floor);
         for state in self.slots.iter_mut().filter_map(|slot| slot.state.as_mut()) {
             state.vruntime = state.vruntime.saturating_sub(floor);
@@ -316,16 +328,18 @@ impl<T> Shares<T> {
         state.vruntime = state.vruntime.saturating_add(scaled);
     }
 
-    /// 모든 그룹의 큐에 들어 있는 것의 수.
+    /// The number of entries in all groups' queues.
     pub(crate) fn queued(&self) -> usize {
         self.queued
     }
 
-    /// 모든 그룹의 큐를 비워 든 것을 `into` 뒤에 붙인다. 가상 시간이 작은 그룹부터, 그룹 안에서는 넣은 순서다.
+    /// Empties every group's queue and appends the entries to `into`. Groups with smaller virtual times come
+    /// first, and within a group in the order pushed.
     ///
-    /// 매기지 않고, 가상 시간과 `floor`, 앞서 일한 그룹(`running`)도 건드리지 않는다. [`pop`](Shares::pop)으로
-    /// 꺼내 비우면 `floor`가 남은 그룹 가운데 가장 큰 가상 시간까지 올라, 다음에 넣을 때 모든 그룹이 같은
-    /// 선에서 다시 시작한다(쌓인 앞섬이 지워진다).
+    /// Charges nothing, and touches neither the virtual times, `floor`, nor the group that worked before
+    /// (`running`). Emptying by taking out with [`pop`](Shares::pop) would raise `floor` to the largest virtual
+    /// time among the remaining groups, so every group would restart from the same line at the next push (the
+    /// accumulated leads would be erased).
     pub(crate) fn drain(&mut self, into: &mut Vec<T>) {
         if let Some(slot) = self.running {
             let state = self.slots[slot].state.as_mut().expect("running group");
@@ -338,7 +352,7 @@ impl<T> Shares<T> {
         self.queued = 0;
     }
 
-    /// 살아 있는 그룹의 수. 기본 그룹이 있으므로 1 이상이다.
+    /// The number of live groups. At least 1, since the default group exists.
     #[cfg(test)]
     pub(crate) fn groups(&self) -> usize {
         self.slots.len() - self.free.len()
@@ -364,7 +378,7 @@ mod tests {
     use super::*;
     use std::io::ErrorKind;
 
-    // 그룹 하나의 일: 큐에 들어가는 것은 그룹의 순번이고, 일 하나의 값은 `cost`다.
+    // One group's job: what goes into the queue is the group's index, and the cost of one job is `cost`.
     struct Load {
         group: Group,
         share: u32,
@@ -376,9 +390,9 @@ mod tests {
         Load { group, share, cost }
     }
 
-    // 늘 일이 있는 그룹들을 `picks`번 돌리고 그룹별로 매겨진 값을 돌려준다. 꺼낸 일은 값을 매긴 뒤
-    // 다시 큐에 넣는다. 일을 하나 돌릴 때마다, 어느 그룹도 다른 그룹보다 제 몫에 견주어 자기 일 하나의
-    // 값보다 더 앞서 있지 않은지 본다.
+    // Runs groups that always have work `picks` times and returns the cost charged to each group. A job taken
+    // out is pushed back after its cost is charged. After each job, checks that no group, relative to its share,
+    // is ahead of any other group by more than the cost of one of its own jobs.
     fn run(shares: &mut Shares<usize>, loads: &[Load], picks: usize) -> Vec<u64> {
         let mut got = vec![0_u64; loads.len()];
         for _ in 0..picks {
@@ -400,14 +414,14 @@ mod tests {
         got
     }
 
-    // 그룹마다 일을 하나씩 큐에 넣어 시작한다.
+    // Starts by pushing one job per group.
     fn start(shares: &mut Shares<usize>, loads: &[Load]) {
         for (at, load) in loads.iter().enumerate() {
             shares.push(load.group, at);
         }
     }
 
-    // 전체에서 차지한 비율.
+    // The fraction of the total.
     fn fractions(got: &[u64]) -> Vec<f64> {
         let total: u64 = got.iter().sum();
         got.iter().map(|&got| got as f64 / total as f64).collect()
@@ -420,7 +434,7 @@ mod tests {
     #[test]
     fn equal_shares_split_the_cost_evenly_whatever_one_item_costs() {
         let mut shares = Shares::new();
-        // 한쪽은 일 하나가 64배 무겁다. 횟수가 아니라 값이 반반이어야 한다.
+        // One side's job is 64 times heavier. The cost, not the count, must be split in half.
         let loads = [
             load(&mut shares, 100, 64_000),
             load(&mut shares, 100, 1_000),
@@ -465,17 +479,17 @@ mod tests {
     #[test]
     fn group_alone_gets_everything_whatever_its_share() {
         let mut shares = Shares::new();
-        // 몫이 가장 작은 그룹과 가장 큰 그룹.
+        // The group with the smallest share and the one with the largest.
         let small = load(&mut shares, 1, 1_000);
         let large = load(&mut shares, MAX_SHARE, 1_000);
-        // 몫이 큰 그룹에 일이 없는 동안에는 작은 그룹이 다 쓴다.
+        // While the large group has no work, the small group uses everything.
         shares.push(small.group, 0);
         for _ in 0..1_000 {
             assert_eq!(shares.pop(), Some(0));
             shares.charge(small.cost);
             shares.push(small.group, 0);
         }
-        // 큰 그룹에 일이 생기면 몫대로 나눈다. 1:10000이라 작은 그룹은 거의 돌지 못한다.
+        // Once the large group has work, they split by share. At 1:10000 the small group barely runs.
         shares.push(large.group, 1);
         let mut small_ran = 0;
         for _ in 0..1_000 {
@@ -485,7 +499,8 @@ mod tests {
             shares.push([small.group, large.group][at], at);
         }
         assert!(small_ran <= 1, "the small group ran {small_ran} times");
-        // 큰 그룹의 일이 끝나면 작은 그룹이 다시 다 쓴다. 큐에는 두 그룹의 일이 하나씩 남아 있다.
+        // When the large group's work ends, the small group uses everything again. One job of each group remains
+        // in the queue.
         let mut left = [shares.pop().unwrap(), shares.pop().unwrap()];
         left.sort();
         assert_eq!(left, [0, 1]);
@@ -501,15 +516,15 @@ mod tests {
     fn idle_group_hoards_no_credit() {
         let mut shares = Shares::new();
         let loads = [load(&mut shares, 100, 1_000), load(&mut shares, 100, 1_000)];
-        // 한 그룹만 오래 일한다. 다른 그룹은 그동안 일이 없다.
+        // Only one group works for a long time. The other group has no work meanwhile.
         shares.push(loads[0].group, 0);
         for _ in 0..1_000_000 {
             assert_eq!(shares.pop(), Some(0));
             shares.charge(loads[0].cost);
             shares.push(loads[0].group, 0);
         }
-        // 쉬던 그룹에 일이 생긴다. 쉰 만큼을 몰아 쓰지 못하고, 그때부터 반씩 나눈다. `run`은 일을
-        // 하나 돌릴 때마다 어느 쪽도 일 하나보다 더 앞서지 않는지 본다.
+        // The resting group gets work. It cannot make up for its idle time all at once; from then on they split
+        // in half. `run` checks after each job that neither side is ahead by more than one job.
         shares.push(loads[1].group, 1);
         let got = run(&mut shares, &loads, 1_000);
         assert_eq!(got, [500_000, 500_000]);
@@ -522,10 +537,10 @@ mod tests {
         let light = shares.create(100).unwrap();
         shares.push(heavy, 0);
         shares.push(light, 1);
-        // 무거운 일 하나가 가벼운 일 100개만큼 든다. 그 일이 끝나고 무거운 그룹의 줄은 빈다.
+        // One heavy job costs as much as 100 light jobs. After that job, the heavy group's queue is empty.
         assert_eq!(shares.pop(), Some(0));
         shares.charge(100_000);
-        // 무거운 그룹에 곧바로 다시 일이 생겨도, 가벼운 그룹이 그만큼 쓸 때까지는 가벼운 그룹이 돈다.
+        // Even if the heavy group gets work again right away, the light group runs until it has used as much.
         for _ in 0..100 {
             assert_eq!(shares.pop(), Some(1));
             shares.charge(1_000);
@@ -534,7 +549,8 @@ mod tests {
                 shares.push(heavy, 0);
             }
         }
-        // 이제 둘이 같은 만큼 썼다. 가상 시간이 같으면 자리 번호가 작은 그룹이 먼저다.
+        // Now both have used the same amount. On equal virtual times, the group with the smaller slot number goes
+        // first.
         assert_eq!(shares.pop(), Some(0));
     }
 
@@ -545,7 +561,7 @@ mod tests {
         let second = shares.create(100).unwrap();
         shares.push(first, 0);
         shares.push(second, 1);
-        // 시계가 잘지 않아 값이 늘 0으로 재졌다. 그래도 두 그룹이 번갈아 돈다.
+        // The clock is not fine-grained, so the cost always measured as 0. The two groups still take turns.
         for round in 0..100 {
             let at = shares.pop().unwrap();
             assert_eq!(at, round % 2);
@@ -581,7 +597,7 @@ mod tests {
         assert_eq!(shares.queued(), 3);
         assert_eq!(shares.pop(), Some(3));
         shares.charge(1_000);
-        // 다시 큐에 들어간 것은 먼저 들어 있던 것들 뒤로 간다.
+        // What is pushed again goes behind what was already queued.
         shares.push(group, 3);
         assert_eq!(shares.pop(), Some(1));
         assert_eq!(shares.pop(), Some(2));
@@ -599,7 +615,7 @@ mod tests {
 
         let refused = shares.remove(group).unwrap_err();
         assert_eq!(refused.kind(), ErrorKind::ResourceBusy);
-        // 거절된 뒤에도 그룹과 큐에 들어간 일은 그대로다.
+        // Even after the refusal, the group and its queued jobs are unchanged.
         assert_eq!(shares.queued(), 1);
         assert_eq!(shares.pop(), Some(7));
         shares.charge(1_000);
@@ -615,7 +631,7 @@ mod tests {
     fn removed_group_drops_its_queue_and_its_id_is_dead() {
         let mut shares = Shares::new();
         let group = shares.create(100).unwrap();
-        // 소스가 큐에 들어간 채로 등록이 해제됐다. 큐에는 그 번호가 남아 있다.
+        // The source was unregistered while queued. Its number remains in the queue.
         shares.join(group).unwrap();
         shares.push(group, 7);
         shares.push(group, 8);
@@ -633,7 +649,8 @@ mod tests {
             assert_eq!(result.unwrap_err().kind(), ErrorKind::NotFound);
         }
 
-        // 같은 자리를 다시 쓴 새 그룹은 옛 번호와 같지 않고, 옛 그룹의 큐를 물려받지 않는다.
+        // A new group reusing the same slot does not equal the old number and does not inherit the old group's
+        // queue.
         let reused = shares.create(100).unwrap();
         assert_ne!(reused, group);
         shares.push(reused, 9);
@@ -648,12 +665,13 @@ mod tests {
         let group = shares.create(100).unwrap();
         shares.push(group, 7);
         shares.push(Group::default(), 1);
-        // 가상 시간이 같으면 자리 번호가 작은 기본 그룹이 먼저다.
+        // On equal virtual times, the default group, with the smaller slot number, goes first.
         assert_eq!(shares.pop(), Some(1));
         shares.charge(1_000);
         assert_eq!(shares.pop(), Some(7));
-        // 그 일을 돌리던 핸들러가 그룹을 없앴다. 같은 자리에 새 그룹이 생겨도 그 일의 값은 새 그룹에
-        // 매겨지지 않는다. 매겨졌다면 새 그룹은 기본 그룹과 같은 만큼 쓴 것이 되어 기본 그룹 뒤에 돈다.
+        // The handler running that job removed the group. Even if a new group appears in the same slot, the job's
+        // cost is not charged to it. If it were, the new group would count as having used as much as the default
+        // group and would run after the default group.
         shares.remove(group).unwrap();
         let reused = shares.create(100).unwrap();
         shares.charge(1_000);
@@ -675,7 +693,7 @@ mod tests {
             let refused = shares.set_share(Group::default(), share).unwrap_err();
             assert_eq!(refused.kind(), ErrorKind::InvalidInput);
         }
-        // 거절된 뒤에 만든 그룹이 첫 그룹이다. 거절은 자리를 쓰지 않았다.
+        // The group created after the refusal is the first group. The refusal did not use a slot.
         let lowest = shares.create(1).unwrap();
         let highest = shares.create(MAX_SHARE).unwrap();
         assert_eq!((lowest.slot(), highest.slot()), (1, 2));
@@ -685,36 +703,37 @@ mod tests {
     #[test]
     fn virtual_time_overflow_keeps_the_distance_between_groups() {
         let mut shares = Shares::new();
-        // 몫이 1이면 가상 시간이 값의 10000배로 간다. `edge`만큼 쓰면 u64의 끝에 닿는다.
+        // With a share of 1, virtual time advances at 10000 times the cost. Using `edge` reaches the end of u64.
         let edge = u64::MAX / u64::from(MAX_SHARE);
         let first = shares.create(1).unwrap();
         let second = shares.create(1).unwrap();
         shares.push(first, 0);
         shares.push(second, 1);
-        // 두 그룹을 u64의 끝 가까이로 보낸다. 첫 그룹이 1만큼 더 썼다.
+        // Sends both groups close to the end of u64. The first group has used 1 more.
         assert_eq!(shares.pop(), Some(0));
         shares.charge(edge - 1);
         shares.push(first, 0);
         assert_eq!(shares.pop(), Some(1));
         shares.charge(edge - 2);
         shares.push(second, 1);
-        // 덜 쓴 둘째 그룹이 돌고, 그 값으로 가상 시간이 넘친다. 이제 둘째가 9만큼 더 썼다.
+        // The second group, having used less, runs, and its cost overflows the virtual time. Now the second has
+        // used 9 more.
         assert_eq!(shares.pop(), Some(1));
         shares.charge(10);
         shares.push(second, 1);
-        // 넘친 뒤에도 차이는 그대로여서, 첫 그룹이 9를 채울 때까지 돈다.
+        // The difference stays the same after the overflow, so the first group runs until it makes up the 9.
         for _ in 0..3 {
             assert_eq!(shares.pop(), Some(0));
             shares.charge(3);
             shares.push(first, 0);
         }
-        // 같아졌다. 자리 번호가 작은 첫 그룹이 한 번 더 돌고, 그 뒤에 둘째다.
+        // They are equal. The first group, with the smaller slot number, runs once more, then the second.
         assert_eq!(shares.pop(), Some(0));
         shares.charge(3);
         shares.push(first, 0);
         assert_eq!(shares.pop(), Some(1));
-        // 쉬다가 일이 생긴 그룹은 넘친 뒤에도 몫을 몰아 쓰지 못한다. 한 번 돌고 나면 덜 쓴 그룹에
-        // 차례가 간다.
+        // A group that gets work after resting cannot use up its share all at once even after the overflow. After
+        // it runs once, the turn goes to the group that used less.
         shares.set_share(Group::default(), 1).unwrap();
         shares.push(Group::default(), 2);
         shares.charge(10);

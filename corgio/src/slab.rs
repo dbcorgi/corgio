@@ -1,12 +1,14 @@
-//! 번호로 찾는 칸 배열. 두 길이 소켓 표(`Sock`)를, io_uring 길이 요청 표를 여기에 둔다.
+//! An array of slots looked up by number. Both paths keep the socket table (`Sock`) here, and the io_uring
+//! path keeps the request table here.
 //!
-//! 번호에는 자리 번호와 세대를 싣는다. 값을 꺼내면 그 자리의 세대가 올라가므로, 이미 꺼낸 값의 번호가
-//! 뒤늦게 와도(닫은 소켓의 번호) 세대가 맞지 않아 아무것도 찾지 못한다.
+//! A number carries a slot number and a generation. Taking a value out raises that slot's generation, so when
+//! the number of a value already taken out arrives late (the number of a closed socket), the generation does
+//! not match and nothing is found.
 
-// 번호 = 세대(위 32비트) | 자리 번호(아래 32비트).
+// number = generation (upper 32 bits) | slot number (lower 32 bits).
 const _: () = assert!(usize::BITS == 64);
 
-/// 칸 하나를 가리키는 번호.
+/// A number that points to one slot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Key(usize);
 
@@ -23,12 +25,12 @@ impl Key {
         (self.0 >> 32) as u32
     }
 
-    /// 번호를 `corgio` 타이머의 `data`처럼 정수 하나만 실을 수 있는 곳에 실을 때 쓴다.
+    /// Used to carry the number where only one integer fits, such as the `data` of a `corgio` timer.
     pub(crate) fn as_usize(self) -> usize {
         self.0
     }
 
-    /// [`as_usize`](Key::as_usize)로 실어 보낸 번호를 되살린다.
+    /// Restores a number carried with [`as_usize`](Key::as_usize).
     pub(crate) fn from_usize(value: usize) -> Key {
         Key(value)
     }
@@ -41,7 +43,7 @@ struct Slot<T> {
 
 pub(crate) struct Slab<T> {
     slots: Vec<Slot<T>>,
-    // 비어 있는 자리 번호.
+    // Numbers of empty slots.
     free: Vec<usize>,
 }
 
@@ -53,7 +55,7 @@ impl<T> Slab<T> {
         }
     }
 
-    /// 빈 자리에 값을 넣고 그 번호를 돌려준다.
+    /// Puts a value into an empty slot and returns its number.
     pub(crate) fn insert(&mut self, value: T) -> Key {
         let slot = self.free.pop().unwrap_or_else(|| {
             assert!(
@@ -70,7 +72,7 @@ impl<T> Slab<T> {
         Key::new(slot, self.slots[slot].generation)
     }
 
-    /// 번호가 가리키는 값. 죽은 번호면 `None`이다.
+    /// The value the number points to. `None` for a dead number.
     pub(crate) fn get(&self, key: Key) -> Option<&T> {
         let slot = self.slots.get(key.slot())?;
         if slot.generation != key.generation() {
@@ -79,7 +81,7 @@ impl<T> Slab<T> {
         slot.value.as_ref()
     }
 
-    /// 번호가 가리키는 값. 죽은 번호면 `None`이다.
+    /// The value the number points to. `None` for a dead number.
     pub(crate) fn get_mut(&mut self, key: Key) -> Option<&mut T> {
         let slot = self.slots.get_mut(key.slot())?;
         if slot.generation != key.generation() {
@@ -88,7 +90,8 @@ impl<T> Slab<T> {
         slot.value.as_mut()
     }
 
-    /// 값을 꺼내고 세대를 올려 이 번호가 다시는 맞지 않게 한다. 죽은 번호면 `None`이다.
+    /// Takes the value out and raises the generation so this number never matches again. `None` for a dead
+    /// number.
     pub(crate) fn remove(&mut self, key: Key) -> Option<T> {
         let slot = self.slots.get_mut(key.slot())?;
         if slot.generation != key.generation() {

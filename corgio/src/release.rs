@@ -1,46 +1,50 @@
-//! 쓰지 않는 버퍼 메모리를 OS에 돌려주기. 두 길의 풀이 함께 쓰는 빈 버퍼 스택([`FreeBufs`])과 그 상수.
+//! Releasing unused buffer memory to the OS. The free buffer stack ([`FreeBufs`]) that the pools of both paths
+//! share, and its constants.
 //!
-//! 언제: 한가한지와 상관없이 시간으로 정한다. 최근 [`KEEP_WINDOW`] 동안의 최대 사용량에 10%를 더한 만큼(적어도
-//! [`KEEP_MIN`] 바이트)을 남기고, 나머지를 [`RELEASE_TICK`]마다 [`RELEASE_SLICE`]까지만 돌려준다(스레드 시간의
-//! 1%). 가장 오래 안 쓴 빈 버퍼부터 돌려준다. 빈 버퍼 스택은 마지막에 돌아온 것을 먼저 꺼내므로 바닥이 가장 오래
-//! 안 쓴 것이다.
+//! When: decided by time, regardless of whether the thread is idle. It keeps the peak usage over the last
+//! [`KEEP_WINDOW`] plus 10% (at least [`KEEP_MIN`] bytes), and releases the rest, at most [`RELEASE_SLICE`] every
+//! [`RELEASE_TICK`] (1% of the thread's time). Free buffers unused the longest are released first. The free buffer
+//! stack takes out the most recently returned buffer first, so its bottom holds the ones unused the longest.
 //!
-//! 돌려주는 방법은 풀이 정한다: Linux는 버퍼 범위에 `MADV_DONTNEED`, macOS는 `MADV_FREE_REUSABLE`(`mem`. 메모리가
-//! 없는 버퍼를 다시 꺼낼 때 `MADV_FREE_REUSE`), Windows는 버퍼의 `Box`를 버린다. 페이지가 버퍼보다 큰 스레드는
-//! 돌려주지 않는다(`madvise`는 페이지 경계가 아닌 시작 주소를 받지 않는다).
+//! The pool decides how to release: on Linux `MADV_DONTNEED` on the buffer's range, on macOS `MADV_FREE_REUSABLE`
+//! (`mem`; `MADV_FREE_REUSE` when a buffer without memory is taken out again), and on Windows the buffer's `Box`
+//! is dropped. A thread whose page is larger than a buffer does not release (`madvise` does not accept a start
+//! address that is not on a page boundary).
 //!
-//! 창과 돌려줄 시각이 모두 없으면 풀은 시계를 원하지 않는다. 그때 루프는 지금과 똑같이 시계를 읽지 않고 잔다.
+//! When there is neither a window nor a release time, the pool does not want the clock. The loop then sleeps
+//! without reading the clock, just as it does now.
 //!
-//! 돌려주기가 한 번이라도 실패하면 그 스레드는 더 돌려주지 않는다(Go 런타임 `runtime/mem_linux.go`의
-//! `sysUnusedOS`처럼 실패를 기억한다). 같은 버퍼로 되풀이하면 한가한 스레드가 10 ms마다 끝없이 깬다(예: Linux에서
-//! `mlockall`로 잠긴 매핑의 `MADV_DONTNEED`는 늘 `EINVAL`이다).
+//! If a release fails even once, that thread releases no more (it remembers the failure, as `sysUnusedOS` in the
+//! Go runtime's `runtime/mem_linux.go` does). Retrying with the same buffer would wake an idle thread every 10 ms
+//! forever (for example, on Linux `MADV_DONTNEED` on a mapping locked with `mlockall` is always `EINVAL`).
 
 use crate::buf::Sizes;
 use std::io;
 use std::time::{Duration, Instant};
 
-/// 적어도 남기는 버퍼 메모리(바이트).
+/// The buffer memory always kept (bytes).
 pub(crate) const KEEP_MIN: usize = 4 << 20;
 
-/// 최대 사용량을 재는 창. 이 동안 쓴 만큼은 남긴다.
+/// The window over which peak usage is measured. As much as was used during it is kept.
 #[cfg(not(test))]
 pub(crate) const KEEP_WINDOW: Duration = Duration::from_secs(10);
-/// 최대 사용량을 재는 창(시험 빌드).
+/// The window over which peak usage is measured (test build).
 #[cfg(test)]
 pub(crate) const KEEP_WINDOW: Duration = Duration::from_millis(200);
 
-/// 돌려줄 것이 남았을 때 다음에 돌려주는 간격.
+/// The interval until the next release while there is still something to release.
 pub(crate) const RELEASE_TICK: Duration = Duration::from_millis(10);
 
-/// 한 번에 돌려주는 데 쓰는 시간의 상한. `RELEASE_TICK`의 1%다.
+/// The limit on the time spent releasing at once. It is 1% of `RELEASE_TICK`.
 pub(crate) const RELEASE_SLICE: Duration = Duration::from_micros(100);
 
-/// 창의 최대 사용량이 `peak`개일 때 남길 버퍼 수: `peak`에 10%를 더한 수, 적어도 `keep_min`개, 많아야 `count`개.
+/// The number of buffers to keep when the window's peak usage is `peak`: `peak` plus 10%, at least `keep_min`,
+/// at most `count`.
 pub(crate) fn keep_bufs(peak: usize, count: usize, keep_min: usize) -> usize {
     count.min(keep_min.max(peak + peak.div_ceil(10)))
 }
 
-/// 두 시각 가운데 이른 것. 없는 쪽은 빼고 본다.
+/// The earlier of two times. A missing one is ignored.
 pub(crate) fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
     match (a, b) {
         (Some(a), Some(b)) => Some(a.min(b)),
@@ -48,31 +52,33 @@ pub(crate) fn earliest(a: Option<Instant>, b: Option<Instant>) -> Option<Instant
     }
 }
 
-/// 빈 버퍼 스택과 돌려주기 상태. 끝에서 꺼내고 끝에 넣는다.
+/// The free buffer stack and the release state. Buffers are taken from the end and pushed onto the end.
 ///
-/// 불변식: 스택의 바닥 `cold`개는 메모리가 없고, 그 위는 메모리가 붙어 있다.
+/// Invariant: the bottom `cold` buffers of the stack have no memory, and those above them have memory attached.
 pub(crate) struct FreeBufs {
     stack: Vec<u16>,
-    // 스레드의 버퍼 수.
+    // The thread's buffer count.
     count: usize,
-    // 적어도 남기는 버퍼 수.
+    // The number of buffers always kept.
     keep_min: usize,
-    // 이 스레드가 돌려주기를 하는가(페이지가 버퍼보다 크면 하지 않고, 돌려주기가 실패하면 그 뒤로 하지 않는다).
+    // Whether this thread releases memory (not if a page is larger than a buffer, and never again after a release
+    // fails).
     releases: bool,
-    // 스택의 바닥에서부터 메모리가 없는 버퍼 수.
+    // The number of buffers without memory, counted from the bottom of the stack.
     cold: usize,
-    // 이번 창이 시작된 뒤 빈 버퍼 수의 최솟값.
+    // The minimum number of free buffers since the current window started.
     min_free: usize,
-    // `cold`를 여기까지 올리는 것이 목표다.
+    // The goal is to raise `cold` up to this.
     release_to: usize,
-    // 창이 끝나는 시각. `None`이면 창이 꺼져 있다.
+    // The time the window ends. `None` means the window is off.
     window_end: Option<Instant>,
-    // 다음에 돌려줄 시각. `None`이면 돌려줄 것이 없다.
+    // The next release time. `None` means there is nothing to release.
     tick_at: Option<Instant>,
 }
 
 impl FreeBufs {
-    /// 버퍼가 모두 빈 스택. 0번이 꼭대기라 먼저 나간다. 아무 버퍼도 건드리지 않았으므로 모두 메모리가 없다.
+    /// A stack with every buffer free. Buffer 0 is on top, so it goes out first. No buffer has been touched, so
+    /// none has memory.
     pub(crate) fn new(sizes: Sizes, releases: bool) -> FreeBufs {
         FreeBufs {
             stack: sizes.bids().rev().collect(),
@@ -87,19 +93,19 @@ impl FreeBufs {
         }
     }
 
-    /// 빈 버퍼 수.
+    /// The number of free buffers.
     pub(crate) fn len(&self) -> usize {
         self.stack.len()
     }
 
-    // 메모리가 붙은 버퍼 수(쓰는 중인 것과 빈 것).
+    // The number of buffers with memory attached (in use and free).
     fn warm(&self) -> usize {
         self.count - self.cold
     }
 
-    /// 꼭대기의 빈 버퍼를 꺼낸다. 비었으면 `None`이다. 둘째 값은 그 버퍼에 메모리가 없었는가다(스택 바닥 `cold`개
-    /// 안에 들었다. 한 번도 쓰지 않은 버퍼도 든다). 메모리가 붙은 버퍼가 `keep_min`개를 넘었고 창이 꺼져 있으면
-    /// 여기서 시계를 한 번 읽어 창을 켠다.
+    /// Takes out the free buffer on top. `None` if empty. The second value is whether that buffer had no memory
+    /// (it was within the bottom `cold` of the stack; this includes buffers never used). If more than `keep_min`
+    /// buffers have memory attached and the window is off, reads the clock once here and turns the window on.
     pub(crate) fn pop(&mut self) -> Option<(u16, bool)> {
         let cold = self.stack.len() <= self.cold;
         let bid = self.stack.pop()?;
@@ -115,19 +121,20 @@ impl FreeBufs {
         Some((bid, cold))
     }
 
-    /// 돌아온 버퍼를 꼭대기에 넣는다.
+    /// Pushes a returned buffer on top.
     pub(crate) fn push(&mut self, bid: u16) {
         self.stack.push(bid);
     }
 
-    /// 루프가 시계를 읽어 [`due`](FreeBufs::due)를 불러야 하는 가장 이른 시각. `None`이면 시계가 필요 없다.
+    /// The earliest time the loop must read the clock and call [`due`](FreeBufs::due). `None` means no clock is
+    /// needed.
     pub(crate) fn deadline(&self) -> Option<Instant> {
         earliest(self.window_end, self.tick_at)
     }
 
-    /// 지금이 `now`일 때 창이 끝났으면 남길 양을 다시 정하고, 돌려줄 시각이 됐으면 돌려준다. `release`는 버퍼
-    /// 하나의 메모리를 돌려주고, 실패하면 그 오류다. 실패하면 이 스레드의 돌려주기를 끄고(다시 켜지 않는다) 그
-    /// 오류를 돌려준다.
+    /// With the current time `now`, decides again how much to keep if the window has ended, and releases if the
+    /// release time has come. `release` releases one buffer's memory, or returns its error if it fails. On failure
+    /// this turns off releasing for this thread (it is never turned back on) and returns that error.
     pub(crate) fn due(
         &mut self,
         now: Instant,
@@ -149,7 +156,7 @@ impl FreeBufs {
                 if self.cold >= self.release_to || self.cold >= self.stack.len() {
                     break;
                 }
-                // 메모리가 붙은 것 가운데 가장 오래된 것이다.
+                // It is the oldest of those with memory attached.
                 if let Err(error) = release(self.stack[self.cold]) {
                     self.releases = false;
                     self.window_end = None;
@@ -167,27 +174,27 @@ impl FreeBufs {
         Ok(())
     }
 
-    /// 메모리가 붙은 버퍼 수(시험 빌드).
+    /// The number of buffers with memory attached (test build).
     #[cfg(test)]
     pub(crate) fn warm_bufs(&self) -> usize {
         self.warm()
     }
 
-    /// 적어도 남기는 버퍼 수(시험 빌드).
+    /// The number of buffers always kept (test build).
     #[cfg(test)]
     pub(crate) fn keep_min_bufs(&self) -> usize {
         self.keep_min
     }
 
-    /// 이 스레드가 돌려주기를 하는가(시험 빌드).
+    /// Whether this thread releases memory (test build).
     #[cfg(test)]
     pub(crate) fn releases(&self) -> bool {
         self.releases
     }
 }
 
-/// 돌려주기가 실패해 스레드 `thread`의 돌려주기가 꺼졌으면, `logging` 기능이 켜져 있을 때 표준 오류에 한 줄을
-/// 남긴다(고정 실패 알림 `runtime::report_failures`와 같은 방식).
+/// If releasing on thread `thread` was turned off because a release failed, prints one line to standard error
+/// when the `logging` feature is on (the same way as the pinning failure notice `runtime::report_failures`).
 pub(crate) fn report(thread: usize, released: io::Result<()>) {
     #[cfg(feature = "logging")]
     if let Err(error) = released {

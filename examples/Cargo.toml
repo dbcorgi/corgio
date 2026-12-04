@@ -5,21 +5,24 @@ edition = "2021"
 rust-version.workspace = true
 publish = false
 
-# `redis_relay -io uring`이 쓸 io_uring 길(corgio의 `uring` 기능, Linux만).
+# The io_uring path for `redis_relay -io uring` (corgio's `uring` feature, Linux only).
 [features]
 uring = ["corgio/uring"]
 
 [dev-dependencies]
 corgio = { path = "../corgio", features = ["aws-lc-rs", "tls12", "logging"] }
-# redis_relay의 테스트가 TLS 판마다 인증 기관과 인증서를 새로 만든다. corgio의 dev-dependency와 같은 판이다.
+# The redis_relay tests create a new certificate authority and certificates for each TLS variant of the test. The
+# same version as corgio's dev-dependency.
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-# 예제가 버퍼 부족(ENOBUFS)과 취소(ECANCELED)의 오류 번호를 견줄 때 쓴다. Windows에서는 번호를 직접 적는다.
+# Used by the example to compare the error numbers for buffer shortage (ENOBUFS) and cancellation (ECANCELED). On
+# Windows the numbers are written out directly.
 libc = "0.2"
 
 [[example]]
 name = "redis_relay"
 path = "redis_relay.rs"
-# 예제 파일 안의 테스트(가짜 대상을 두고 프록시를 끝에서 끝까지 돌린다)를 `cargo test`가 돌리게 한다.
+# Makes `cargo test` run the tests inside the example file (they run the proxy end to end against a fake
+# target).
 test = true

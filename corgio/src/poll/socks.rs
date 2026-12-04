@@ -1,36 +1,41 @@
-//! poll 길의 소켓 표: 런타임이 가진 소켓과 소켓마다 걸린 요청, 그리고 핸들러에 전할 완료 줄.
+//! The socket table of the poll path: the sockets the runtime owns, each socket's pending requests, and the
+//! queue of completions to deliver to the handler.
 //!
-//! 소켓은 받거나 만들 때 한 번 읽기·쓰기 에지로 등록한다. 소켓마다 「읽어 볼 만한가」(`readable`), 「써 볼
-//! 만한가」(`writable`), 「상대가 보내기를 끝냈는가」(`read_closed`)를 적어 두고, `WouldBlock`을 받은 쪽은 그
-//! 방향의 이벤트가 올 때까지 다시 해 보지 않는다. Windows에서 `mio`가 에지 트리거를 흉내 내는 방식 때문에 이
-//! 규칙을 런타임이 지킨다.
+//! A socket is registered once for read and write edges when it is accepted or created. Each socket records
+//! "worth trying to read" (`readable`), "worth trying to write" (`writable`), and "the peer has finished
+//! sending" (`read_closed`), and a direction that got `WouldBlock` is not tried again until an event for that
+//! direction comes. The runtime keeps this rule because of the way `mio` emulates edge triggering on Windows.
 //!
-//! - Linux(epoll)와 macOS(kqueue): 이벤트는 상태가 바뀔 때만 온다. 막힌 쪽을 다시 해 보면 헛된 시스템 콜
-//!   하나로 끝난다.
-//! - Windows(IOCP): `mio`가 에지 트리거를 흉내 낸다. 이벤트를 한 번 전한 방향은 꺼 두었다가
-//!   (`mio` 1.2.5 `src/sys/windows/selector.rs`의 `SockState::feed_event`), 그 소켓의 읽기나 쓰기가
-//!   `WouldBlock`을 돌려주면 그 소켓에 등록된 방향을 **모두** 다시 켠다
-//!   (`src/sys/windows/mod.rs`의 `IoSourceState::do_io`). 다시 켠 방향이 그때 준비돼 있으면 이벤트가
-//!   곧바로 또 온다. 그래서 읽기와 쓰기를 함께 등록한 소켓에서 읽기가 `WouldBlock`으로 끝나면, 소켓에
-//!   쓸 자리가 있는 한 쓰기 이벤트가 한 번 더 온다. 그 이벤트에 또 읽어 `WouldBlock`을 받으면 쓰기 이벤트가
-//!   또 오고, 이것이 끝없이 되풀이된다(한가한 연결 하나에 0.5초 동안 수만 번). 같은 식으로, 쓰기가
-//!   막힌 소켓에 읽지 않은 데이터가 남아 있으면 쓰기를 다시 해 볼 때마다 읽기 이벤트가 다시 온다.
-//!   규칙을 지키면 `WouldBlock`마다 이벤트가 한 번 더 올 뿐이고, 그 이벤트에는 할 일이 없다.
+//! - Linux (epoll) and macOS (kqueue): events come only when the state changes. Retrying a blocked direction
+//!   ends with one wasted system call.
+//! - Windows (IOCP): `mio` emulates edge triggering. It turns off a direction once it has delivered an event
+//!   for it (`SockState::feed_event` in `mio` 1.2.5 `src/sys/windows/selector.rs`), and when a read or write on
+//!   the socket returns `WouldBlock`, it turns **all** directions registered for that socket back on
+//!   (`IoSourceState::do_io` in `src/sys/windows/mod.rs`). If a direction turned back on is ready at that
+//!   moment, an event comes again right away. So on a socket registered for both reading and writing, when a
+//!   read ends with `WouldBlock`, one more write event comes as long as the socket has room to write. Reading
+//!   again on that event and getting `WouldBlock` brings another write event, and this repeats without end
+//!   (tens of thousands of times in 0.5 seconds for one idle connection). In the same way, if a socket whose
+//!   writes are blocked has unread data, a read event comes again each time the write is retried. With the
+//!   rule kept, each `WouldBlock` brings only one more event, and there is nothing to do for that event.
 //!
-//! 요청이 그 자리에서 끝나더라도 완료는 줄에 넣기만 하고, 루프가 요청 메서드가 돌아간 뒤에 전한다.
+//! Even when a request finishes on the spot, its completion is only queued, and the loop delivers it after the
+//! request method returns.
 //!
-//! 소켓마다 그룹이 하나 있고(처음에는 기본 그룹), 받기가 걸린 동안 그 소켓은 그룹의 흐름 하나다
-//! (`flows`). 받기를 끄는 곳은 [`Entry::take_recv`] 하나뿐이고, 흐름은 거기서만 뺀다. 흐름 있는
-//! 그룹이 하나 이하이면 읽을 줄의 소켓마다 한 번씩 읽고, 둘 이상이면 읽을 줄을 그룹 큐에 넣어 몫대로
-//! 꺼내 읽는다([`Socks::read_round`]).
+//! Each socket has one group (at first the default group), and while a receive is armed the socket is one flow
+//! of its group (`flows`). [`Entry::take_recv`] is the only place that turns receiving off, and flows are
+//! removed only there. With at most one group with flow, each socket in the read queue is read once; with two
+//! or more, the read queue is put into group queues and sockets are taken out by share and read
+//! ([`Socks::read_round`]).
 //!
-//! 한 번 읽기는 버퍼 하나다. 다만 소켓의 직전 읽기가 꺼낸 버퍼를 꽉 채웠으면 다음 읽기는 버퍼
-//! `Sizes::read / Sizes::buffer`개를 `readv` 한 번으로 채운다([`Socks::read_one`]). 받은 버퍼마다 받기 완료를
-//! 차례대로 낸다.
+//! One read is one buffer. But if the socket's previous read filled the buffer it took, the next read fills
+//! `Sizes::read / Sizes::buffer` buffers with one `readv` ([`Socks::read_one`]). A receive completion is
+//! produced for each received buffer, in order.
 //!
-//! 그룹마다 받기로 함께 쥘 수 있는 버퍼 수에 한도가 있다(`Flows::limit`). 한도에 이른 그룹의 소켓은 읽지 않고
-//! 그 그룹의 기다리는 줄(`waiting`)에 둔다. 받기는 끝나지 않는다. 그 그룹의 버퍼가 돌아오면 다음 바퀴 처음에 그
-//! 줄을 읽을 줄 앞에 붙인다.
+//! Each group has a limit on the number of buffers its receives can hold together (`Flows::limit`). The sockets
+//! of a group at the limit are not read and are kept in the group's waiting queue (`waiting`). Their receives
+//! do not end. When the group's buffers come back, that queue is put in front of the read queue at the start
+//! of the next round.
 
 use crate::buf::{Buf, BufferStats, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE};
 use crate::flows::Flows;
@@ -48,32 +53,33 @@ use std::io::{self, ErrorKind, IoSliceMut, Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::rc::Rc;
 
-// 한 번 읽기에 채우는 버퍼 수의 상한: 한 번에 읽는 바이트의 상한을 버퍼 크기의 하한으로 나눈 수(`buf::Sizes`).
+// The maximum number of buffers one read fills: the upper bound of bytes read at once divided by the lower
+// bound of the buffer size (`buf::Sizes`).
 const MAX_READ_BUFS: usize = MAX_BUFFER_SIZE / MIN_BUFFER_SIZE;
 
-/// 핸들러에 전할 완료 하나.
+/// One completion to deliver to the handler.
 pub(crate) struct Finished {
     pub(crate) token: u64,
     pub(crate) completion: Completion,
-    /// 보내기의 완료면 그 소켓과 버퍼. 전하기 바로 앞에서 「보내는 중」을 끈다.
+    /// For a send completion, the socket and the buffer. "Sending" is turned off right before delivery.
     pub(crate) sent: Option<(Sock, u16)>,
 }
 
 struct Recv {
     token: u64,
-    // 버퍼 하나를 받으면 끝나는 받기인가.
+    // Whether the receive ends after receiving one buffer.
     once: bool,
 }
 
 struct Sending {
     token: u64,
     bid: u16,
-    // 보낼 범위. 요청할 때의 `Buf` 범위이고, 쓸 때마다 `start`가 나아간다.
+    // The range to send. It is the `Buf` range at the time of the request, and `start` advances with each write.
     start: u32,
     end: u32,
-    // 처음 범위의 시작. 보낸 수를 셀 때 쓴다.
+    // The start of the original range. Used to count the bytes sent.
     first: u32,
-    // 결과를 완료 줄에 넣었다. 전할 때까지는 보내기가 걸려 있는 것으로 친다.
+    // The result has been put in the completion queue. Until delivered, the send counts as pending.
     finished: bool,
 }
 
@@ -83,23 +89,25 @@ struct Entry {
     readable: bool,
     writable: bool,
     read_closed: bool,
-    // 읽을 소켓 줄(`reads`)이나 그룹 큐에 들어 있다. 둘 가운데 한 곳에 한 번만 든다.
+    // In the read queue (`reads`) or a group queue. It is in only one of the two, and only once.
     queued: bool,
-    // 그룹 한도에 걸려 그 그룹의 기다리는 줄(`Socks::waiting`)에 있다. 받기가 끝나면 끈다(줄에 남은 번호는
-    // 꺼낼 때 건너뛴다).
+    // At the group's limit and in the group's waiting queue (`Socks::waiting`). Turned off when the receive ends
+    // (a number left in the queue is skipped when taken out).
     waiting: bool,
-    // 한도에 걸렸다가 다시 보려고 꺼냈다. 또 걸려도 `deferred`를 다시 세지 않는다. 읽으면 끈다.
+    // Was at the limit and was taken out to be looked at again. If it hits the limit again, `deferred` is not
+    // counted again. Turned off when read.
     woken: bool,
-    // 직전 읽기가 꺼낸 버퍼를 꽉 채웠다. 다음 읽기는 버퍼를 여러 개 채운다.
+    // The previous read filled the buffer it took. The next read fills several buffers.
     full: bool,
-    // 맺기를 기다리는 connect의 토큰.
+    // The token of a connect waiting to be established.
     connect: Option<u64>,
     recv: Option<Recv>,
     send: Option<Sending>,
 }
 
 impl Entry {
-    // 걸린 받기를 끈다. 받기를 끄는 곳은 여기뿐이고, 걸려 있었으면 그 그룹의 흐름을 뺀다.
+    // Turns off the armed receive. This is the only place that turns receiving off, and if a receive was armed,
+    // it removes the group's flow.
     fn take_recv(&mut self, flows: &mut Flows) -> Option<Recv> {
         let recv = self.recv.take()?;
         self.waiting = false;
@@ -114,17 +122,20 @@ pub(crate) struct Socks {
     table: Slab<Entry>,
     pool: Rc<Pool>,
     flows: Flows,
-    // 전할 완료. 넣은 순서대로 전한다.
+    // Completions to deliver. They are delivered in the order they were put in.
     finished: VecDeque<Finished>,
-    // 이번 바퀴에 읽을 소켓. 몫을 나누는 바퀴에서는 바퀴 처음에 그룹 큐로 옮긴다.
+    // Sockets to read in this round. In a round that splits by share, they move to group queues at the start of
+    // the round.
     reads: Vec<Sock>,
-    // 이번 바퀴에 읽는 중인 줄. `reads`와 바꿔 쓰고 비워 두어, 바퀴마다 할당하지 않는다.
+    // The queue being read in this round. It is swapped with `reads` and kept empty, so that it is not allocated
+    // every round.
     reading: Vec<Sock>,
-    // 그룹 자리 번호마다 그룹 한도에 걸려 기다리는 소켓.
+    // For each group slot number, the sockets waiting because the group is at its limit.
     waiting: Vec<Vec<Sock>>,
-    // 한도에 걸린 뒤 버퍼가 돌아온 그룹. 바퀴 처음에 그 그룹의 기다리는 줄을 읽을 줄 앞에 붙인다.
+    // Groups whose buffers came back after they were at the limit. At the start of a round, each such group's
+    // waiting queue is put in front of the read queue.
     returned: Vec<Group>,
-    // request_turn이 있었다.
+    // request_turn was called.
     turn: bool,
 }
 
@@ -144,8 +155,8 @@ impl Socks {
         }
     }
 
-    /// 기다리지 않고 다음 바퀴를 돌아야 하는가: 전할 완료나 읽을 소켓(읽을 줄이나 그룹 큐)이 남았거나, 차례를
-    /// 요청했거나, 한도에 걸렸던 그룹에 버퍼가 돌아왔다.
+    /// Whether the next round must run without waiting: completions to deliver or sockets to read (in the read
+    /// queue or group queues) remain, a turn was requested, or buffers came back to a group that was at its limit.
     pub(crate) fn busy(&self) -> bool {
         self.turn
             || !self.finished.is_empty()
@@ -159,7 +170,7 @@ impl Socks {
         self.turn = true;
     }
 
-    /// 지난 바퀴에 요청한 차례를 꺼낸다.
+    /// Takes out the turn requested in the last round.
     pub(crate) fn take_turn(&mut self) -> bool {
         std::mem::take(&mut self.turn)
     }
@@ -172,7 +183,8 @@ impl Socks {
         });
     }
 
-    /// 전할 완료를 하나 꺼낸다. 보내기의 완료면 「보내는 중」을 끄고 소켓의 보내기를 푼다.
+    /// Takes out one completion to deliver. For a send completion, turns off "sending" and clears the socket's
+    /// send.
     pub(crate) fn pop(&mut self) -> Option<Finished> {
         let finished = self.finished.pop_front()?;
         if let Some((sock, bid)) = finished.sent {
@@ -184,8 +196,8 @@ impl Socks {
         Some(finished)
     }
 
-    // 소켓을 표에 넣고 읽기·쓰기 에지로 등록하고 기본 그룹에 넣는다. `ready`면 읽기와 쓰기를 처음부터 해 볼
-    // 만한 것으로 친다.
+    // Puts the socket in the table, registers it for read and write edges, and puts it in the default group. If
+    // `ready`, reading and writing count as worth trying from the start.
     fn insert(&mut self, stream: TcpStream, ready: bool, connect: Option<u64>) -> io::Result<Sock> {
         let key = self.table.insert(Entry {
             stream,
@@ -218,16 +230,18 @@ impl Socks {
         Ok(sock)
     }
 
-    /// 받은 연결을 넣는다. 아직 막힌 적이 없으므로 읽기와 쓰기를 해 볼 만한 것으로 친다.
+    /// Adds an accepted connection. It has never been blocked, so reading and writing count as worth trying.
     pub(crate) fn adopt(&mut self, stream: TcpStream) -> io::Result<Sock> {
         stream.set_nodelay(true)?;
         self.insert(stream, true, None)
     }
 
-    /// 연결을 시작한다. 표에 넣었으면 `true`도 돌려준다. 그 자리에서 실패하면 죽은 번호와 `Done(Err)`다.
+    /// Starts a connection. Also returns `true` if the socket was put in the table. If it fails on the spot, the
+    /// result is a dead number and `Done(Err)`.
     ///
-    /// `TCP_NODELAY`는 맺어진 뒤에 켠다. macOS에서는 루프백 연결이 그 자리에서 거절되면 맺기 전에 켜려던
-    /// `setsockopt`가 `EINVAL`로 실패해, 거절이 다른 오류로 보였다.
+    /// `TCP_NODELAY` is turned on after the connection is established. On macOS, when a loopback connection was
+    /// refused on the spot, the `setsockopt` that tried to turn it on before connecting failed with `EINVAL`, so
+    /// the refusal looked like a different error.
     pub(crate) fn connect(&mut self, addr: SocketAddr, token: u64) -> (Sock, bool) {
         let started = TcpStream::connect(addr);
         match started.and_then(|stream| self.insert(stream, false, Some(token))) {
@@ -244,7 +258,7 @@ impl Socks {
         self.insert(TcpStream::from_std(stream), true, None)
     }
 
-    /// 소켓을 떼어 낸다. 둘째 값은 표에서 자리를 뺐는가다.
+    /// Detaches the socket. The second value tells whether its slot was removed from the table.
     pub(crate) fn detach(&mut self, sock: Sock) -> (io::Result<std::net::TcpStream>, bool) {
         let Some(entry) = self.table.get(sock.key()) else {
             return (Err(not_found()), false);
@@ -262,7 +276,7 @@ impl Socks {
         (detached, true)
     }
 
-    /// 몫이 `share`인 그룹을 만든다.
+    /// Creates a group whose share is `share`.
     pub(crate) fn create_group(&mut self, share: u32) -> io::Result<Group> {
         self.flows.create(share)
     }
@@ -275,7 +289,7 @@ impl Socks {
         self.flows.remove(group)
     }
 
-    /// 그룹의 받기 버퍼 지표. 죽은 번호면 `NotFound`다.
+    /// The group's receive buffer metrics. `NotFound` for a dead number.
     pub(crate) fn buffer_stats(&self, group: Group) -> io::Result<BufferStats> {
         let limit = self.flows.limit(group, self.pool.sizes().count)?;
         let groups = self.pool.groups();
@@ -286,7 +300,7 @@ impl Socks {
         })
     }
 
-    /// 스레드 전체의 받기 버퍼 지표.
+    /// The receive buffer metrics of the whole thread.
     pub(crate) fn buffer_stats_total(&self) -> BufferStats {
         let (held, deferred) = self.pool.groups().totals();
         BufferStats {
@@ -296,8 +310,8 @@ impl Socks {
         }
     }
 
-    /// 소켓을 `group`으로 옮긴다. 받기가 걸려 있거나 읽을 줄·그룹 큐에 남아 있으면 그 그룹의 흐름 수와 큐가
-    /// 어긋나므로 `ResourceBusy`다.
+    /// Moves the socket to `group`. If a receive is armed or the socket is still in the read queue or a group
+    /// queue, the group's flow count and queues would go out of step, so it is `ResourceBusy`.
     pub(crate) fn set_group(&mut self, sock: Sock, group: Group) -> io::Result<()> {
         let entry = self.table.get_mut(sock.key()).ok_or_else(not_found)?;
         if entry.group == group {
@@ -381,7 +395,7 @@ impl Socks {
         self.push(token, Completion::Done(result));
     }
 
-    /// 소켓을 닫는다. 살아 있는 소켓의 자리를 닫았으면 `true`다.
+    /// Closes the socket. `true` if it closed the slot of a live socket.
     pub(crate) fn close(&mut self, sock: Sock, token: u64) -> bool {
         let Some(mut entry) = self.table.remove(sock.key()) else {
             self.push(token, Completion::Done(Err(not_found())));
@@ -392,7 +406,7 @@ impl Socks {
         }
         self.flows.leave(entry.group);
         if let Some(send) = entry.send.take() {
-            // 결과를 이미 줄에 넣은 보내기는 그 완료가 마지막 완료다.
+            // For a send whose result is already queued, that completion is the last completion.
             if !send.finished {
                 self.finished.push_back(Finished {
                     token: send.token,
@@ -404,7 +418,7 @@ impl Socks {
         if let Some(connect) = entry.connect.take() {
             self.push(connect, Completion::Done(Err(canceled())));
         }
-        // 해제가 실패해도 소켓은 아래에서 닫히므로 등록도 사라진다.
+        // Even if deregistering fails, the socket is closed below, so the registration goes away too.
         let _ = self.registry.deregister(&mut entry.stream);
         drop(entry);
         self.push(token, Completion::Done(Ok(())));
@@ -421,7 +435,8 @@ impl Socks {
         entry.stream.local_addr()
     }
 
-    /// 소켓에 온 준비 이벤트로 표시를 올리고, 기다리던 요청(맺기, 보내기, 받기)을 나아가게 한다.
+    /// Sets the flags from a readiness event on the socket, and advances the waiting requests (connect, send,
+    /// receive).
     pub(crate) fn event(&mut self, event: &Event) {
         let sock = Sock::from_token(event.token());
         let Some(entry) = self.table.get_mut(sock.key()) else {
@@ -435,13 +450,14 @@ impl Socks {
             return self.queue_read(sock);
         }
         if let Some(token) = entry.connect {
-            // 맺어졌는지 본다. 쓰기 이벤트를 받은 뒤 `take_error`가 오류를 돌려주면 실패한 것이고, `peer_addr`가
-            // `NotConnected`를 돌려주면 아직 맺어지지 않은 것이다(이유 없이 온 이벤트). 그때는 다음 쓰기 이벤트를
-            // 기다린다. Windows에서는 맺어지는 중인 소켓의 `peer_addr`가 오류 없이 주소를 돌려주므로, 쓰기
-            // 이벤트를 받기 전에 물으면 맺어진 것으로 잘못 본다.
+            // Checks whether the connection is established. After a write event, if `take_error` returns an
+            // error it failed, and if `peer_addr` returns `NotConnected` it is not established yet (a spurious
+            // event). In that case it waits for the next write event. On Windows, `peer_addr` of a socket still
+            // connecting returns an address without error, so asking before the write event would wrongly see it
+            // as established.
             let result = match entry.stream.take_error() {
                 Ok(Some(error)) | Err(error) => Err(error),
-                // 맺어진 뒤에 `TCP_NODELAY`를 켠다(`connect`의 설명).
+                // Turns on `TCP_NODELAY` after connecting (see `connect`).
                 Ok(None) => entry
                     .stream
                     .peer_addr()
@@ -464,7 +480,7 @@ impl Socks {
         self.queue_read(sock);
     }
 
-    // 받기가 걸려 있고 읽어 볼 만하면 이번 바퀴에 읽을 줄에 넣는다.
+    // If a receive is armed and the socket is worth trying to read, puts it in this round's read queue.
     fn queue_read(&mut self, sock: Sock) {
         let Some(entry) = self.table.get_mut(sock.key()) else {
             return;
@@ -475,7 +491,8 @@ impl Socks {
         }
     }
 
-    // 걸린 보내기를 막힐 때까지 쓴다. 한 바이트라도 썼거나 오류가 나면 결과를 줄에 넣는다.
+    // Writes the pending send until it blocks. If even one byte was written or an error occurred, queues the
+    // result.
     fn write(&mut self, sock: Sock) {
         let entry = self.table.get_mut(sock.key()).expect("live socket");
         let send = entry.send.as_mut().expect("pending send");
@@ -498,7 +515,7 @@ impl Socks {
         drop(storage);
         let written = (send.start - send.first) as usize;
         let result = match result {
-            // 막혔지만 앞서 쓴 것이 있으면 그만큼을 알린다. 없으면 쓰기 이벤트를 기다린다.
+            // Blocked, but if something was written before, reports that much. Otherwise waits for a write event.
             None if written == 0 => return,
             None | Some(Ok(())) => Ok(written),
             Some(Err(_)) if written > 0 => Ok(written),
@@ -513,12 +530,13 @@ impl Socks {
         });
     }
 
-    /// 이번 바퀴의 받기. 흐름 있는 그룹이 하나 이하이면 읽을 줄의 소켓마다 한 번 읽고(버퍼 하나, 직전 읽기가 꽉
-    /// 찼으면 `read_size`만큼), 둘 이상이면 몫대로 나눠 읽는다([`share_round`](Socks::share_round)). 받기가
-    /// 이어지고 아직 읽어 볼 만한 소켓은 다음 바퀴의 줄에 다시 넣는다.
+    /// This round's receiving. With at most one group with flow, each socket in the read queue is read once (one
+    /// buffer, or `read_size` worth if the previous read was full); with two or more, reads are split by share
+    /// ([`share_round`](Socks::share_round)). A socket whose receive continues and that is still worth trying to
+    /// read is put back in the next round's queue.
     ///
-    /// 나누다가 나누지 않게 됐는데 그룹 큐에 소켓이 남아 있으면, 매기지 않고 모두 꺼내 읽을 줄 앞에 둔다.
-    /// 걸린 받기는 그대로 둔다.
+    /// If splitting stops while sockets remain in the group queues, they are all taken out without charging and
+    /// put in front of the read queue. Armed receives are left as they are.
     pub(crate) fn read_round(&mut self) {
         self.wake_returned();
         if self.flows.shared() {
@@ -531,7 +549,8 @@ impl Socks {
             self.reads = front;
         }
         std::mem::swap(&mut self.reads, &mut self.reading);
-        // 도는 동안 `queue_read`가 `self.reads`에 넣으므로 줄을 잠시 꺼내 둔다. 빈 `Vec`는 할당하지 않는다.
+        // `queue_read` pushes to `self.reads` during the loop, so the queue is taken out for a while. An empty
+        // `Vec` does not allocate.
         let mut reading = std::mem::take(&mut self.reading);
         for &sock in &reading {
             let Some(entry) = self.table.get_mut(sock.key()) else {
@@ -548,8 +567,9 @@ impl Socks {
         self.reading = reading;
     }
 
-    // 한도에 걸린 뒤 버퍼가 돌아왔거나 한도가 올라간 그룹의 기다리는 소켓을 읽을 줄 앞에 붙인다. 그 그룹으로
-    // 기다리던 것만 꺼낸다(받기가 끝났거나 다른 그룹으로 옮긴 소켓의 번호는 건너뛴다).
+    // Puts the waiting sockets of groups whose buffers came back after being at the limit, or whose limit went
+    // up, in front of the read queue. Only sockets waiting in that group are taken out (the numbers of sockets
+    // whose receive ended or that moved to another group are skipped).
     fn wake_returned(&mut self) {
         let mut groups = self.pool.groups();
         if self.flows.take_limit_rose() {
@@ -584,11 +604,13 @@ impl Socks {
         self.reads = front;
     }
 
-    // 몫을 나누는 바퀴. 읽을 줄의 소켓을 그 그룹 큐에 넣고, 이번 바퀴에 내줄 바이트(`flows::R`)가 남은 동안
-    // 몫대로 하나씩 꺼내 한 번씩 읽어 읽은 바이트를 그 그룹에 매긴다. 한 번 읽기가 채우는 버퍼 수는 이번 바퀴에
-    // 남은 바이트를 버퍼 크기로 올림한 수까지다. 그래서 한 바퀴는 버퍼 하나 미만만큼 넘을 수 있다. 다 읽은 소켓은
-    // 이번 바퀴의 그룹 큐가 아니라 다음 바퀴의 읽을 줄에 넣으므로, 바퀴는 처음에 큐에 있던 것까지만 돈다. 큐에
-    // 남은 소켓은 다음 바퀴에 먼저 나온다.
+    // A round that splits by share. Puts the sockets of the read queue into their group queues, and while bytes
+    // to give out in this round (`flows::R`) remain, takes them out one at a time by share, reads each once, and
+    // charges the bytes read to the group. The number of buffers one read fills is at most the bytes left in
+    // this round divided by the buffer size, rounded up. So a round can go over by less than one buffer. A
+    // socket that has been read goes into the next round's read queue, not this round's group queue, so the
+    // round covers only what was in the queues at the start. Sockets left in the queues come out first in the
+    // next round.
     fn share_round(&mut self) {
         for &sock in &self.reads {
             let Some(entry) = self.table.get_mut(sock.key()) else {
@@ -598,7 +620,7 @@ impl Socks {
                 entry.queued = false;
                 continue;
             }
-            // `queued`는 그대로 둔다. 이제 그룹 큐에 들어 있다.
+            // `queued` stays as it is. The socket is now in a group queue.
             self.flows.push(entry.group, sock);
         }
         self.reads.clear();
@@ -649,20 +671,22 @@ impl Socks {
         }
     }
 
-    /// 소켓을 한 번 읽고 읽은 바이트 수를 돌려준다. 받은 것이 없으면(막혔다, EOF, 오류, 버퍼가 없다) 0이다.
+    /// Reads the socket once and returns the number of bytes read. 0 if nothing was received (blocked, EOF, an
+    /// error, or no buffer).
     ///
-    /// 채우는 버퍼 수는 직전 읽기가 꽉 찼으면 `Sizes::read / Sizes::buffer`, 아니면(한 번 받기도) 하나다. 그
-    /// 수를 `most`와 공용 풀의 빈 수 안으로 줄인다(풀이 비었으면 하나를 꺼내려다 `ENOBUFS`로 끝낸다). 받은
-    /// 버퍼마다 받기 완료를 차례대로 넣고, 마지막 버퍼가 덜 찼으면 그 버퍼까지만 넣는다. 쓰지 않은 버퍼는 풀로
-    /// 돌려준다.
+    /// The number of buffers to fill is `Sizes::read / Sizes::buffer` if the previous read was full, and one
+    /// otherwise (also for one-shot receive). That number is reduced to fit within `most` and the number of free
+    /// buffers in the shared pool (if the pool is empty, it tries to take one and ends with `ENOBUFS`). A receive
+    /// completion is queued for each received buffer in order, up to the last buffer if it is not full. Unused
+    /// buffers are returned to the pool.
     fn read_one(&mut self, sock: Sock, most: usize) -> usize {
         let sizes = self.pool.sizes();
         let entry = self.table.get(sock.key()).expect("live socket");
         let group = entry.group;
         let once = entry.recv.as_ref().expect("pending receive").once;
-        // 그룹 한도: 남은 수가 없으면 읽지 않고 기다린다. 받기는 이어지고, 읽어 볼 만하다는 표시도 그대로다. 흐름
-        // 있는 그룹이 하나뿐이면 한도가 버퍼 수라서 한도에 이른 것은 공용 풀 바닥이다. 그때는 아래에서 `ENOBUFS`로
-        // 끝낸다.
+        // The group limit: if no room is left, it waits without reading. The receive continues, and the "worth
+        // trying to read" flag stays as it is. With only one group with flow, the limit is the buffer count, so
+        // being at the limit means the shared pool is exhausted. In that case it ends with `ENOBUFS` below.
         let limit = self
             .flows
             .limit(group, sizes.count)
@@ -691,7 +715,8 @@ impl Socks {
         let want = want.min(most).min(room).min(self.pool.free()).max(1);
         let mut bids = [0u16; MAX_READ_BUFS];
         let Some(first) = self.pool.take() else {
-            // 읽어 볼 만하다는 표시는 그대로 둔다. 버퍼가 돌아온 뒤 다시 걸면 곧바로 읽는다.
+            // The "worth trying to read" flag stays as it is. When re-armed after buffers come back, it reads
+            // right away.
             self.pool.groups().defer(group);
             let entry = self.table.get_mut(sock.key()).expect("live socket");
             let recv = entry.take_recv(&mut self.flows).expect("pending receive");
@@ -705,7 +730,7 @@ impl Socks {
         let bids = &bids[..want];
         let entry = self.table.get_mut(sock.key()).expect("live socket");
         let read = {
-            // 버퍼마다 따로 빌린다. 빌림이 읽기 동안만 산다.
+            // Each buffer is borrowed separately. The borrow lives only during the read.
             let mut storage: [Option<RefMut<'_, [u8]>>; MAX_READ_BUFS] =
                 std::array::from_fn(|_| None);
             let mut slices: [IoSliceMut<'_>; MAX_READ_BUFS] =
@@ -732,9 +757,10 @@ impl Socks {
                 (Some((recv.token, Completion::Recv(Ok(None), false))), 0)
             }
             Ok(n) => {
-                // 짧게 읽었으면 소켓이 비었다. 다만 상대가 보내기를 끝냈으면 다음 읽기가 EOF를 알려야 하므로
-                // 표시를 남긴다. Windows에서는 `WouldBlock`을 받아야 `mio`가 이벤트를 다시 켜므로, 짧게
-                // 읽어도 표시를 남기고 다음 읽기의 `WouldBlock`에서 내린다.
+                // A short read means the socket is empty. But if the peer has finished sending, the next read
+                // must report EOF, so the flag is kept. On Windows `mio` turns events back on only after
+                // `WouldBlock`, so the flag is kept even after a short read and cleared at the next read's
+                // `WouldBlock`.
                 if n < total && !entry.read_closed && !cfg!(windows) {
                     entry.readable = false;
                 }

@@ -2,8 +2,8 @@
 members = ["corgio", "examples"]
 resolver = "2"
 
-# 의존성(time, rcgen, zeroize)과 Windows 코드(`is_multiple_of`, `as_chunks`)가 1.88을 요구한다. CI의 msrv
-# 작업이 이 버전으로 세 OS에서 컴파일해 본다.
+# The dependencies (time, rcgen, zeroize) and the Windows code (`is_multiple_of`, `as_chunks`) require 1.88.
+# The msrv job in CI compiles with this version on all three OSes.
 [workspace.package]
 license = "MIT"
 rust-version = "1.88"

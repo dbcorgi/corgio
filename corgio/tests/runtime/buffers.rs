@@ -1,5 +1,5 @@
-//! 버퍼와 보내기의 규칙: 보내는 중인 버퍼는 돌려줄 수 없고, 소켓마다 보내기는 하나이며, 서로 다른 두 버퍼는
-//! 함께 빌릴 수 있다. 핸들러의 패닉은 `join`으로 올라온다.
+//! Rules for buffers and sending: a buffer that is sending cannot be returned, each socket has one send, and two
+//! different buffers can be borrowed at the same time. A handler panic surfaces through `join`.
 
 use crate::common::*;
 use std::any::Any;
@@ -7,7 +7,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::thread;
 
-// 패닉의 문구.
+// The panic message.
 fn message(payload: Box<dyn Any + Send>) -> String {
     match payload.downcast::<String>() {
         Ok(text) => *text,
@@ -18,8 +18,9 @@ fn message(payload: Box<dyn Any + Send>) -> String {
     }
 }
 
-// 런타임이 핸들러의 패닉으로 끝나기를 기다려 그 문구를 받아 온다. `join`은 다른 스레드에서 기다린다. 패닉이 나지
-// 않아 런타임이 끝나지 않으면 테스트가 멈추지 않고 「join이 돌아오지 않았다」로 실패한다(⑥-2 A 검수 P3-9).
+// Waits for the runtime to end with the handler's panic and fetches its message. `join` waits on another thread.
+// If no panic occurs and the runtime does not end, the test does not hang but fails with "join did not return"
+// (⑥-2 A review P3-9).
 fn join_panic(server: Server) -> String {
     let Server { runtime, seen } = server;
     let (joined, join) = mpsc::channel();
@@ -43,7 +44,7 @@ fn releasing_a_buffer_being_sent_panics_and_join_raises_it() {
         cx.spare(&mut buf)[..2].copy_from_slice(b"hi");
         buf.fill(2);
         cx.send(sock, &buf, 1);
-        // 보내기는 그 자리에서 끝났을 수 있지만 `Sent`를 받기 전이다.
+        // The send may have finished on the spot, but `Sent` has not arrived yet.
         cx.release(buf);
     });
     let text = join_panic(server);
@@ -79,14 +80,14 @@ fn bytes_of_one_buffer_and_spare_of_another_can_be_held_together() {
         source.fill(5);
         let mut target = cx.alloc().unwrap();
         {
-            // 받은 버퍼의 바이트를 쥔 채 새 버퍼의 빈 곳에 복사한다.
+            // Copies into the empty space of a new buffer while holding the received buffer's bytes.
             let bytes = cx.bytes(&source);
             let mut spare = cx.spare(&mut target);
             spare[..bytes.len()].copy_from_slice(&bytes);
         }
         target.fill(5);
         let copied = cx.bytes(&target).to_vec();
-        // 콜백 밖 손잡이로도 같다.
+        // The same holds through the handle used outside callbacks.
         let buffers = cx.buffers();
         let free = buffers.free();
         {
@@ -119,8 +120,8 @@ fn borrowing_the_same_buffer_twice_panics() {
     assert!(text.contains("borrow"), "{text}");
 }
 
-/// 검수 P2. 잡는 결함: 빌림을 쥔 채 돌려준 버퍼를 런타임(io_uring 길은 커널)이 다시 써서, 살아 있는 빌림과
-/// 쓰기가 겹친다.
+/// Review P2. The defect it catches: the runtime (the kernel on the io_uring path) reuses a buffer that was
+/// returned while a borrow was held, so a live borrow and a write overlap.
 #[test]
 fn releasing_a_borrowed_buffer_panics() {
     let server = Server::start(1);

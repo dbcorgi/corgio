@@ -1,5 +1,5 @@
-//! Redis 바이트 전달 프록시. 프로토콜은 해석하지 않고, 클라이언트와 대상 서버 사이에서 바이트만 양쪽으로
-//! 옮긴다. TLS는 `corgio::tls`를 쓴다.
+//! A Redis byte-forwarding proxy. It does not parse the protocol; it only moves bytes both ways between clients
+//! and the target server. TLS uses `corgio::tls`.
 //!
 //! ```sh
 //! redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats]
@@ -8,51 +8,61 @@
 //!             [-buffer-size BYTES] [-buffer-memory BYTES]
 //! ```
 //!
-//! `-buffer-size`와 `-buffer-memory`는 `corgio::Builder`의 같은 이름 설정이다(버퍼 하나의 크기, 스레드마다 쓰는
-//! 버퍼 메모리). 주지 않으면 런타임의 기본값이다.
+//! `-buffer-size` and `-buffer-memory` are the settings of the same name on `corgio::Builder` (the size of one
+//! buffer, and the buffer memory per thread). If not given, the runtime's defaults apply.
 //!
-//! `-io`는 런타임의 길(`corgio::Io`)이다. 기본값 `auto`는 `uring` 기능으로 빌드했고 Linux에서 io_uring을 쓸 수
-//! 있으면 io_uring 길, 아니면 poll 길이다. `uring`은 io_uring 길을 강제하고 쓸 수 없으면 시작하지 않는다. 고른
-//! 길은 시작 줄의 `io=`에 찍힌다. 같은 바이너리로 두 길을 잰다.
+//! `-io` is the runtime's path (`corgio::Io`). The default `auto` is the io_uring path when built with the
+//! `uring` feature and io_uring is usable on Linux, and the poll path otherwise. `uring` forces the io_uring path
+//! and does not start if it is unusable. The chosen path is printed in `io=` on the startup line. Both paths are
+//! measured with the same binary.
 //!
-//! `-pair` 하나(대상 하나)가 스레드마다 그룹 하나다. 연결의 두 소켓은 받기를 걸기 전에 그 연결이 들어온
-//! `-pair`의 그룹에 넣는다. 그래서 한 스레드가 여러 대상의 연결을 맡으면, 받는 바이트가 `@SHARE`로 준
-//! 몫(1~`MAX_SHARE`, 주지 않으면 `DEFAULT_SHARE`)에 비례해 나뉜다(`corgio::Context`의 「그룹과
-//! 몫」). 대상이 하나면 받기가 걸린 그룹이 그 `-pair`의 그룹 하나뿐이라 몫을 나누지 않는 길로 돈다.
+//! Each `-pair` (one target) is one group per thread. Both sockets of a connection are put into the group of the
+//! `-pair` the connection came in on before their receives are armed. So when one thread handles connections to
+//! several targets, the bytes received are split in proportion to the shares given with `@SHARE` (1~`MAX_SHARE`,
+//! `DEFAULT_SHARE` if not given) ("Groups and shares" in `corgio::Context`). With one target, the only group
+//! with receives armed is that `-pair`'s group, so it runs on the path that does not split by share.
 //!
-//! 연결 하나는 소켓 둘(클라이언트 쪽, 대상 쪽)과 방향 둘로 이뤄진다. `s`쪽 방향은 `socks[s]`에서 받아
-//! `socks[1 - s]`로 보낸다. 대상과 맺어지면 두 소켓에 연속 받기를 걸고, 받은 버퍼를 그대로 반대쪽에 보낸다.
-//! 소켓마다 보내기는 하나뿐이므로, 보내는 중에 다음 버퍼가 오면 그 버퍼를 쥐고 그 방향의 받기를 취소한다.
-//! 취소가 닿기 전에 이미 받아 둔 완료(한 바퀴에 다 전하지 못해 다음 바퀴로 밀린 것)도 받은 순서대로 쥔다.
-//! 쥔 버퍼를 차례로 다 보내면 받기를 다시 건다. 취소된 받기는 오류가 아니다. 그래서 방향마다 쥐는 버퍼는
-//! 보내는 중인 하나와, 취소가 닿기 전에 받아 둔 것뿐이다.
+//! A connection consists of two sockets (the client side and the target side) and two directions. The direction
+//! of side `s` receives from `socks[s]` and sends to `socks[1 - s]`. Once connected to the target, continuous
+//! receives are armed on both sockets, and each received buffer is sent unchanged to the other side. Each socket
+//! has only one send, so when the next buffer arrives while sending, that buffer is held and the direction's
+//! receive is cancelled. Completions already received before the cancel takes effect (those that could not all
+//! be delivered in one round and were pushed to the next round) are also held in the order received. Once the
+//! held buffers have all been sent in turn, the receive is re-armed. A cancelled receive is not an error. So the
+//! buffers each direction holds are only the one being sent and those received before the cancel took effect.
 //!
-//! 받기가 버퍼 부족(`ENOBUFS`)으로 끝난 방향은 버퍼가 돌아온 바퀴의 `after_completions`에서 다시 건다.
+//! A direction whose receive ended for lack of buffers (`ENOBUFS`) is re-armed in `after_completions` of the round
+//! in which buffers came back.
 //!
-//! TLS는 쪽마다 따로 켠다. `-tls-cert`와 `-tls-key`를 주면 클라이언트의 TLS를 여기서 받고, `-backend-tls`를
-//! 주면 대상에 TLS로 붙는다. 켜지 않은 쪽은 평문 그대로다. TLS인 쪽의 소켓은 그 쪽의 `TlsStream`이 받기,
-//! 보내기, 쓰기 닫기를 걸고(토큰은 그 쪽의 받기 토큰이다), 핸들러는 그 소켓에 받기를 걸지 않는다. 그 토큰으로
-//! 온 완료는 종류(`Recv`/`Sent`/`Done`)대로 스트림에 넘긴다. 다른 점은 넷이다.
-//! - TLS 쪽에서 받는 방향은 스트림이 알린 평문을 `alloc`한 버퍼에 읽어, 받은 버퍼처럼 반대쪽으로 넘긴다. 그
-//!   방향에 쥔 버퍼가 있으면 읽기를 멈춘다. 버퍼가 없으면 버퍼 부족으로 멈춘 방향처럼 다룬다.
-//! - TLS 쪽으로 보내는 방향은 버퍼의 바이트를 스트림에 쓰고, 다 받아 준 버퍼는 돌려준다. 스트림이 더 받지
-//!   않으면(`WouldBlock`) 그 버퍼를 쥐고 그 방향의 받기를 멈추고, 그 스트림의 보내기가 끝나면 마저 쓴다.
-//! - 양쪽 핸드셰이크가 끝나기 전에는 방향을 돌리지 않는다.
-//! - 받는 쪽이 끝나면(EOF, TLS면 `close_notify`) 반대쪽이 TLS면 `close_write`로 `close_notify`와 FIN을 보낸다.
-//!   그래서 양쪽 방향이 끝나 연결을 닫을 때는 TLS 쪽의 남은 암호문과 쓰기 닫기가 다 끝난 뒤에 닫는다. 오류로
-//!   닫을 때는 바로 닫는다.
+//! TLS is enabled per side. With `-tls-cert` and `-tls-key`, the client's TLS is terminated here; with
+//! `-backend-tls`, the proxy connects to the target over TLS. A side without TLS stays plaintext. On a TLS side,
+//! that side's `TlsStream` arms the receive, send, and write shutdown on the socket (the token is that side's
+//! receive token), and the handler does not arm receives on that socket. Completions arriving with that token are
+//! passed to the stream by kind (`Recv`/`Sent`/`Done`). There are four differences.
+//! - The direction receiving from a TLS side reads the plaintext the stream reports into an `alloc`ed buffer and
+//!   passes it to the other side like a received buffer. If the direction holds buffers, reading stops. If there
+//!   is no buffer, it is handled like a direction stopped for lack of buffers.
+//! - The direction sending to a TLS side writes the buffer's bytes into the stream and returns buffers fully
+//!   accepted. If the stream accepts no more (`WouldBlock`), the buffer is held, the direction's receive stops,
+//!   and the rest is written when that stream's send finishes.
+//! - Directions are not run until both handshakes have finished.
+//! - When the receiving side ends (EOF, or `close_notify` for TLS) and the other side is TLS, `close_write` sends
+//!   `close_notify` and FIN. So when both directions have ended and the connection closes, it closes after the
+//!   TLS side's remaining ciphertext and write shutdown have all finished. On an error it closes right away.
 //!
-//! 연결마다 타이머를 하나만 쓴다. 다 맺어질 때까지(대상과의 TCP 연결, 켜져 있다면 양쪽의 TLS 핸드셰이크)는
-//! 연결 제한 시간(`-connect-timeout-ms`, 기본 5000)이고, 맺어진 뒤에는 유휴 제한 시간(`-idle-timeout-s`,
-//! 기본 0 = 끔)이다. 유휴 제한 시간은 바이트가 오갈 때마다 마지막 활동 시각만 적어 두고, 타이머가 울렸을 때 그
-//! 시각에서 다시 잰다.
+//! Each connection uses only one timer. Until fully established (the TCP connection to the target and, if
+//! enabled, the TLS handshakes on both sides) it is the connect timeout (`-connect-timeout-ms`, default 5000), and
+//! after that the idle timeout (`-idle-timeout-s`, default 0 = off). For the idle timeout, only the time of the
+//! last activity is recorded each time bytes pass, and when the timer fires it is measured again from that time.
 //!
-//! 연결을 닫을 때는 두 소켓을 닫고, 걸린 요청의 완료(취소)가 모두 올 때까지 연결 자리를 남겨 둔다. 보내는
-//! 중이던 버퍼는 그 `Sent` 완료가 와야 돌려줄 수 있기 때문이다. TLS 스트림의 요청도 다 끝나면(`in_flight`가
-//! 0) 스트림을 나눠 쥔 암호문 버퍼를 돌려준다.
+//! When closing a connection, both sockets are closed and the connection's slot is kept until the completions
+//! (cancellations) of all armed requests arrive. This is because a buffer that was being sent can be returned
+//! only after its `Sent` completion arrives. Once the TLS streams' requests have also all finished (`in_flight` is
+//! 0), the streams are split and the ciphertext buffers they held are returned.
 //!
-//! 토큰에는 연결 자리(24비트), 그 자리의 세대(21비트), 요청 종류(2비트), 쪽(1비트)을 싣는다. 닫힌 연결의
-//! 자리를 새 연결이 다시 써도 세대가 달라 옛 완료가 새 연결로 가지 않는다.
+//! A token carries the connection slot (24 bits), the slot's generation (21 bits), the request kind (2 bits), and
+//! the side (1 bit). Even when a new connection reuses a closed connection's slot, the generation differs, so old
+//! completions do not go to the new connection.
 
 use corgio::tls::rustls::pki_types::pem::PemObject;
 use corgio::tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
@@ -69,14 +79,14 @@ use std::time::{Duration, Instant};
 
 const CLIENT: usize = 0;
 const BACKEND: usize = 1;
-// 쪽의 이름. 오류를 알릴 때 쓴다.
+// The names of the sides. Used when reporting errors.
 const SIDES: [&str; 2] = ["client", "backend"];
 
-// 요청 종류.
+// Request kinds.
 const RECV: u64 = 0;
 const SEND: u64 = 1;
 const CONNECT: u64 = 2;
-// 닫기, 쓰기 닫기, 받기 취소.
+// Close, write shutdown, receive cancel.
 const OTHER: u64 = 3;
 
 const SLOT_BITS: u32 = 24;
@@ -86,7 +96,7 @@ fn token(slot: usize, generation: u32, kind: u64, side: usize) -> u64 {
     (u64::from(generation) << SLOT_BITS | slot as u64) << 3 | kind << 1 | side as u64
 }
 
-// 토큰에서 (자리, 세대, 종류, 쪽).
+// (slot, generation, kind, side) from a token.
 fn split(token: u64) -> (usize, u32, u64, usize) {
     let side = (token & 1) as usize;
     let kind = token >> 1 & 3;
@@ -96,17 +106,19 @@ fn split(token: u64) -> (usize, u32, u64, usize) {
     (slot, generation, kind, side)
 }
 
-// 스레드별 집계. 다른 스레드의 것과 캐시 줄을 나눠 쓰지 않도록 128바이트 경계에 맞춘다.
+// Per-thread counters. Aligned to a 128-byte boundary so they do not share a cache line with another thread's.
 #[repr(align(128))]
 struct Counters {
-    // 지금 열려 있는 연결 수.
+    // The number of connections open now.
     conns: AtomicUsize,
-    // 받아서 반대쪽으로 넘긴 횟수. 통계 스레드가 읽고 0으로 되돌린다.
+    // How many times something was received and passed to the other side. The stats thread reads it and resets it
+    // to 0.
     forwards: AtomicU64,
-    // `-pair`별로, 이 스레드가 그 `-pair`의 연결을 돌리는 데 쓴 시간(나노초). `-stats`를 켰을 때만 잰다.
+    // Per `-pair`, the time this thread spent running that `-pair`'s connections (nanoseconds). Measured only with
+    // `-stats`.
     pair_nanos: Box<[AtomicU64]>,
-    // `-pair`별로, 이 스레드의 그 그룹 받기 버퍼 지표(`Context::buffer_stats`)의 마지막 값: 쥔 수, 한도, 미뤄진
-    // 받기 수. `-stats`를 켰을 때만 적는다.
+    // Per `-pair`, the last value of this thread's receive buffer stats for that group (`Context::buffer_stats`):
+    // held count, limit, and number of deferred receives. Recorded only with `-stats`.
     pair_buffers: Box<[[AtomicU64; 3]]>,
 }
 
@@ -121,47 +133,51 @@ impl Counters {
     }
 }
 
-// 한 방향(받는 소켓 → 보내는 소켓)의 상태.
+// The state of one direction (receiving socket → sending socket).
 #[derive(Default)]
 struct Direction {
-    // 보내는 중인 버퍼.
+    // The buffer being sent.
     sending: Option<Buf>,
-    // 보내는 중에 받아 쥐고 있는 버퍼. 받은 순서대로다. 버퍼를 쥐면 그 방향의 받기를 취소한다. 취소하기 전에
-    // 이미 받아 둔 완료(한 바퀴에 다 전하지 못해 밀린 것)도 여기에 차례로 쌓인다.
+    // Buffers received and held while sending, in the order received. Holding a buffer cancels the direction's
+    // receive. Completions already received before the cancel (pushed back because they could not all be
+    // delivered in one round) also pile up here in turn.
     waiting: VecDeque<Buf>,
-    // 받기가 걸려 있다.
+    // A receive is armed.
     receiving: bool,
-    // 걸린 받기에 취소를 넣었다. 그 받기가 끝나면 내린다.
+    // A cancel was put in for the armed receive. Cleared when that receive finishes.
     canceling: bool,
-    // 받는 쪽이 보내기를 끝냈다(EOF).
+    // The receiving side finished sending (EOF).
     eof: bool,
-    // 보내는 쪽에 쓰기 닫기를 넣었다. 이 방향은 끝났다.
+    // A write shutdown was put in on the sending side. This direction is finished.
     done: bool,
 }
 
 struct Conn {
-    // 이 연결이 들어온 리슨 소켓(`-pair`)의 번호.
+    // The number of the listening socket (`-pair`) this connection came in on.
     pair: usize,
     socks: [Sock; 2],
     dirs: [Direction; 2],
-    // 쪽마다 TLS 스트림. 없으면 그 쪽은 평문이다. 스트림은 세션을 품고 있어 크므로 따로 둔다.
+    // The TLS stream per side. If absent, that side is plaintext. A stream holds a session and is large, so it is
+    // kept separately.
     tls: [Option<Box<TlsStream>>; 2],
-    // 대상 주소. 연결이 맺어지지 못했을 때 알리는 데 쓴다.
+    // The target address. Used for reporting when the connection could not be established.
     target: SocketAddr,
-    // 대상과 TCP로 맺어졌다.
+    // Connected to the target over TCP.
     connected: bool,
-    // 다 맺어졌다(대상과의 TCP 연결, 켜져 있다면 양쪽의 TLS 핸드셰이크). 그 뒤에 방향을 돌린다.
+    // Fully established (the TCP connection to the target and, if enabled, the TLS handshakes on both sides).
+    // Directions run after that.
     established: bool,
-    // 오류가 났다. 핸들러 호출이 끝날 때 닫는다.
+    // An error occurred. Closed when the handler call ends.
     broken: bool,
-    // 닫는 중이다. 걸린 요청의 완료가 다 오면 자리를 비운다.
+    // Closing. The slot is freed once the completions of all armed requests arrive.
     closing: bool,
-    // 마지막 완료가 아직 오지 않은 요청 수. TLS 스트림이 넣은 요청은 스트림이 센다(`in_flight`).
+    // The number of requests whose last completion has not arrived yet. Requests a TLS stream put in are counted
+    // by the stream (`in_flight`).
     inflight: usize,
-    // 지금 도는 핸들러 호출에서 바이트가 오갔는지.
+    // Whether bytes passed during the current handler call.
     moved: bool,
     last_activity: Instant,
-    // 다 맺어질 때까지는 연결 제한 시간이고, 그 뒤에는 유휴 제한 시간이다.
+    // The connect timeout until fully established, and the idle timeout after that.
     timer: Option<TimerId>,
 }
 
@@ -170,35 +186,37 @@ struct Slot {
     conn: Option<Conn>,
 }
 
-// 리슨 소켓 하나의 대상.
+// The target of one listening socket.
 struct Target {
     addr: SocketAddr,
-    // 이 대상의 그룹이 스레드마다 갖는 몫.
+    // The share this target's group has on each thread.
     share: u32,
-    // 대상에 TLS로 붙을 때 쓰는 설정과, 대상의 인증서에서 확인할 이름. 없으면 평문으로 붙는다.
+    // The config used to connect to the target over TLS, and the name to verify in the target's certificate. If
+    // absent, the connection is plaintext.
     tls: Option<(Arc<ClientConfig>, ServerName<'static>)>,
 }
 
-// 스레드 하나의 프록시. 연결은 받은 스레드에서 끝까지 처리된다.
+// The proxy of one thread. A connection is handled to the end on the thread that accepted it.
 struct Relay {
-    // 리슨 소켓 번호별 대상.
+    // Targets by listening socket number.
     targets: Arc<[Target]>,
-    // 클라이언트의 TLS를 받을 때 쓰는 설정. 없으면 클라이언트 쪽은 평문이다.
+    // The config used to terminate the client's TLS. If absent, the client side is plaintext.
     client_tls: Option<Arc<ServerConfig>>,
-    // 리슨 소켓 번호별로 이 스레드의 그룹.
+    // This thread's groups by listening socket number.
     groups: Vec<Group>,
     counters: Arc<[Counters]>,
     slots: Vec<Slot>,
-    // 비어 있는 자리.
+    // Free slots.
     free: Vec<usize>,
-    // 버퍼 부족으로 멈춘 (자리, 세대, 쪽): 받기가 끝난 평문 쪽, 또는 버퍼가 돌아오면 스트림을 `resume`할 연결.
+    // (slot, generation, side) stopped for lack of buffers: a plaintext side whose receive ended, or a connection
+    // whose stream is to `resume` when buffers come back.
     starved: Vec<(usize, u32, usize)>,
     connect_timeout: Duration,
     idle_timeout: Option<Duration>,
     stats: bool,
 }
 
-// 자리와 세대가 가리키는 살아 있는 연결.
+// The live connection a slot and generation point to.
 fn find(slots: &mut [Slot], slot: usize, generation: u32) -> Option<&mut Conn> {
     let entry = slots.get_mut(slot)?;
     if entry.generation != generation {
@@ -207,13 +225,13 @@ fn find(slots: &mut [Slot], slot: usize, generation: u32) -> Option<&mut Conn> {
     entry.conn.as_mut()
 }
 
-// 자리와 세대가 가리키는, 닫는 중이 아닌 연결.
+// The connection a slot and generation point to, if it is not closing.
 fn live(slots: &mut [Slot], slot: usize, generation: u32) -> Option<&mut Conn> {
     find(slots, slot, generation).filter(|conn| !conn.closing)
 }
 
 impl Relay {
-    // 받은 클라이언트의 대상에 연결을 건다. 맺어지면 두 방향을 돌리기 시작한다.
+    // Starts connecting to the target for an accepted client. Once established, both directions start running.
     fn open(&mut self, cx: &mut Context<'_, ()>, listener: usize, client: Sock) {
         let slot = self.free.pop().unwrap_or_else(|| {
             assert!(self.slots.len() < 1 << SLOT_BITS, "too many connections");
@@ -226,11 +244,12 @@ impl Relay {
         let generation = self.slots[slot].generation;
         let target = self.targets[listener].addr;
         let group = self.groups[listener];
-        // 받기는 대상과 맺어진 뒤에 건다. 그 전에 두 소켓을 그룹에 넣는다.
+        // Receives are armed after connecting to the target. Before that, both sockets are put into the group.
         cx.set_group(client, group)
             .expect("a new socket moves before any receive");
         let backend = cx.connect(target, token(slot, generation, CONNECT, BACKEND));
-        // 그 자리에서 실패한 연결은 죽은 번호라 `NotFound`이고, 그 실패는 `Done(Err)`로 따로 온다.
+        // A connect that failed on the spot has a dead number, so this is `NotFound`, and the failure arrives
+        // separately as `Done(Err)`.
         let _ = cx.set_group(backend, group);
         let timer = cx.set_timer_after(self.connect_timeout, slot);
         self.slots[slot].conn = Some(Conn {
@@ -249,7 +268,7 @@ impl Relay {
             timer: Some(timer),
         });
         self.counters[cx.thread()].conns.fetch_add(1, Relaxed);
-        // 클라이언트 쪽 TLS는 대상과 맺어지기를 기다리지 않고 핸드셰이크를 시작한다.
+        // The client-side TLS starts its handshake without waiting for the connection to the target.
         if let Some(config) = &self.client_tls {
             let started = TlsStream::server(
                 client,
@@ -261,14 +280,14 @@ impl Relay {
         }
     }
 
-    // `s`쪽 소켓에 받기를 건다.
+    // Arms a receive on side `s`'s socket.
     fn recv(cx: &mut Context<'_, ()>, conn: &mut Conn, slot: usize, generation: u32, s: usize) {
         conn.dirs[s].receiving = true;
         conn.inflight += 1;
         cx.recv(conn.socks[s], token(slot, generation, RECV, s));
     }
 
-    // `s`쪽 방향의 버퍼를 반대쪽 소켓에 보낸다.
+    // Sends the buffer of side `s`'s direction to the other side's socket.
     fn send(
         cx: &mut Context<'_, ()>,
         conn: &mut Conn,
@@ -282,8 +301,8 @@ impl Relay {
         conn.dirs[s].sending = Some(buf);
     }
 
-    // `s`쪽 방향에 받은 버퍼(평문)를 넘긴다. 반대쪽이 평문이면 보내고, 보내는 중이면 쥔다. 반대쪽이 TLS면 쥔
-    // 버퍼 뒤에 두고 스트림에 쓴다.
+    // Passes a received buffer (plaintext) to side `s`'s direction. If the other side is plaintext, sends it, or
+    // holds it while sending. If the other side is TLS, puts it after the held buffers and writes to the stream.
     fn forward(
         cx: &mut Context<'_, ()>,
         conn: &mut Conn,
@@ -302,8 +321,9 @@ impl Relay {
         }
     }
 
-    // `s`쪽 방향에 쥔 버퍼를 반대쪽 TLS 스트림에 차례로 쓰고, 다 받아 준 버퍼는 돌려준다. 스트림이 더 받지 않으면
-    // 멈춘다. 그 스트림의 보내기가 끝나면(`on_sent`) 다시 부른다.
+    // Writes the buffers held in side `s`'s direction in turn to the other side's TLS stream, and returns buffers
+    // fully accepted. Stops when the stream accepts no more. Called again when that stream's send finishes
+    // (`on_sent`).
     fn push(
         cx: &mut Context<'_, ()>,
         conn: &mut Conn,
@@ -317,7 +337,8 @@ impl Relay {
         let buffers = cx.buffers();
         let waiting = &mut conn.dirs[s].waiting;
         while let Some(buf) = waiting.front_mut() {
-            // 빌림은 쓰기가 끝나면 놓는다. 쥔 채 그 버퍼를 돌려주면 패닉한다(`Buffers`의 「빌림」).
+            // The borrow is released when the write ends. Returning the buffer while still borrowed panics
+            // ("Borrowing" in `Buffers`).
             let written = tls.write(cx, &buffers.bytes(buf));
             match written {
                 Ok(n) => {
@@ -335,8 +356,9 @@ impl Relay {
         }
     }
 
-    // `s`쪽 방향에 보낼 것이 없고 받는 쪽이 끝났으면 보내는 쪽의 쓰기를 닫는다. 보내는 쪽이 TLS면 `close_write`로
-    // `close_notify`를 넣고, 남은 암호문이 다 나간 뒤의 FIN은 스트림이 보낸다.
+    // If side `s`'s direction has nothing to send and the receiving side has ended, closes the sending side for
+    // writing. If the sending side is TLS, `close_write` puts in `close_notify`, and the stream sends the FIN
+    // after the remaining ciphertext has all gone out.
     fn finish(
         cx: &mut Context<'_, ()>,
         conn: &mut Conn,
@@ -361,7 +383,8 @@ impl Relay {
         }
     }
 
-    // 연결을 닫기 시작한다. 두 소켓을 닫고 쥔 버퍼를 돌려준다. 보내는 중인 버퍼는 그 완료가 오면 돌려준다.
+    // Starts closing the connection. Closes both sockets and returns the held buffers. A buffer being sent is
+    // returned when its completion arrives.
     fn close(&mut self, cx: &mut Context<'_, ()>, slot: usize, generation: u32) {
         let Some(conn) = find(&mut self.slots, slot, generation) else {
             return;
@@ -383,8 +406,9 @@ impl Relay {
         self.counters[cx.thread()].conns.fetch_sub(1, Relaxed);
     }
 
-    // 요청 하나가 끝났다(`counted`면 연결이 센 요청이다). 닫는 중인 연결의 요청이 TLS 스트림의 것까지 다 끝났으면
-    // 스트림이 쥔 암호문 버퍼를 돌려주고 자리를 비운다.
+    // One request finished (with `counted`, it is a request the connection counted). If all requests of a closing
+    // connection, the TLS streams' included, have finished, returns the ciphertext buffers the streams held and
+    // frees the slot.
     fn settle(&mut self, cx: &mut Context<'_, ()>, slot: usize, counted: bool) {
         let entry = &mut self.slots[slot];
         let conn = entry.conn.as_mut().expect("live connection");
@@ -405,7 +429,7 @@ impl Relay {
         }
     }
 
-    // 연결의 요청 하나의 완료.
+    // The completion of one request of a connection.
     fn on_completed(
         &mut self,
         cx: &mut Context<'_, ()>,
@@ -414,13 +438,14 @@ impl Relay {
     ) {
         let thread = cx.thread();
         let Some(conn) = find(&mut self.slots, slot, generation) else {
-            // 연결 자리가 비었다면 이 완료의 버퍼만 돌려준다(올 일은 없다).
+            // If the connection slot is empty, only returns this completion's buffer (this does not happen).
             if let Completion::Recv(Ok(Some(buf)), _) = completion {
                 cx.release(buf);
             }
             return;
         };
-        // TLS 쪽의 받기 토큰으로 온 완료는 그 쪽 스트림의 것이다. 그 요청은 스트림이 센다.
+        // A completion with a TLS side's receive token belongs to that side's stream. The stream counts that
+        // request.
         if kind == RECV && conn.tls[s].is_some() {
             self.on_tls(cx, slot, generation, s, completion);
             self.settle(cx, slot, false);
@@ -431,9 +456,9 @@ impl Relay {
             _ => true,
         };
         let starved = &mut self.starved;
-        // 대상과 TCP로 맺어졌다.
+        // Connected to the target over TCP.
         let mut connected = false;
-        // 이 완료 뒤에 TLS 스트림에서 평문을 읽을 방향.
+        // The direction that reads plaintext from the TLS stream after this completion.
         let mut pull = None;
         match (kind, completion) {
             (CONNECT, Completion::Done(result)) => match result {
@@ -455,8 +480,8 @@ impl Relay {
                         conn.moved = true;
                         self.counters[thread].forwards.fetch_add(1, Relaxed);
                         Relay::forward(cx, conn, (slot, generation), s, buf, starved);
-                        // 넘기지 못하고 쥐었다(보내는 중이거나 TLS 스트림이 더 받지 않는다). 받기를 멈춘다.
-                        // 이미 멈추게 했으면 쌓기만 한다.
+                        // It could not be passed on and was held (sending, or the TLS stream accepts no more).
+                        // Stops the receive. If already stopped, only piles it up.
                         let dir = &mut conn.dirs[s];
                         if !dir.waiting.is_empty() && more && !dir.canceling {
                             dir.canceling = true;
@@ -470,8 +495,9 @@ impl Relay {
                     }
                     Err(e) if conn.closing || e.kind() == ErrorKind::NotFound => {}
                     Err(e) if is_no_buffers(&e) => starved.push((slot, generation, s)),
-                    // 쥔 버퍼 때문에 우리가 취소한 받기다. 그새 쥔 버퍼를 다 보냈으면 여기서 다시 걸고, 아니면
-                    // 쥔 버퍼를 다 보낸 `Sent`가 다시 건다.
+                    // A receive we cancelled because of held buffers. If the held buffers have all been sent in
+                    // the meantime, it is re-armed here; otherwise the `Sent` that finishes sending them re-arms
+                    // it.
                     Err(e) if is_canceled(&e) => {
                         let dir = &conn.dirs[s];
                         if dir.waiting.is_empty() && dir.sending.is_none() && !dir.eof {
@@ -495,8 +521,8 @@ impl Relay {
                             if let Some(next) = conn.dirs[s].waiting.pop_front() {
                                 Relay::send(cx, conn, slot, generation, s, next);
                             }
-                            // 쥔 버퍼가 다 나갔으면(하나는 보내는 중일 수 있다) 멈췄던 받기를 다시 건다. 받는 쪽이
-                            // TLS면 스트림에서 마저 읽는다.
+                            // If the held buffers have all gone out (one may be sending), re-arms the stopped
+                            // receive. If the receiving side is TLS, reads the rest from the stream.
                             let dir = &conn.dirs[s];
                             if dir.waiting.is_empty() && !dir.eof {
                                 if conn.tls[s].is_some() {
@@ -515,7 +541,8 @@ impl Relay {
                 }
             }
             (OTHER, Completion::Done(result)) => {
-                // 쓰기 닫기가 실패했으면 연결을 끝낸다. 받기 취소와 닫기의 결과는 볼 것이 없다.
+                // If the write shutdown failed, ends the connection. There is nothing to check in the results of
+                // receive cancels and closes.
                 if result.is_err() && !conn.closing && conn.dirs[s].done {
                     conn.broken = true;
                 }
@@ -534,15 +561,16 @@ impl Relay {
         self.check(cx, slot, generation);
     }
 
-    // 핸들러 호출 하나의 끝. 오류가 났거나, 두 방향이 다 끝나고 걸린 요청(TLS 스트림의 것까지)이 없으면 닫는다.
-    // 바이트가 오갔으면 마지막 활동 시각을 적는다.
+    // The end of one handler call. Closes if an error occurred, or if both directions have ended and no requests
+    // (the TLS streams' included) are armed. If bytes passed, records the time of the last activity.
     fn check(&mut self, cx: &mut Context<'_, ()>, slot: usize, generation: u32) {
         let Some(conn) = live(&mut self.slots, slot, generation) else {
             return;
         };
-        // 버퍼가 없어 `close_notify`(와 그 앞의 암호문)가 아직 세션에 남았으면 닫지 않는다. `flush`가 보내기를 다시
-        // 해 보고, 버퍼가 없으면 버퍼가 돌아온 바퀴에 다시 보도록 `starved`에 넣는다. 보내기 오류로 끝난 스트림은
-        // 더 보낼 것이 없으므로 기다리지 않는다.
+        // If `close_notify` (and the ciphertext before it) is still left in the session for lack of buffers, does
+        // not close. `flush` tries sending again, and if there are no buffers, puts it in `starved` so it is
+        // checked again in the round buffers come back. A stream that ended with a send error has nothing more to
+        // send, so it does not wait.
         let mut short = false;
         let finished = conn.dirs[CLIENT].done
             && conn.dirs[BACKEND].done
@@ -571,7 +599,7 @@ impl Relay {
         }
     }
 
-    // `s`쪽 TLS 스트림의 토큰으로 온 완료를 스트림에 넘긴다. 닫는 중이면 넘기기만 한다.
+    // Passes a completion that arrived with side `s`'s TLS stream token to the stream. If closing, only passes it.
     fn on_tls(
         &mut self,
         cx: &mut Context<'_, ()>,
@@ -600,7 +628,8 @@ impl Relay {
                 let progress = tls.on_sent(cx, result);
                 if !closing {
                     self.progress(cx, slot, generation, s, progress);
-                    // 이 스트림의 보내기가 끝나 자리가 났다. 이 쪽으로 보내는 방향을 마저 돌린다.
+                    // This stream's send finished and there is room. Continues running the direction sending to
+                    // this side.
                     self.flow(cx, slot, generation, 1 - s);
                 }
             }
@@ -612,7 +641,8 @@ impl Relay {
         }
     }
 
-    // 대상과 TCP로 맺어졌다. 대상에 TLS로 붙으면 대상 쪽 스트림을 만들어 시작하고, 아니면 다 맺어졌는지 본다.
+    // Connected to the target over TCP. If connecting to the target over TLS, creates and starts the target-side
+    // stream; otherwise checks whether it is fully established.
     fn connected(&mut self, cx: &mut Context<'_, ()>, slot: usize, generation: u32) {
         let Some(conn) = live(&mut self.slots, slot, generation) else {
             return;
@@ -629,8 +659,9 @@ impl Relay {
         }
     }
 
-    // `s`쪽 TLS 스트림을 붙이고 시작한다. 시작하지 못하면 연결을 닫는다. `StartError`가 돌려주는 소켓은 연결의
-    // `socks[s]`와 같은 번호라 연결을 닫을 때 함께 닫힌다.
+    // Attaches side `s`'s TLS stream and starts it. If it cannot start, closes the connection. The socket
+    // `StartError` returns has the same number as the connection's `socks[s]`, so it is closed along with the
+    // connection.
     fn begin(
         &mut self,
         cx: &mut Context<'_, ()>,
@@ -655,7 +686,7 @@ impl Relay {
         }
     }
 
-    // `s`쪽 TLS 스트림이 알린 진행 상태를 따른다.
+    // Follows the progress reported by side `s`'s TLS stream.
     fn progress(
         &mut self,
         cx: &mut Context<'_, ()>,
@@ -674,8 +705,9 @@ impl Relay {
         }
     }
 
-    // 대상과 TCP로 맺어졌고 양쪽 핸드셰이크가 끝났으면 다 맺어진 것이다. 타이머를 유휴 제한 시간으로 바꾸고 두
-    // 방향을 돌리기 시작한다: 평문 쪽에는 받기를 걸고, TLS 쪽은 이미 세션에 든 평문부터 읽는다.
+    // Once connected to the target over TCP and both handshakes have finished, the connection is fully
+    // established. Switches the timer to the idle timeout and starts running both directions: arms a receive on a
+    // plaintext side, and on a TLS side reads first the plaintext already in the session.
     fn ready(&mut self, cx: &mut Context<'_, ()>, slot: usize, generation: u32) {
         let idle_timeout = self.idle_timeout;
         let Some(conn) = live(&mut self.slots, slot, generation) else {
@@ -707,8 +739,9 @@ impl Relay {
         self.pull(cx, slot, generation, BACKEND);
     }
 
-    // `s`쪽 TLS 스트림의 평문을 `alloc`한 버퍼에 읽어 반대쪽으로 넘긴다. 그 방향에 쥔 버퍼가 생기거나, 읽을 것이
-    // 없거나(`resume` 뒤 받기가 걸림), 받는 쪽이 끝나면 멈춘다. 버퍼가 없으면 버퍼가 돌아온 뒤에 다시 한다.
+    // Reads the plaintext of side `s`'s TLS stream into `alloc`ed buffers and passes it to the other side. Stops
+    // when the direction ends up holding buffers, when there is nothing to read (a receive is armed after
+    // `resume`), or when the receiving side ends. If there are no buffers, tries again after buffers come back.
     fn pull(&mut self, cx: &mut Context<'_, ()>, slot: usize, generation: u32, s: usize) {
         let thread = cx.thread();
         let buffers = cx.buffers();
@@ -760,8 +793,9 @@ impl Relay {
         }
     }
 
-    // `s`쪽 방향을 다시 돌린다: 반대쪽이 TLS면 쥔 버퍼를 마저 쓰고, 쥔 버퍼가 없으면 받는 쪽에서 더 받거나(평문은
-    // 받기를 다시 건다) 끝났으면 쓰기를 닫는다.
+    // Runs side `s`'s direction again: if the other side is TLS, writes the rest of the held buffers; if no
+    // buffers are held, receives more from the receiving side (re-arms the receive for plaintext), or closes for
+    // writing if it has ended.
     fn flow(&mut self, cx: &mut Context<'_, ()>, slot: usize, generation: u32, s: usize) {
         let Some(conn) = live(&mut self.slots, slot, generation) else {
             return;
@@ -783,7 +817,8 @@ impl Relay {
         }
     }
 
-    // 버퍼가 돌아왔다. TLS 스트림이 버퍼가 없어 미룬 일(받기, 보내기)을 하게 하고 두 방향을 다시 돌린다.
+    // Buffers came back. Lets the TLS streams do the work they deferred for lack of buffers (receive, send) and
+    // runs both directions again.
     fn revive(&mut self, cx: &mut Context<'_, ()>, slot: usize, generation: u32) {
         for s in [CLIENT, BACKEND] {
             let Some(conn) = live(&mut self.slots, slot, generation) else {
@@ -802,7 +837,7 @@ impl Relay {
     }
 }
 
-// 버퍼 부족(`ENOBUFS`, Windows에서는 `WSAENOBUFS`)으로 끝난 받기인가.
+// Whether a receive ended for lack of buffers (`ENOBUFS`, `WSAENOBUFS` on Windows).
 fn is_no_buffers(error: &io::Error) -> bool {
     #[cfg(unix)]
     let code = libc::ENOBUFS;
@@ -811,7 +846,7 @@ fn is_no_buffers(error: &io::Error) -> bool {
     error.raw_os_error() == Some(code)
 }
 
-// 우리가 `cancel_recv`로 취소한 받기인가(`ECANCELED`, Windows에서는 `ERROR_OPERATION_ABORTED`).
+// Whether it is a receive we cancelled with `cancel_recv` (`ECANCELED`, `ERROR_OPERATION_ABORTED` on Windows).
 fn is_canceled(error: &io::Error) -> bool {
     #[cfg(unix)]
     let code = libc::ECANCELED;
@@ -833,7 +868,7 @@ impl Handler for Relay {
 
     fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, completion: Completion) {
         let parts = split(token);
-        // `-stats`를 켰으면 걸린 시간을 그 연결의 `-pair`에 더한다.
+        // With `-stats`, adds the time taken to that connection's `-pair`.
         let pair = match self.stats {
             true => find(&mut self.slots, parts.0, parts.1).map(|conn| conn.pair),
             false => None,
@@ -846,8 +881,9 @@ impl Handler for Relay {
         }
     }
 
-    // 버퍼 부족으로 멈춘 받기를 버퍼가 있으면 다시 건다. TLS 쪽이 있는 연결은 스트림을 `resume`하고 두 방향을
-    // 다시 돌린다. 버퍼가 없으면 다음 바퀴(버퍼가 돌아온 뒤)에 다시 본다.
+    // Re-arms receives stopped for lack of buffers if there are buffers. For a connection with a TLS side,
+    // `resume`s the stream and runs both directions again. If there are no buffers, checks again in the next round
+    // (after buffers come back).
     fn after_completions(&mut self, cx: &mut Context<'_, ()>) {
         if self.stats {
             let counters = &self.counters[cx.thread()];
@@ -879,7 +915,7 @@ impl Handler for Relay {
         }
     }
 
-    // 연결의 타이머가 울렸다. `slot`은 타이머를 걸 때 실은 연결 자리다.
+    // A connection's timer fired. `slot` is the connection slot attached when the timer was set.
     fn timer(&mut self, cx: &mut Context<'_, ()>, timer: TimerId, slot: usize) {
         let Some(entry) = self.slots.get(slot) else {
             return;
@@ -889,7 +925,7 @@ impl Handler for Relay {
         let Some(conn) = find(&mut self.slots, slot, generation) else {
             return;
         };
-        // 그 자리의 연결이 이 타이머를 건 연결인지 번호로 확인한다.
+        // Checks by number that the connection in that slot is the one that set this timer.
         if conn.timer != Some(timer) {
             return;
         }
@@ -901,7 +937,8 @@ impl Handler for Relay {
             );
             return self.close(cx, slot, generation);
         }
-        // 유휴 제한 시간. 타이머를 건 뒤에 바이트가 오갔으면 마지막 활동에서 다시 잰 기한으로 새로 건다.
+        // The idle timeout. If bytes passed after the timer was set, sets a new one with the deadline measured
+        // again from the last activity.
         if let Some(idle) = idle_timeout {
             let deadline = conn.last_activity + idle;
             if deadline > Instant::now() {
@@ -913,9 +950,10 @@ impl Handler for Relay {
     }
 }
 
-// 1초마다 스레드 수, 스레드별 연결 수, 그 1초 동안의 전달 횟수와 `-pair`별로 쓴 시간을 찍는다. 핸들러가 자기
-// 호출을 직접 잰 값이다. 그리고 `-pair`별로 그 그룹의 받기 버퍼 지표를 모든 스레드에서 더한 값(쥔 수, 한도, 미뤄진
-// 받기 수)을 찍는다.
+// Every second, prints the thread count, the connection count per thread, the number of forwards in that second,
+// and the time spent per `-pair`. These are values the handler measured on its own calls. It also prints, per
+// `-pair`, that group's receive buffer stats summed over all threads (held count, limit, number of deferred
+// receives).
 fn stats(counters: &[Counters]) -> ! {
     let pairs = counters[0].pair_nanos.len();
     loop {
@@ -966,21 +1004,21 @@ fn stats(counters: &[Counters]) -> ! {
 }
 
 struct Args {
-    // (듣는 주소, 대상 주소, 몫)
+    // (listen address, target address, share)
     pairs: Vec<(String, String, u32)>,
     threads: usize,
     connect_timeout: Duration,
     idle_timeout: Option<Duration>,
     stats: bool,
-    // 클라이언트의 TLS를 받을 때 내밀 인증서 사슬과 개인 키의 PEM 파일.
+    // The PEM files of the certificate chain and private key presented when terminating the client's TLS.
     tls: Option<(String, String)>,
-    // 대상에 TLS로 붙을 때 믿을 인증 기관의 PEM 파일과, 대상의 인증서에서 확인할 이름. 이름이 없으면
-    // 대상 주소의 호스트 부분을 쓴다.
+    // The PEM file of the certificate authority to trust when connecting to the target over TLS, and the name to
+    // verify in the target's certificate. Without a name, the host part of the target address is used.
     backend_tls: Option<(String, Option<String>)>,
     placement: Placement,
     balance: Balance,
     io: Io,
-    // `Builder::buffer_size`, `Builder::buffer_memory`. 없으면 런타임의 기본값이다.
+    // `Builder::buffer_size`, `Builder::buffer_memory`. If absent, the runtime's defaults apply.
     buffer_size: Option<usize>,
     buffer_memory: Option<usize>,
 }
@@ -1009,8 +1047,9 @@ fn usage() -> ! {
     std::process::exit(2)
 }
 
-// `-pair`의 값 `LISTEN=TARGET[@SHARE]`를 (듣는 주소, 대상 주소, 몫)으로 읽는다. 몫은 라이브러리가 받는
-// 범위여야 하고, 주지 않으면 기본 그룹의 처음 몫과 같다. 맞지 않으면 `None`이다.
+// Reads the `-pair` value `LISTEN=TARGET[@SHARE]` as (listen address, target address, share). The share must be
+// in the range the library accepts, and if not given it equals the default group's initial share. `None` if the
+// value does not match.
 fn pair_arg(value: &str) -> Option<(String, String, u32)> {
     let (pair, share) = match value.rsplit_once('@') {
         Some((pair, share)) => (pair, share.parse().ok()),
@@ -1032,7 +1071,7 @@ fn parse() -> Args {
             .and_then(|s| s.parse().ok())
             .unwrap_or_else(|| usage())
     }
-    // 값을 하나 읽는다.
+    // Reads one value.
     fn text(value: Option<String>) -> Option<String> {
         Some(value.unwrap_or_else(|| usage()))
     }
@@ -1095,13 +1134,14 @@ fn parse() -> Args {
             _ => usage(),
         }
     }
-    // 인증서와 키는 함께 주어야 한다.
+    // The certificate and key must be given together.
     let tls = match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => Some((cert, key)),
         (None, None) => None,
         _ => usage(),
     };
-    // 대상의 인증서를 확인하려면 믿을 인증 기관이 있어야 한다. 나머지 둘은 -backend-tls와 함께만 쓴다.
+    // Verifying the target's certificate requires a certificate authority to trust. The other two are used only
+    // with -backend-tls.
     let backend_tls = match (backend_tls, backend_ca, backend_name) {
         (true, Some(ca), name) => Some((ca, name)),
         (false, None, None) => None,
@@ -1126,14 +1166,15 @@ fn parse() -> Args {
     }
 }
 
-// 주소를 한 번 해석해 첫 주소를 쓴다.
+// Resolves the address once and uses the first address.
 fn resolve(addr: &str) -> io::Result<SocketAddr> {
     addr.to_socket_addrs()?
         .next()
         .ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no address"))
 }
 
-// 스레드마다 실제로 고정된 CPU를 쉼표로 잇는다. 고정되지 않은 스레드는 `-`, 하나도 없으면 `none`.
+// Joins with commas the CPU each thread is actually pinned to. `-` for an unpinned thread, `none` if no thread is
+// pinned.
 fn pinned(cpus: &[Option<usize>]) -> String {
     if cpus.iter().all(Option::is_none) {
         return "none".to_string();
@@ -1144,12 +1185,12 @@ fn pinned(cpus: &[Option<usize>]) -> String {
         .join(",")
 }
 
-// 파일 이름을 붙인 InvalidData 오류.
+// An InvalidData error with the file name attached.
 fn invalid(path: &str, error: impl std::fmt::Display) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, format!("{path}: {error}"))
 }
 
-// PEM 파일에 든 인증서를 모두 읽는다.
+// Reads all certificates in a PEM file.
 fn certificates(path: &str) -> io::Result<Vec<CertificateDer<'static>>> {
     let certificates = CertificateDer::pem_file_iter(path)
         .and_then(|certificates| certificates.collect::<Result<Vec<_>, _>>())
@@ -1160,7 +1201,7 @@ fn certificates(path: &str) -> io::Result<Vec<CertificateDer<'static>>> {
     }
 }
 
-// 클라이언트의 TLS를 받는 설정: 내밀 인증서 사슬과 그 개인 키.
+// The config for terminating the client's TLS: the certificate chain to present and its private key.
 fn server_config(cert: &str, key: &str) -> io::Result<Arc<ServerConfig>> {
     let chain = certificates(cert)?;
     let private_key = PrivateKeyDer::from_pem_file(key).map_err(|e| invalid(key, e))?;
@@ -1171,7 +1212,7 @@ fn server_config(cert: &str, key: &str) -> io::Result<Arc<ServerConfig>> {
     Ok(Arc::new(config))
 }
 
-// 대상에 TLS로 붙는 설정: 이 파일의 인증 기관만 믿는다.
+// The config for connecting to the target over TLS: trusts only the certificate authority in this file.
 fn client_config(ca: &str) -> io::Result<Arc<ClientConfig>> {
     let mut roots = RootCertStore::empty();
     for certificate in certificates(ca)? {
@@ -1183,20 +1224,21 @@ fn client_config(ca: &str) -> io::Result<Arc<ClientConfig>> {
     Ok(Arc::new(config))
 }
 
-// 대상의 인증서에서 확인할 이름. 따로 주지 않았으면 대상 주소("호스트:포트")의 호스트 부분이다.
+// The name to verify in the target's certificate. If not given separately, the host part of the target address
+// ("host:port").
 fn backend_name(target: &str, name: Option<&str>) -> io::Result<ServerName<'static>> {
     let host = match name {
         Some(name) => name,
         None => {
             let host = target.rsplit_once(':').map_or(target, |(host, _port)| host);
-            // IPv6 주소는 "[::1]:6379"처럼 대괄호에 싸여 있다.
+            // An IPv6 address is wrapped in brackets, as in "[::1]:6379".
             host.trim_start_matches('[').trim_end_matches(']')
         }
     };
     ServerName::try_from(host.to_string()).map_err(|e| invalid(host, e))
 }
 
-// 스레드 하나의 프록시를 만든다. 대상(`-pair`)마다 그 몫의 그룹을 이 스레드에 만든다.
+// Creates the proxy of one thread. For each target (`-pair`), creates a group with its share on this thread.
 fn relay(
     cx: &mut Context<'_, ()>,
     targets: &Arc<[Target]>,
@@ -1207,7 +1249,7 @@ fn relay(
     stats: bool,
 ) -> Relay {
     Relay {
-        // 몫은 인자를 읽을 때 범위를 확인했다.
+        // The share's range was checked when the arguments were read.
         groups: targets
             .iter()
             .map(|target| cx.create_group(target.share).expect("share in range"))
@@ -1299,7 +1341,7 @@ fn main() -> io::Result<()> {
     runtime.join()
 }
 
-// 실제 Redis 없이, 테스트 안에서 띄운 가짜 대상(TCP 서버)을 두고 이 프록시를 끝에서 끝까지 돌려 본다.
+// Runs this proxy end to end without a real Redis, against a fake target (a TCP server) started inside the test.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1313,7 +1355,7 @@ mod tests {
     const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
     const PONG: &[u8] = b"+PONG\r\n";
     const GET: &[u8] = b"*2\r\n$3\r\nGET\r\n$3\r\nbig\r\n";
-    // 버퍼보다 큰 값. 여러 번에 나눠 옮긴다.
+    // A value larger than a buffer. It is moved in several pieces.
     const VALUE_LEN: usize = 1024 * 1024;
 
     fn start(target: SocketAddr) -> corgio::Runtime<()> {
@@ -1324,7 +1366,7 @@ mod tests {
         start_pairs(&[(target, DEFAULT_SHARE)], threads)
     }
 
-    // `-pair`마다 (대상, 몫)을 주어 띄운다. main이 만드는 것과 같고 `-stats`는 끈다.
+    // Starts with (target, share) per `-pair`. The same as what main builds, with `-stats` off.
     fn start_pairs(pairs: &[(SocketAddr, u32)], threads: usize) -> corgio::Runtime<()> {
         let targets: Vec<Target> = pairs
             .iter()
@@ -1337,7 +1379,7 @@ mod tests {
         start_targets(targets, None, threads)
     }
 
-    // 대상과 클라이언트 쪽 TLS 설정을 주어 띄운다. main이 만드는 것과 같고 `-stats`는 끈다.
+    // Starts with the target and the client-side TLS config. The same as what main builds, with `-stats` off.
     fn start_targets(
         targets: Vec<Target>,
         client_tls: Option<Arc<ServerConfig>>,
@@ -1346,7 +1388,8 @@ mod tests {
         let targets: Arc<[Target]> = targets.into();
         let counters: Arc<[Counters]> =
             (0..threads).map(|_| Counters::new(targets.len())).collect();
-        // 길은 `CORGIO_TEST_IO`(`poll`, `uring`, `auto`, 없으면 `auto`)로 고른다(corgio 테스트의 `builder`와 같다).
+        // The path is chosen with `CORGIO_TEST_IO` (`poll`, `uring`, `auto`; `auto` if unset) (the same as
+        // `builder` in the corgio tests).
         let io = match std::env::var("CORGIO_TEST_IO").as_deref() {
             Err(_) | Ok("auto") => Io::Auto,
             Ok("poll") => Io::Poll,
@@ -1360,7 +1403,7 @@ mod tests {
         let runtime = builder
             .start(move |cx| relay(cx, &targets, &client_tls, &counters, TIMEOUT, None, false))
             .unwrap();
-        // 테스트가 요구한 길로 도는지 본다(corgio 테스트의 `check_io`와 같다).
+        // Checks that it runs on the path the test requires (the same as `check_io` in the corgio tests).
         if std::env::var("CORGIO_TEST_REQUIRE_URING").as_deref() == Ok("1") {
             assert_eq!(runtime.io(), Io::Uring, "CORGIO_TEST_REQUIRE_URING=1");
         }
@@ -1384,8 +1427,8 @@ mod tests {
         backend_on(listener, None, VALUE_LEN, seen);
     }
 
-    // 가짜 대상: PING에 PONG, GET에 `len`바이트 값으로 답하고, 상대가 보내기를 끝낼 때까지 읽은 뒤 이쪽도 끝낸다.
-    // `tls`가 있으면 TLS로 받는다.
+    // A fake target: answers PING with PONG and GET with a `len`-byte value, reads until the peer finishes
+    // sending, then finishes too. With `tls`, it accepts over TLS.
     fn backend_on(
         listener: TcpListener,
         tls: Option<Arc<ServerConfig>>,
@@ -1451,7 +1494,7 @@ mod tests {
         client.read_exact(&mut reply).unwrap();
         assert!(reply == expected, "the large reply differs from the value");
 
-        // 클라이언트가 닫으면 프록시는 대상 쪽의 보내기를 닫는다.
+        // When the client closes, the proxy closes sending on the target side.
         drop(client);
         assert_eq!(recv(), Seen::Closed(Vec::new()));
 
@@ -1459,7 +1502,7 @@ mod tests {
         runtime.join().unwrap();
     }
 
-    // 연결의 한쪽 끝: 평문, TLS 클라이언트, TLS 서버.
+    // One end of a connection: plaintext, TLS client, TLS server.
     enum End {
         Plain(std::net::TcpStream),
         Client(Box<StreamOwned<ClientConnection, std::net::TcpStream>>),
@@ -1495,7 +1538,7 @@ mod tests {
     }
 
     impl End {
-        // 보내기를 끝낸다. 평문은 FIN을, TLS는 close_notify를 보낸다.
+        // Finishes sending. Plaintext sends FIN; TLS sends close_notify.
         fn close_write(&mut self) {
             match self {
                 End::Plain(stream) => stream.shutdown(std::net::Shutdown::Write).unwrap(),
@@ -1511,7 +1554,7 @@ mod tests {
         }
     }
 
-    // 표준 base64(채움 있음).
+    // Standard base64 (with padding).
     fn base64(bytes: &[u8]) -> String {
         const ALPHABET: &[u8; 64] =
             b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -1531,7 +1574,7 @@ mod tests {
         text
     }
 
-    // DER을 PEM 글로 싼다.
+    // Wraps DER in PEM text.
     fn pem(label: &str, der: &[u8]) -> String {
         let body = base64(der);
         let lines: Vec<&str> = body
@@ -1545,8 +1588,8 @@ mod tests {
         )
     }
 
-    // 테스트가 만든 인증 기관 하나와 그것이 서명한 `localhost` 인증서 하나를 PEM 파일로 둔다. 버려질 때 파일을
-    // 지운다.
+    // Keeps one certificate authority the test created and one `localhost` certificate it signed as PEM files.
+    // Deletes the files when dropped.
     struct Pem {
         ca: std::path::PathBuf,
         cert: std::path::PathBuf,
@@ -1594,7 +1637,7 @@ mod tests {
             }
         }
 
-        // 가짜 대상이 내미는 설정.
+        // The config the fake target presents.
         fn backend_config(&self) -> Arc<ServerConfig> {
             let key = PrivateKeyDer::try_from(self.key_der.clone()).unwrap();
             let config = ServerConfig::builder()
@@ -1604,7 +1647,7 @@ mod tests {
             Arc::new(config)
         }
 
-        // 테스트 클라이언트가 이 인증 기관만 믿는 설정.
+        // The config with which the test client trusts only this certificate authority.
         fn client_config(&self) -> Arc<ClientConfig> {
             let mut roots = RootCertStore::empty();
             roots.add(self.ca_der.clone()).unwrap();
@@ -1623,12 +1666,13 @@ mod tests {
         }
     }
 
-    // TLS 판의 GET 값. 버퍼보다 커서 여러 번에 나눠 옮긴다.
+    // The GET value for the TLS variants. Larger than a buffer, so it is moved in several pieces.
     const TLS_VALUE_LEN: usize = 300 * 1000;
 
-    // PING/PONG과 300 KB 값의 GET이 바이트 그대로 오가고, 클라이언트가 보내기를 끝내면 대상에 닿고, 대상이
-    // 끝내면 클라이언트에 닿는다. `client_tls`면 클라이언트 쪽을, `backend_tls`면 대상 쪽을 TLS로 한다. 인증서는
-    // PEM 파일로 두고 main과 같은 함수(`server_config`, `client_config`, `backend_name`)로 읽는다.
+    // PING/PONG and a GET of a 300 KB value pass byte for byte; when the client finishes sending it reaches the
+    // target, and when the target finishes it reaches the client. `client_tls` makes the client side TLS, and
+    // `backend_tls` the target side. Certificates are kept as PEM files and read with the same functions as main
+    // (`server_config`, `client_config`, `backend_name`).
     fn tls_round_trip(client_tls: bool, backend_tls: bool) {
         let pem = Pem::new();
         let path = |path: &std::path::Path| path.to_str().unwrap().to_string();
@@ -1684,8 +1728,8 @@ mod tests {
         client.read_exact(&mut reply).unwrap();
         assert!(reply == expected, "the large reply differs from the value");
 
-        // 클라이언트가 보내기를 끝내면 프록시는 대상 쪽의 보내기를 끝낸다(TLS면 close_notify). 대상이 끝내면
-        // 클라이언트 쪽도 끝낸다.
+        // When the client finishes sending, the proxy finishes sending on the target side (close_notify for TLS).
+        // When the target finishes, it finishes the client side too.
         client.close_write();
         assert_eq!(recv(), Seen::Closed(Vec::new()));
         let mut rest = Vec::new();
@@ -1697,25 +1741,25 @@ mod tests {
         runtime.join().unwrap();
     }
 
-    // 양쪽이 TLS일 때 방향을 돌리는 코드의 배압과 닫기 순서를 본다.
+    // Checks the backpressure and closing order of the code that runs directions when both sides are TLS.
     #[test]
     fn tls_on_both_sides_passes_bytes_and_closes() {
         tls_round_trip(true, true);
     }
 
-    // TLS는 쪽마다 따로 켠다: 클라이언트 쪽만 TLS인 판.
+    // TLS is enabled per side: the variant with only the client side on TLS.
     #[test]
     fn tls_on_the_client_side_only() {
         tls_round_trip(true, false);
     }
 
-    // TLS는 쪽마다 따로 켠다: 대상 쪽만 TLS인 판.
+    // TLS is enabled per side: the variant with only the target side on TLS.
     #[test]
     fn tls_on_the_backend_side_only() {
         tls_round_trip(false, true);
     }
 
-    // 받은 것을 그대로 돌려보내는 대상. 연결마다 스레드 하나다.
+    // A target that sends back what it receives unchanged. One thread per connection.
     fn echo_backend() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1732,8 +1776,8 @@ mod tests {
         addr
     }
 
-    // 연결 하나로 `len`바이트를 보내고 그대로 돌려받아, 바이트가 모두 맞는지 본다. 쓰기와 읽기는 같은 소켓을
-    // 빌려 두 스레드에서 한다(`try_clone`으로 fd를 하나 더 쓰지 않는다).
+    // Sends `len` bytes over one connection, receives them back, and checks that every byte matches. Writing and
+    // reading borrow the same socket on two threads (no extra fd from `try_clone`).
     fn round_trip(stream: std::net::TcpStream, seed: usize, len: usize) -> Result<(), String> {
         let payload: Vec<u8> = (0..len).map(|i| ((i * 7 + seed) % 251) as u8).collect();
         stream.set_read_timeout(Some(TIMEOUT)).unwrap();
@@ -1752,20 +1796,21 @@ mod tests {
         }
     }
 
-    // 아래 시험에서 대상과 클라이언트를 맡는 자식 프로세스임을 알리는 환경 변수.
+    // The environment variable marking the child process that plays the target and clients in the test below.
     const PEER: &str = "COMPLETION_RELAY_STRESS_PEER";
-    // 그 시험의 연결 수와 연결마다 오가는 바이트 수.
+    // That test's connection count and the number of bytes passed per connection.
     const STRESS_CONNS: usize = 100;
     const STRESS_LEN: usize = 8 * 1024 * 1024;
 
-    // 스레드 하나가 바쁜 연결을 많이 맡으면 한 바퀴에 전할 완료가 256개를 넘는다(연결 하나가 한 바퀴에
-    // 받기 둘과 보내기 둘, 완료 넷까지 낸다). 전하지 못한 완료는 다음 바퀴로 밀리고, 그사이 같은 소켓에서 또
-    // 읽으므로 한 소켓의 받기 완료가 여럿 쌓인다. 쌓인 버퍼를 하나도 잃지 않고, 우리가 취소한 받기 때문에
-    // 연결을 끊지도 않아야 한다.
+    // When one thread handles many busy connections, the completions to deliver in a round exceed 256 (one
+    // connection produces up to two receives and two sends, four completions, per round). Undelivered completions
+    // are pushed to the next round, and the same socket is read again in the meantime, so several receive
+    // completions pile up for one socket. Not one piled-up buffer may be lost, and the connection must not be
+    // dropped because of receives we cancelled.
     //
-    // 대상(에코 서버)과 클라이언트는 자식 프로세스(`stress_peer`)가 맡는다. 한 프로세스에 모두 두면 연결 하나가
-    // fd 넷을 써서 macOS의 기본 fd 한도(256)를 넘는다. 이렇게 나누면 이 프로세스(프록시)와 자식이 연결마다 fd를
-    // 둘씩만 쓴다.
+    // A child process (`stress_peer`) plays the target (an echo server) and the clients. With everything in one
+    // process, each connection uses four fds and exceeds macOS's default fd limit (256). Split this way, this
+    // process (the proxy) and the child each use only two fds per connection.
     #[test]
     fn many_busy_connections_on_one_thread_keep_every_byte() {
         use std::io::{BufRead, BufReader};
@@ -1779,7 +1824,7 @@ mod tests {
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(peer.stdout.take().unwrap()).lines();
-        // 자식이 알리는 `<머리> <값>` 줄의 값. libtest가 찍는 다른 줄은 건너뛴다.
+        // The value of a `<head> <value>` line the child reports. Other lines libtest prints are skipped.
         let mut value = |head: &str| loop {
             let line = lines.next().expect("the peer ended early").unwrap();
             if let Some(value) = line.strip_prefix(head) {
@@ -1797,8 +1842,9 @@ mod tests {
         runtime.join().unwrap();
     }
 
-    // 위 시험의 자식 프로세스. 에코 대상을 띄워 그 주소를 알리고, 받은 프록시 주소로 연결을 모두 맺은 뒤
-    // 한꺼번에 오가게 해서 결과를 알린다. 시험 바이너리가 이 시험 하나만 골라 자식으로 띄울 때만 일한다.
+    // The child process of the test above. Starts the echo target and reports its address, establishes all
+    // connections to the proxy address it receives, then passes bytes over all of them at once and reports the
+    // result. It works only when the test binary picks just this test and starts it as a child.
     #[test]
     #[ignore = "the child process of many_busy_connections_on_one_thread_keep_every_byte"]
     fn stress_peer() {
@@ -1809,7 +1855,8 @@ mod tests {
         let mut line = String::new();
         io::stdin().read_line(&mut line).unwrap();
         let relay: SocketAddr = line.trim().parse().unwrap();
-        // 연결을 모두 맺은 뒤에 함께 보내기 시작한다. 하나씩 맺으므로 macOS의 리슨 큐(128)를 넘지 않는다.
+        // Starts sending together after all connections are established. They are established one at a time, so
+        // macOS's listen queue (128) is not exceeded.
         let streams: Vec<_> = (0..STRESS_CONNS)
             .map(|_| std::net::TcpStream::connect_timeout(&relay, TIMEOUT).unwrap())
             .collect();
@@ -1828,9 +1875,10 @@ mod tests {
         println!("RESULT {} of {STRESS_CONNS} failed", failures.len());
     }
 
-    // 대상이 한동안 읽지 않으면 대상 쪽 보내기가 막힌다. 그동안 클라이언트에서 받은 버퍼는 쥐고 그 방향의
-    // 받기를 취소한다. 취소된 받기는 오류가 아니므로, 대상이 읽기 시작하면 받기를 다시 걸어 모든 바이트를
-    // 순서대로 넘기고 연결을 끊지 않는다.
+    // When the target stops reading for a while, sending on the target side blocks. Meanwhile, buffers received
+    // from the client are held and the direction's receive is cancelled. A cancelled receive is not an error, so
+    // when the target starts reading, the receive is re-armed, every byte is passed on in order, and the
+    // connection is not dropped.
     #[test]
     fn a_canceled_receive_resumes_and_keeps_every_byte() {
         const LEN: usize = 8 * 1024 * 1024;
@@ -1841,7 +1889,7 @@ mod tests {
         let backend = thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
             conn.set_read_timeout(Some(TIMEOUT)).unwrap();
-            // 읽지 않는 동안 프록시의 보내기가 막힌다.
+            // While the target does not read, the proxy's send blocks.
             thread::sleep(Duration::from_millis(300));
             let mut got = vec![0; LEN];
             conn.read_exact(&mut got).unwrap();
@@ -1855,7 +1903,7 @@ mod tests {
         client.set_write_timeout(Some(TIMEOUT)).unwrap();
         client.write_all(&payload).unwrap();
         assert!(backend.join().unwrap(), "the backend got different bytes");
-        // 연결은 살아 있어 대상의 답이 클라이언트에 닿는다.
+        // The connection is alive, so the target's answer reaches the client.
         let mut reply = [0; 4];
         client.read_exact(&mut reply).unwrap();
         assert_eq!(&reply, b"done");
@@ -1864,7 +1912,7 @@ mod tests {
         runtime.join().unwrap();
     }
 
-    // `-pair` 값의 `@SHARE`: 없으면 `DEFAULT_SHARE`, 1~`MAX_SHARE`만 받는다.
+    // `@SHARE` in a `-pair` value: `DEFAULT_SHARE` if absent, and only 1~`MAX_SHARE` is accepted.
     #[test]
     fn a_pair_takes_an_optional_share_in_range() {
         let pair = |listen: &str, target: &str, share| {
@@ -1889,7 +1937,8 @@ mod tests {
         }
     }
 
-    // 첫 바이트로 `tag`를 보내고 그 뒤로는 받은 것을 그대로 돌려보내는 대상. 연결마다 스레드 하나다.
+    // A target that sends `tag` as the first byte and then sends back what it receives unchanged. One thread per
+    // connection.
     fn tagged_backend(tag: u8) -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1907,10 +1956,11 @@ mod tests {
         addr
     }
 
-    // `-pair` 둘을 몫을 달리해 한 스레드에 두고, 두 대상의 연결이 함께 바이트를 옮긴다. 두 그룹에 받기가
-    // 걸려 몫을 나누는 길로 돌아도 연결은 저마다 제 `-pair`의 대상에 닿고 바이트를 하나도 잃지 않는다.
-    // 연결은 `-pair`마다 하나다. 이 프로세스는 연결 하나에 fd 넷을 쓰고, 함께 도는 위 시험이 macOS의 기본 fd
-    // 한도(256) 가까이 쓴다.
+    // Puts two `-pair`s with different shares on one thread, and connections to both targets move bytes at the
+    // same time. Even when receives are armed in both groups and it runs on the path that splits by share, each
+    // connection reaches its own `-pair`'s target and not one byte is lost.
+    // There is one connection per `-pair`. This process uses four fds per connection, and the test above, running
+    // at the same time, uses close to macOS's default fd limit (256).
     #[test]
     fn two_pairs_with_shares_reach_their_own_targets_and_keep_every_byte() {
         const LEN: usize = 8 * 1024 * 1024;

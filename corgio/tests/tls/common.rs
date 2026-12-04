@@ -1,5 +1,6 @@
-//! 테스트가 함께 쓰는 것: 테스트할 때 만드는 인증서와 설정, 스트림을 돌리는 핸들러 [`Host`], 런타임 밖의
-//! 블로킹 상대, 보낼 데이터. 인증서·설정·블로킹 상대는 옛 준비 방식 TLS 테스트의 도우미에서 필요한 것만 옮겼다.
+//! What the tests share: certificates and configs created at test time, the handler [`Host`] that runs streams,
+//! blocking peers outside the runtime, and data to send. Of the certificates, configs, and blocking peers, only
+//! what is needed was moved from the helpers of the old readiness-based TLS tests.
 
 #![allow(dead_code)]
 
@@ -23,11 +24,11 @@ use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-/// 상대가 답하지 않을 때 테스트가 멈춰 서지 않고 실패하게 하는 제한 시간.
+/// The time limit that makes a test fail instead of hanging when the peer does not answer.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
-/// 테스트가 고른 길로 설정한 [`Builder`]. 길은 `CORGIO_TEST_IO`(`poll`, `uring`, `auto`, 없으면 `auto`)로
-/// 고른다. `tests/runtime/common`의 같은 이름 함수와 같다.
+/// A [`Builder`] set to the path the test chose. The path is chosen with `CORGIO_TEST_IO` (`poll`, `uring`,
+/// `auto`; `auto` if unset). The same as the function of the same name in `tests/runtime/common`.
 pub fn builder() -> Builder {
     let io = match std::env::var("CORGIO_TEST_IO").as_deref() {
         Err(_) | Ok("auto") => Io::Auto,
@@ -38,8 +39,8 @@ pub fn builder() -> Builder {
     Builder::new().io(io)
 }
 
-/// 런타임이 테스트가 요구한 길로 도는지 단언한다(`CORGIO_TEST_REQUIRE_URING=1`이면 io_uring 길,
-/// `CORGIO_TEST_IO=poll`이면 poll 길).
+/// Asserts that the runtime runs on the path the test requires (the io_uring path with
+/// `CORGIO_TEST_REQUIRE_URING=1`, the poll path with `CORGIO_TEST_IO=poll`).
 pub fn check_io<M>(runtime: &Runtime<M>) {
     if std::env::var("CORGIO_TEST_REQUIRE_URING").as_deref() == Ok("1") {
         assert_eq!(runtime.io(), Io::Uring, "CORGIO_TEST_REQUIRE_URING=1");
@@ -49,22 +50,23 @@ pub fn check_io<M>(runtime: &Runtime<M>) {
     }
 }
 
-/// 블로킹 상대 소켓의 받는 버퍼 크기. 줄여 두어야 루프백에서도 런타임의 보내기가 덜 보내고 끝난다.
+/// The receive buffer size of the blocking peer's socket. It must be kept small so that, even over loopback, the
+/// runtime's send finishes having sent less.
 pub const SOCKET_BUFFER: usize = 4096;
 
-/// 인증서에 적힌 이름.
+/// The name written in the certificate.
 pub const NAME: &str = "localhost";
 
-/// 닫기 요청의 토큰에 더하는 비트. 스트림 토큰과 겹치지 않는다.
+/// The bit added to the token of a close request. It does not collide with stream tokens.
 pub const CLOSE: u64 = 1 << 40;
 
-/// 핸들러가 직접 건 평문 받기의 토큰.
+/// The token of a plaintext receive the handler armed itself.
 pub const PLAIN: u64 = 1 << 41;
 
-/// 설정에 주는 프로토콜 버전 목록.
+/// The list of protocol versions given to a config.
 pub type Versions = &'static [&'static SupportedProtocolVersion];
 
-/// 켜져 있는 버전을 하나씩. 테스트는 이 목록을 돌며 버전마다 한 번씩 한다.
+/// The enabled versions, one at a time. Tests go through this list and run once per version.
 pub fn versions() -> Vec<Versions> {
     static TLS13: Versions = &[&rustls::version::TLS13];
     #[cfg(feature = "tls12")]
@@ -77,7 +79,7 @@ pub fn versions() -> Vec<Versions> {
     all.to_vec()
 }
 
-/// 테스트용 인증 기관 하나와 그것이 서명한 [`NAME`]의 인증서 하나.
+/// One test certificate authority and one certificate for [`NAME`] signed by it.
 pub struct Pki {
     ca: CertificateDer<'static>,
     leaf: CertificateDer<'static>,
@@ -86,8 +88,8 @@ pub struct Pki {
 
 impl Pki {
     pub fn new() -> Pki {
-        // 인증 기관마다 이름이 달라야 한다. 이름이 같으면 검증하는 쪽이 다른 기관의 인증서를 "모르는
-        // 발급자"가 아니라 "서명이 틀린 것"으로 본다.
+        // Each certificate authority must have a different name. With the same name, the verifier sees another
+        // authority's certificate not as "unknown issuer" but as "bad signature".
         static SERIAL: AtomicUsize = AtomicUsize::new(0);
         let name = format!(
             "corgio completion tls test ca {}",
@@ -109,7 +111,7 @@ impl Pki {
         }
     }
 
-    /// 이 인증서를 내미는 서버 설정.
+    /// A server config that presents this certificate.
     pub fn server_config(&self, versions: Versions) -> Arc<ServerConfig> {
         let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.key.clone()));
         let config = ServerConfig::builder_with_protocol_versions(versions)
@@ -119,7 +121,7 @@ impl Pki {
         Arc::new(config)
     }
 
-    /// 이 인증 기관만 믿는 클라이언트 설정.
+    /// A client config that trusts only this certificate authority.
     pub fn client_config(&self, versions: Versions) -> Arc<ClientConfig> {
         let mut roots = RootCertStore::empty();
         roots.add(self.ca.clone()).unwrap();
@@ -130,18 +132,19 @@ impl Pki {
     }
 }
 
-/// 핸들러가 TLS 쪽에서 읽는 법.
+/// How the handler reads from the TLS side.
 #[derive(Clone, Copy, Debug)]
 pub struct Policy {
-    /// `readable`·`established_now`를 받으면 스스로 읽는다. 거짓이면 테스트가 직접 읽는다.
+    /// Reads by itself on `readable` and `established_now`. If false, the test reads directly.
     pub auto: bool,
-    /// 한 번에 읽는 평문의 상한.
+    /// The limit on plaintext read at once.
     pub chunk: usize,
-    /// 한 번 읽으면 다음 차례(`request_turn` 뒤의 `after_completions`)로 넘긴다.
+    /// After one read, defers to the next turn (`after_completions` after `request_turn`).
     pub per_turn: bool,
-    /// `read`가 `WouldBlock`이면 `resume`을 부른다.
+    /// Calls `resume` when `read` returns `WouldBlock`.
     pub resume: bool,
-    /// 읽은 것을 그대로 돌려보내고, 상대의 `close_notify`를 받으면 이쪽도 `close_write`로 끝낸다.
+    /// Sends back what it reads unchanged, and when it receives the peer's `close_notify`, this side also finishes
+    /// with `close_write`.
     pub echo: bool,
 }
 
@@ -163,36 +166,36 @@ impl Policy {
     };
 }
 
-/// TLS 연결 하나와 그 핸들러 쪽 상태.
+/// One TLS connection and its handler-side state.
 pub struct Conn {
-    /// 스트림 토큰. 이 연결의 열쇠다.
+    /// The stream token. It is this connection's key.
     pub id: u64,
     pub sock: Sock,
     pub tls: Option<TlsStream>,
     pub policy: Policy,
-    /// 연결이 맺어지기를 기다리는 클라이언트 쪽의 설정과 이름.
+    /// The config and name of the client side waiting for the connection to be established.
     pub connecting: Option<(Arc<ClientConfig>, ServerName<'static>)>,
     pub established: bool,
-    /// 읽은 평문.
+    /// The plaintext read.
     pub got: Vec<u8>,
-    /// `read`가 끝(`Ok(0)`이면 `Ok`)이나 오류로 끝났으면 그 결과.
+    /// The result, if `read` ended with the end (`Ok` for `Ok(0)`) or an error.
     pub end: Option<io::Result<()>>,
-    /// `connect`, `on_recv`, `resume`이 돌려준 오류.
+    /// An error returned by `connect`, `on_recv`, or `resume`.
     pub failed: Option<io::Error>,
-    /// 쓸 평문. 맺어진 뒤에, 그리고 `Sent`가 올 때마다 쓴다.
+    /// Plaintext to write. Written after the connection is established, and each time `Sent` arrives.
     pub out: Vec<u8>,
-    /// 다 쓰면 `close_write`를 부른다.
+    /// Calls `close_write` once everything is written.
     pub close_when_drained: bool,
-    /// `close_write`를 부른 횟수와 그 결과들.
+    /// How many times `close_write` was called, and its results.
     pub closed_write: Vec<io::Result<()>>,
     pub write_error: Option<io::Error>,
-    /// `needs_buffers`를 받은 횟수.
+    /// How many times `needs_buffers` was received.
     pub needs_buffers: usize,
-    /// 버퍼가 돌아오면 `resume`한다.
+    /// Calls `resume` when a buffer comes back.
     pub starved: bool,
-    /// 다음 차례에 더 읽는다.
+    /// Reads more on the next turn.
     pub more: bool,
-    /// `on_done`의 결과.
+    /// The result of `on_done`.
     pub done: Option<io::Result<()>>,
 }
 
@@ -270,7 +273,7 @@ impl Conn {
         }
     }
 
-    /// 정책대로 읽는다.
+    /// Reads according to the policy.
     pub fn pump(&mut self, cx: &mut Context<'_, Job>) {
         let mut buf = vec![0; self.policy.chunk];
         while self.end.is_none() && self.failed.is_none() {
@@ -317,8 +320,8 @@ impl Conn {
         }
     }
 
-    /// 쓸 평문을 쓴다. 다 썼고 `close_when_drained`면 `close_write`를 두 번 부른다(두 번째는 아무것도 더
-    /// 보내지 않아야 한다).
+    /// Writes the plaintext to write. Once everything is written and `close_when_drained` is set, calls
+    /// `close_write` twice (the second must send nothing more).
     pub fn write_out(&mut self, cx: &mut Context<'_, Job>) {
         let Some(tls) = self.tls.as_mut() else { return };
         if tls.is_handshaking() || self.write_error.is_some() {
@@ -347,28 +350,28 @@ impl Conn {
     }
 }
 
-/// 스레드에서 돌릴 일.
+/// Work to run on the thread.
 pub struct Job(pub Box<Work>);
 
 pub type Work = dyn for<'a> FnOnce(&mut Host, &mut Context<'a, Job>) + Send;
 
-/// TLS 연결들을 돌리는 핸들러. 받은 연결은 `server`가 있으면 TLS 서버 쪽으로 돌리고, 없으면 `accepted`에
-/// 모아 테스트가 다룬다.
+/// The handler that runs TLS connections. An accepted connection runs as the TLS server side if `server` is set;
+/// otherwise it is collected in `accepted` for the test to handle.
 pub struct Host {
     pub server: Option<(Arc<ServerConfig>, Policy)>,
     pub conns: HashMap<u64, Conn>,
     next: u64,
     pub accepted: Vec<Sock>,
-    /// 닫기 요청의 결과. 열쇠는 그 토큰에서 [`CLOSE`]를 뺀 값이다.
+    /// The results of close requests. The key is the token with [`CLOSE`] subtracted.
     pub closed: HashMap<u64, io::Result<()>>,
-    /// 평문 받기(`PLAIN`)로 받은 바이트.
+    /// The bytes received by plaintext receives (`PLAIN`).
     pub plain: Option<Vec<u8>>,
-    /// 테스트가 쥐고 있는 버퍼.
+    /// Buffers the test holds.
     pub held: Vec<Buf>,
 }
 
 impl Host {
-    /// `sock`에 TLS 서버 쪽을 얹고 시작한다. 스트림 토큰(연결의 열쇠)을 돌려준다.
+    /// Puts the TLS server side on `sock` and starts it. Returns the stream token (the connection's key).
     pub fn serve(
         &mut self,
         cx: &mut Context<'_, Job>,
@@ -387,7 +390,8 @@ impl Host {
         Ok(id)
     }
 
-    /// `addr`에 연결하고, 맺어지면 TLS 클라이언트 쪽을 얹어 시작한다. 스트림 토큰을 돌려준다.
+    /// Connects to `addr`, and once established, puts the TLS client side on it and starts it. Returns the stream
+    /// token.
     pub fn dial(
         &mut self,
         cx: &mut Context<'_, Job>,
@@ -409,7 +413,8 @@ impl Host {
         self.conns.get_mut(&id).expect("a connection with this id")
     }
 
-    /// 연결의 소켓을 닫는다(스트림 토큰이 아닌 토큰으로). 결과는 `closed[&id]`에 온다.
+    /// Closes the connection's socket (with a token other than the stream token). The result arrives in
+    /// `closed[&id]`.
     pub fn close(&mut self, cx: &mut Context<'_, Job>, id: u64) {
         let sock = self.conn(id).sock;
         cx.close(sock, id | CLOSE);
@@ -469,19 +474,19 @@ impl Handler for Host {
     }
 }
 
-/// 테스트가 띄운 런타임(스레드 하나, 리슨 소켓 하나). 멈추고 기다리는 데 제한 시간이 있고, 테스트가 실패해
-/// 그냥 버려질 때는 기다리지 않는다.
+/// A runtime the test started (one thread, one listening socket). Stopping and waiting have a time limit, and
+/// when it is simply dropped because the test failed, it does not wait.
 pub struct Server(Option<Runtime<Job>>);
 
 impl Server {
-    /// 받은 연결을 `server`대로 다루는 런타임을 띄운다.
+    /// Starts a runtime that handles accepted connections according to `server`.
     pub fn start(server: Option<(Arc<ServerConfig>, Policy)>) -> Server {
         let started = Server::launch(builder(), server);
         check_io(started.runtime());
         started
     }
 
-    /// poll 길로 띄운다. 길에 따라 달라지는 것에 기대는 poll 전용 테스트가 쓴다.
+    /// Starts on the poll path. Used by poll-only tests that rely on what differs by path.
     pub fn start_poll(server: Option<(Arc<ServerConfig>, Policy)>) -> Server {
         Server::launch(Builder::new().io(Io::Poll), server)
     }
@@ -511,7 +516,7 @@ impl Server {
         self.runtime().local_addrs()[0]
     }
 
-    /// 런타임 스레드에서 `f`를 돌리고 그 값을 받아 온다.
+    /// Runs `f` on the runtime thread and fetches its value.
     pub fn call<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Host, &mut Context<'_, Job>) -> R + Send + 'static,
@@ -522,7 +527,7 @@ impl Server {
         answer.recv_timeout(TIMEOUT).unwrap()
     }
 
-    /// `done`이 참이 될 때까지 런타임 스레드에 묻는다.
+    /// Asks the runtime thread until `done` becomes true.
     pub fn wait(&self, what: &str, done: impl Fn(&mut Host) -> bool + Clone + Send + 'static) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
@@ -535,19 +540,19 @@ impl Server {
         }
     }
 
-    /// 연결 하나가 생길 때까지 기다려 그 열쇠를 돌려준다.
+    /// Waits until a connection appears and returns its key.
     pub fn first_conn(&self) -> u64 {
         self.wait("a connection", |host| !host.conns.is_empty());
         self.call(|host, _cx| *host.conns.keys().min().unwrap())
     }
 
-    /// 받은 소켓 하나를 기다린다(`server`가 없을 때).
+    /// Waits for one accepted socket (when `server` is not set).
     pub fn accepted(&self) -> Sock {
         self.wait("an accepted socket", |host| !host.accepted.is_empty());
         self.call(|host, _cx| host.accepted[0])
     }
 
-    /// 런타임을 멈추고 끝나기를 기다린다.
+    /// Stops the runtime and waits for it to finish.
     pub fn stop(mut self) {
         let runtime = self.0.take().expect("the runtime is running");
         runtime.stop();
@@ -573,12 +578,13 @@ impl Drop for Server {
     }
 }
 
-/// [`ServerName`]으로 바꾼다.
+/// Converts to a [`ServerName`].
 pub fn server_name(name: &str) -> ServerName<'static> {
     ServerName::try_from(name.to_string()).unwrap()
 }
 
-/// TCP로 연결한다. 받는 버퍼는 [`SOCKET_BUFFER`]이고, 연결, 읽기, 쓰기에 모두 제한 시간이 걸려 있다.
+/// Connects over TCP. The receive buffer is [`SOCKET_BUFFER`], and connecting, reading, and writing all have a
+/// time limit.
 pub fn connect(addr: SocketAddr) -> TcpStream {
     let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
     socket.set_recv_buffer_size(SOCKET_BUFFER).unwrap();
@@ -592,13 +598,14 @@ pub fn connect(addr: SocketAddr) -> TcpStream {
 pub type BlockingClient = StreamOwned<ClientConnection, TcpStream>;
 pub type BlockingServer = StreamOwned<ServerConnection, TcpStream>;
 
-/// 런타임에 TCP로 붙고 그 위에 블로킹 TLS 클라이언트를 얹는다. 핸드셰이크는 첫 읽기나 쓰기에서 일어난다.
+/// Connects to the runtime over TCP and puts a blocking TLS client on top. The handshake happens on the first read
+/// or write.
 pub fn client(addr: SocketAddr, config: Arc<ClientConfig>) -> BlockingClient {
     let conn = ClientConnection::new(config, server_name(NAME)).unwrap();
     StreamOwned::new(conn, connect(addr))
 }
 
-/// 블로킹 클라이언트의 핸드셰이크를 끝낸다.
+/// Completes the blocking client's handshake.
 pub fn finish_handshake(client: &mut BlockingClient) -> io::Result<()> {
     while client.conn.is_handshaking() {
         client.conn.complete_io(&mut client.sock)?;
@@ -606,8 +613,8 @@ pub fn finish_handshake(client: &mut BlockingClient) -> io::Result<()> {
     Ok(())
 }
 
-/// `send`를 다 보내고 `close_notify`로 보내기를 끝낸 뒤, 상대가 `close_notify`로 끝낼 때까지 받은 평문을 모두
-/// 돌려준다. 쓸 수 있는 동안에는 쓰기만 하고, 쓰기가 막혔을 때만 조금 읽는다.
+/// Sends all of `send` and ends sending with `close_notify`, then returns all the plaintext received until the
+/// peer ends with `close_notify`. While it can write it only writes, and reads a little only when writing blocks.
 pub fn exchange(client: &mut BlockingClient, send: &[u8]) -> io::Result<Vec<u8>> {
     finish_handshake(client)?;
     let (conn, sock) = (&mut client.conn, &mut client.sock);
@@ -665,7 +672,8 @@ pub fn exchange(client: &mut BlockingClient, send: &[u8]) -> io::Result<Vec<u8>>
     }
 }
 
-/// 런타임 밖의 블로킹 TLS 서버. 연결을 하나 받아 `serve`에 넘기고, 그 결과를 스레드의 결과로 돌려준다.
+/// A blocking TLS server outside the runtime. Accepts one connection, hands it to `serve`, and returns that result
+/// as the thread's result.
 pub fn blocking_server<T, F>(
     config: Arc<ServerConfig>,
     serve: F,
@@ -689,8 +697,8 @@ where
     (addr, thread)
 }
 
-/// 받은 것을 그대로 돌려보내다가, 상대가 `close_notify`로 끝내면 이쪽도 `close_notify`로 끝내는 블로킹
-/// 서버의 몸통. 돌려보낸 바이트 수를 돌려준다.
+/// The body of a blocking server that sends back what it receives unchanged, and when the peer ends with
+/// `close_notify`, also ends with `close_notify`. Returns the number of bytes sent back.
 pub fn echo_until_closed(server: &mut BlockingServer) -> io::Result<usize> {
     let mut buf = vec![0; 16 * 1024];
     let mut echoed = 0;
@@ -708,7 +716,7 @@ pub fn echo_until_closed(server: &mut BlockingServer) -> io::Result<usize> {
     Ok(echoed)
 }
 
-/// 테스트마다 같은 내용이 나오는 의사 난수 바이트(xorshift).
+/// Pseudo-random bytes (xorshift) with the same content in every test.
 pub fn payload(len: usize) -> Vec<u8> {
     let mut state = 0x9e37_79b9_7f4a_7c15_u64;
     (0..len)
@@ -721,7 +729,8 @@ pub fn payload(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// 4바이트마다 순서 번호(빅 엔디언)를 적은 `len`바이트. 바이트를 잃거나 겹치면 그 자리에서 번호가 어긋난다.
+/// `len` bytes with a sequence number (big endian) every 4 bytes. If bytes are lost or duplicated, the numbers go
+/// wrong at that spot.
 pub fn numbered(len: usize) -> Vec<u8> {
     (0..len.div_ceil(4) as u32)
         .flat_map(u32::to_be_bytes)
@@ -729,12 +738,12 @@ pub fn numbered(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// 오류에 싸인 TLS 오류를 꺼낸다.
+/// Extracts the TLS error wrapped in an error.
 pub fn tls_error(error: &io::Error) -> Option<&rustls::Error> {
     error.get_ref()?.downcast_ref()
 }
 
-/// 오류가 버퍼 부족(`ENOBUFS`, Windows에서는 `WSAENOBUFS`)인가.
+/// Whether the error is a lack of buffers (`ENOBUFS`, `WSAENOBUFS` on Windows).
 pub fn is_no_buffers(error: &io::Error) -> bool {
     #[cfg(unix)]
     let code = libc::ENOBUFS;
@@ -743,10 +752,12 @@ pub fn is_no_buffers(error: &io::Error) -> bool {
     error.raw_os_error() == Some(code)
 }
 
-/// 평문, `close_notify`, TLS가 아닌 16바이트를 이은 바이트열과 그 평문. `aligned`면 `close_notify` 레코드가
-/// 4096바이트(세션이 `read_tls` 한 번에 받는 양)에서 끝나도록 평문의 길이를 맞춘다. 레코드 하나에 덧붙는 크기는
-/// 평문 길이와 상관없으므로 첫 레코드로 잰다. `aligned`가 아니면 rustls가 `close_notify`와 같은 `read_tls`에 든
-/// 16바이트를 말없이 버리고, `aligned`면 16바이트가 다음 `read_tls`로 남아 스트림의 `Ok(0)` 갈래를 탄다.
+/// Bytes concatenating plaintext, `close_notify`, and 16 non-TLS bytes, and that plaintext. With `aligned`, the
+/// plaintext length is adjusted so the `close_notify` record ends at 4096 bytes (the amount a session takes in one
+/// `read_tls`). The overhead added to a record does not depend on the plaintext length, so it is measured with the
+/// first record. Without `aligned`, rustls silently discards the 16 bytes that came in the same `read_tls` as
+/// `close_notify`; with `aligned`, the 16 bytes remain for the next `read_tls` and take the stream's `Ok(0)`
+/// branch.
 pub fn close_notify_then_junk(conn: &mut ClientConnection, aligned: bool) -> (Vec<u8>, Vec<u8>) {
     const FIRST: usize = 1000;
     let mut plain = payload(FIRST);
@@ -757,7 +768,7 @@ pub fn close_notify_then_junk(conn: &mut ClientConnection, aligned: bool) -> (Ve
     }
     if aligned {
         let overhead = wire.len() - FIRST;
-        // 둘째 레코드(평문 rest)와 close_notify 레코드(경보 2바이트)를 더해 4096이 되게 한다.
+        // Makes the second record (plaintext rest) plus the close_notify record (a 2-byte alert) add up to 4096.
         let rest = 4096 - wire.len() - overhead - (overhead + 2);
         let second = vec![b'p'; rest];
         conn.writer().write_all(&second).unwrap();

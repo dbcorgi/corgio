@@ -1,5 +1,6 @@
-//! 받기: 버퍼가 모자라 끝난 받기는 다시 걸면 새 데이터 없이도 받고, 상대가 보내기를 끝내면 데이터 뒤에 꼭
-//! EOF가 오며, 리셋은 오류로 끝난다. 한 번 받기와 받기 취소.
+//! Receiving: a receive that ended for lack of buffers receives when re-armed even without new data, EOF always
+//! comes after the data once the peer finishes sending, and a reset ends with an error. One-shot receive and
+//! receive cancellation.
 
 use crate::common::*;
 use corgio::{BufferStats, Group, Sock, DEFAULT_SHARE};
@@ -17,7 +18,7 @@ fn a_receive_rearmed_after_enobufs_reads_without_new_data() {
     client.write_all(b"data").unwrap();
     thread::sleep(Duration::from_millis(50));
 
-    // 버퍼를 모두 쥔 채 받기를 걸면 버퍼 부족으로 끝난다.
+    // Arming a receive while holding every buffer ends it for lack of buffers.
     server.post(0, move |t, cx| {
         while let Some(buf) = cx.alloc() {
             t.held.push(buf);
@@ -30,7 +31,7 @@ fn a_receive_rearmed_after_enobufs_reads_without_new_data() {
         other => panic!("{other:?}"),
     }
 
-    // 버퍼를 돌려준 뒤 다시 걸면, 그사이 새로 온 것이 없어도 남은 데이터를 받는다.
+    // Re-arming after returning the buffers receives the remaining data even if nothing new arrived meanwhile.
     server.post(0, move |t, cx| {
         for buf in t.held.drain(..) {
             cx.release(buf);
@@ -60,7 +61,7 @@ fn data_followed_by_a_reset_ends_with_an_error() {
     let server = Server::start(1);
     let (mut client, sock) = server.accept();
     client.write_all(b"lost").unwrap();
-    // 닫을 때 FIN 대신 RST를 보낸다.
+    // Sends RST instead of FIN on close.
     socket2::SockRef::from(&client)
         .set_linger(Some(Duration::ZERO))
         .unwrap();
@@ -82,12 +83,12 @@ fn a_single_receive_ends_with_its_buffer_and_a_receive_can_be_canceled() {
         other => panic!("{other:?}"),
     }
 
-    // 걸린 받기가 없으면 취소 요청이 NotFound로 끝난다.
+    // With no armed receive, the cancel request ends with NotFound.
     server.post(0, move |_t, cx| cx.cancel_recv(sock, 2));
     let error = expect_done(server.next(), 2).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::NotFound);
 
-    // 걸린 받기는 취소로 끝나고, 그 뒤에 취소 요청이 끝난다.
+    // The armed receive ends as cancelled, and after that the cancel request ends.
     server.post(0, move |_t, cx| {
         cx.recv(sock, 3);
         cx.cancel_recv(sock, 4);
@@ -98,7 +99,7 @@ fn a_single_receive_ends_with_its_buffer_and_a_receive_can_be_canceled() {
     }
     expect_done(server.next(), 4).unwrap();
 
-    // 취소한 뒤에 다시 걸면 그사이 온 데이터를 받는다.
+    // Re-arming after the cancel receives the data that arrived meanwhile.
     client.write_all(b"b").unwrap();
     server.post(0, move |_t, cx| cx.recv(sock, 5));
     match server.next() {
@@ -107,17 +108,19 @@ fn a_single_receive_ends_with_its_buffer_and_a_receive_can_be_canceled() {
     }
 }
 
-/// 검수 P3. 잡는 결함: `cancel_recv` 직후 같은 소켓에 다시 건 받기가 「a receive is already pending」으로
-/// 패닉하거나(io_uring 길), 취소 전에 받은 바이트나 그 뒤의 바이트를 잃거나 차례가 바뀐다. 데이터가 흐르는 동안
-/// 취소와 다시 걸기를 여러 번 되풀이해, 받기가 커널에 걸려 있는 때와 걸려 있지 않은 때를 모두 지나게 한다.
+/// Review P3. Defect caught: a receive re-armed on the same socket right after `cancel_recv` panics with "a
+/// receive is already pending" (io_uring path), or bytes received before the cancel or after it are lost or
+/// reordered. While data flows, cancel and re-arm are repeated many times, so that it passes through both times
+/// when the receive is armed in the kernel and times when it is not.
 #[test]
 fn a_receive_rearmed_right_after_cancel_recv_keeps_every_byte() {
     const LEN: usize = 8 << 20;
     const CYCLES: u64 = 50;
     let server = Server::start(1);
     let (mut client, sock) = server.accept();
-    // 데이터가 오기 전에 한 번: 받기를 걸고 그 바퀴가 지나(io_uring 길은 받기가 커널에 걸린다) 취소하고 곧바로
-    // 다시 건다. 받을 데이터가 없으므로 옛 받기는 `ECANCELED`로만 끝난다.
+    // Once before data arrives: arm a receive, let the round pass (on the io_uring path the receive is armed in
+    // the kernel), cancel, and re-arm right away. There is no data to receive, so the old receive ends only with
+    // `ECANCELED`.
     server.post(0, move |_t, cx| cx.recv(sock, 1));
     thread::sleep(Duration::from_millis(50));
     server.post(0, move |_t, cx| {
@@ -136,12 +139,14 @@ fn a_receive_rearmed_right_after_cancel_recv_keeps_every_byte() {
         client
     });
     let mut got = Vec::with_capacity(LEN);
-    // 지금 받기의 토큰, 취소해 끝나기를 기다리는 옛 받기의 토큰, 아직 오지 않은 취소 요청의 토큰.
+    // The token of the current receive, the token of the old receive waiting to end after the cancel, and the
+    // token of the cancel request not yet completed.
     let (mut current, mut old, mut cancel) = (3u64, None::<u64>, None::<u64>);
     let mut cycles = 0;
     while got.len() < LEN {
         match server.next() {
-            // 옛 받기의 남은 데이터(io_uring 길에서 취소가 닿기 전에 받은 것)는 다시 건 받기보다 먼저 온다.
+            // The old receive's remaining data (received before the cancel arrived, on the io_uring path) comes
+            // before the re-armed receive.
             Seen::Recv(t, Ok(Some(bytes)), true) if Some(t) == old => got.extend_from_slice(&bytes),
             Seen::Recv(t, Err(error), false) if Some(t) == old => {
                 assert!(is_canceled(&error), "{error}");
@@ -167,21 +172,23 @@ fn a_receive_rearmed_right_after_cancel_recv_keeps_every_byte() {
             other => panic!("after {} bytes: {other:?}", got.len()),
         }
     }
-    // io_uring 길은 취소가 닿기 전에 받은 버퍼가 한꺼번에 오므로 되풀이 수가 적을 수 있다. 몇 번은 지나야 한다.
+    // On the io_uring path the buffers received before the cancel arrives come all at once, so the number of
+    // repetitions can be small. It must go through a few.
     assert!(cycles >= 2, "{cycles} cycles");
     assert!(got == data, "the bytes differ");
     drop(writer.join().unwrap());
 }
 
-/// 검수 P3-6. 잡는 결함: 취소한 받기가 취소가 닿기 전에 받은 데이터를 버리거나, 다시 건 받기의 데이터가 그보다
-/// 먼저 온다. 받은 데이터 완료 **안에서** 여덟 번째마다 취소하고 곧바로 다시 건다. 그래서 커널에 걸린 옛 받기의
-/// 데이터 완료가 취소 뒤에 남는다(메시지로 취소하면 루프가 완료를 먼저 다 거둬 남는 것이 없다).
+/// Review P3-6. Defect caught: a cancelled receive drops data received before the cancel arrived, or the data of
+/// the re-armed receive comes before it. **Inside** every eighth data completion, the receive is cancelled and
+/// re-armed right away. So data completions of the old receive armed in the kernel remain after the cancel
+/// (cancelling from a message would let the loop reap all completions first, leaving nothing).
 #[test]
 fn a_receive_canceled_inside_its_own_completion_keeps_every_byte() {
     const LEN: usize = 16 << 20;
     let server = Server::start(1);
     let (mut client, sock) = server.accept();
-    // 토큰: 받기는 1, 3, 5…, 그 받기를 끝내는 취소의 `Done`은 받기 토큰 + 1이다.
+    // Tokens: receives are 1, 3, 5…, and the `Done` of the cancel that ends a receive is the receive token + 1.
     server.post(0, move |t, cx| {
         let (mut current, mut seen) = (1u64, 0u32);
         t.react = Some(Box::new(move |cx, token, data| {
@@ -204,7 +211,7 @@ fn a_receive_canceled_inside_its_own_completion_keeps_every_byte() {
         client
     });
     let mut got = Vec::with_capacity(LEN);
-    // 테스트 쪽에서 런타임의 차례를 그대로 따라간다.
+    // The test side follows the runtime's order exactly.
     let (mut current, mut seen, mut old) = (1u64, 0u32, Vec::<u64>::new());
     let mut cancels = 0;
     while got.len() < LEN {
@@ -236,10 +243,11 @@ fn a_receive_canceled_inside_its_own_completion_keeps_every_byte() {
     drop(writer.join().unwrap());
 }
 
-/// 검수 P2-4. 잡는 결함: 취소와 같은 때 온 상대의 리셋을 버리고 옛 받기를 「취소됨」으로 끝내, 다시 건 받기가
-/// 리셋 대신 EOF를 본다(소켓 오류는 한 번 읽으면 지워진다). X의 데이터와 Y의 리셋이 같은 바퀴에 오게 하고, X의
-/// 데이터 완료 안에서 Y를 취소하고 다시 건다. Y는 따로 그룹에 둔다. io_uring 길에서 X와 같은 묶음을 쓰면 X가 묶음의
-/// 버퍼를 다 써 Y의 받기가 리셋을 읽기 전에 `ENOBUFS`로 끝난다.
+/// Review P2-4. Defect caught: a peer reset that arrives together with the cancel is dropped and the old receive
+/// ends as "cancelled", so the re-armed receive sees EOF instead of the reset (a socket error is cleared once
+/// read). X's data and Y's reset are made to arrive in the same round, and Y is cancelled and re-armed inside
+/// X's data completion. Y is put in a separate group. On the io_uring path, if Y shared X's buffer ring, X would
+/// use up the ring's buffers and Y's receive would end with `ENOBUFS` before reading the reset.
 #[test]
 fn a_reset_racing_a_cancel_ends_the_old_receive_with_the_reset() {
     let server = Server::start(1);
@@ -260,7 +268,7 @@ fn a_reset_racing_a_cancel_ends_the_old_receive_with_the_reset() {
         }));
     });
     thread::sleep(Duration::from_millis(50));
-    // 런타임 스레드를 잠시 붙잡아 두는 동안 X에 한 바이트를 쓰고 Y를 리셋한다.
+    // While the runtime thread is held for a moment, writes one byte to X and resets Y.
     server.post(0, |_t, _cx| thread::sleep(Duration::from_millis(200)));
     thread::sleep(Duration::from_millis(50));
     client_x.write_all(b"x").unwrap();
@@ -283,7 +291,8 @@ fn a_reset_racing_a_cancel_ends_the_old_receive_with_the_reset() {
         matches!(&old, Err(error) if error.kind() == ErrorKind::ConnectionReset),
         "the old receive ended with {old:?}"
     );
-    // io_uring 길은 취소가 받기를 끝냈고, poll 길은 리셋이 먼저 받기를 끝내 취소할 받기가 없다.
+    // On the io_uring path the cancel ended the receive; on the poll path the reset ended the receive first, so
+    // there is no receive to cancel.
     let done = done.unwrap();
     if server.runtime.io() == corgio::Io::Uring {
         done.unwrap();
@@ -293,11 +302,12 @@ fn a_reset_racing_a_cancel_ends_the_old_receive_with_the_reset() {
     drop(client_x);
 }
 
-/// 잡는 결함: 받은 버퍼를 핸들러가 모두 쥐어 공용 풀이 바닥났는데, 그룹 한도(흐름 있는 그룹이 하나면 버퍼 수)에
-/// 걸린 것으로 보아 받기를 조용히 미뤄 핸들러가 영원히 기다린다. 공용 풀 바닥은 한도보다 먼저 `ENOBUFS`다.
+/// Defect caught: the handler holds every received buffer and the shared pool is exhausted, but this is taken as
+/// being at the group limit (the buffer count when there is one group with flow), so the receive is silently
+/// deferred and the handler waits forever. An exhausted shared pool gives `ENOBUFS` before the limit does.
 #[test]
 fn receiving_until_the_pool_is_empty_ends_with_enobufs() {
-    // 버퍼 64개(1 MiB)로 띄워 빨리 바닥나게 한다.
+    // Starts with 64 buffers (1 MiB) so that they run out quickly.
     let server = Server::with(
         builder()
             .threads(1)
@@ -334,8 +344,9 @@ fn receiving_until_the_pool_is_empty_ends_with_enobufs() {
     drop(writer);
 }
 
-// 그룹 한도 테스트의 판: 스레드 하나에 버퍼 64개(1 MiB), 같은 몫의 그룹 `n`개, 그룹마다 연결 하나에 받기(토큰은
-// 1부터, A = 1, B = 2). 그룹 둘이면 그룹마다 한도는 버퍼 32개다.
+// The setup for the group limit tests: one thread with 64 buffers (1 MiB), `n` groups with equal shares, and one
+// connection with a receive per group (tokens from 1, A = 1, B = 2). With two groups, each group's limit is 32
+// buffers.
 struct Limits {
     server: Server,
     groups: Vec<Group>,
@@ -377,8 +388,8 @@ impl Limits {
             .call(0, move |_t, cx| cx.buffer_stats(group).unwrap())
     }
 
-    // 핸들러가 본 받기를 비우며 `done`이 참이 될 때까지 기다린다. A가 받은 바이트는 `a`에 붙이고, B가 받은 완료
-    // 수를 `b`에 더한다.
+    // Drains the receives the handler saw and waits until `done` is true. Bytes A received are appended to `a`,
+    // and the number of completions B received is added to `b`.
     fn pump(
         &self,
         a: &mut Vec<u8>,
@@ -404,7 +415,7 @@ impl Limits {
         }
     }
 
-    // 핸들러가 본 받기를 잠잠해질 때까지 비운다.
+    // Drains the receives the handler saw until things settle.
     fn drain(&self, a: &mut Vec<u8>, b: &mut usize) {
         while let Some(seen) = self.server.quiet(Duration::from_millis(100)) {
             match seen {
@@ -417,7 +428,7 @@ impl Limits {
     }
 }
 
-// A의 상대가 무늬 `len`바이트를 쓰는 스레드. 연결은 열어 둔다.
+// A thread where A's peer writes `len` bytes of the pattern. The connection is left open.
 fn pour_a(client: &TcpStream, len: usize) -> thread::JoinHandle<()> {
     let mut client = client.try_clone().unwrap();
     thread::spawn(move || {
@@ -426,8 +437,9 @@ fn pour_a(client: &TcpStream, len: usize) -> thread::JoinHandle<()> {
     })
 }
 
-// 상대가 `stop`이 켜질 때까지(또는 연결이 끊길 때까지) 쉬지 않고 쓰는 스레드. 쓸 데이터를 다 만든 뒤 `start`에서
-// 다른 쓰는 스레드와 함께 쓰기 시작한다. 연결은 열어 둔다.
+// A thread where the peer writes without pause until `stop` is set (or the connection drops). After preparing
+// all the data to write, it starts writing at `start` together with the other writer threads. The connection is
+// left open.
 fn pour_until(
     client: &TcpStream,
     start: &Arc<Barrier>,
@@ -442,9 +454,9 @@ fn pour_until(
     })
 }
 
-/// B-1. 잡는 결함: 그룹 한도가 없거나, 한도에 걸린 받기가 끝나거나, 버퍼를 돌려준 뒤 다시 읽지 않는다. A는 받은
-/// 버퍼를 쥐어 한도에 걸린다. 그동안 B는 계속 받는다. A가 쥔 것을 돌려주면 새 데이터 없이 이어 받고, A의 바이트는
-/// 빠짐없이 차례대로다.
+/// B-1. Defect caught: there is no group limit, a receive at the limit ends, or nothing is read again after the
+/// buffers are returned. A holds its received buffers and reaches the limit. Meanwhile B keeps receiving. When A
+/// returns what it holds, it continues receiving without new data, and A's bytes are complete and in order.
 #[test]
 fn a_group_at_its_limit_waits_and_the_other_keeps_receiving() {
     const LEN: usize = 4 << 20;
@@ -456,7 +468,7 @@ fn a_group_at_its_limit_waits_and_the_other_keeps_receiving() {
     let stats = fixture.stats(0);
     assert!(stats.held <= stats.limit, "{stats:?}");
     assert!(stats.limit < 64, "{stats:?}");
-    // B는 한도 아래에서 계속 받는다.
+    // B keeps receiving below the limit.
     let mut client_b = fixture.clients[1].try_clone().unwrap();
     for at in 0..20 {
         client_b.write_all(b"b").unwrap();
@@ -464,7 +476,7 @@ fn a_group_at_its_limit_waits_and_the_other_keeps_receiving() {
     }
     let stats = fixture.stats(0);
     assert!(stats.held <= stats.limit, "{stats:?}");
-    // A가 쥔 것을 돌려주면 이어 받는다.
+    // When A returns what it holds, it continues receiving.
     fixture.server.call(0, |t, cx| {
         t.keep = None;
         for buf in t.held.drain(..) {
@@ -481,11 +493,13 @@ fn a_group_at_its_limit_waits_and_the_other_keeps_receiving() {
     );
 }
 
-/// B-4. 잡는 결함: 한도에 걸린 받기를 `deferred`로 세지 않는다, 버퍼를 돌려줘도 이어 받지 않는다. 두 그룹이 한도
-/// 아래에서 쉬지 않고 받는 동안은 0이고, A가 버퍼를 쥐어 한도에 걸리면 오르고, 쥔 버퍼를 돌려주면 이어 받는다.
-/// 두 상대는 함께 쓰기 시작해 멈추라고 할 때까지 쓴다(한쪽이 먼저 다 보내 A에 올 데이터가 없어지지 않게).
-/// 몫을 나누느라 다음 바퀴로 밀린 것을 세지 않는지는 이 테스트가 아니라
-/// `a_light_group_beside_a_heavy_one_keeps_receiving`이 잡는다(이 시나리오는 바퀴 예산에 닿지 않는다).
+/// B-4. Defect caught: a receive at the limit is not counted in `deferred`, or receiving does not continue after
+/// the buffers are returned. It is 0 while both groups receive without pause below the limit, rises when A holds
+/// buffers and reaches the limit, and receiving continues when A returns the held buffers. Both peers start
+/// writing together and write until told to stop (so that one side does not finish sending first and leave no
+/// data coming to A). Whether work pushed to the next round by share splitting is left uncounted is caught not
+/// by this test but by `a_light_group_beside_a_heavy_one_keeps_receiving` (this scenario does not reach the
+/// round budget).
 #[test]
 fn deferred_counts_only_buffer_shortage() {
     let fixture = limits(2);
@@ -516,10 +530,11 @@ fn deferred_counts_only_buffer_shortage() {
     }
 }
 
-/// 잡는 결함: 받기가 있는 그룹들의 몫 합이 줄어 한도가 올라가도, 한도에 걸린 그룹을 그 그룹의 버퍼가 돌아올
-/// 때만 다시 봐서 계속 멈춘다. 그룹 셋(한도 21개)에서 A는 버퍼를 쥐어 한도에 걸리고, B의 받기를 끝내면(한도
-/// 32개) A는 버퍼를 하나도 돌려주지 않았는데도 더 받는다. 셋째 그룹은 받기만 걸어 두어, 한도가 올라간 뒤에도
-/// A가 공용 풀을 다 쓰지 않게 한다.
+/// Defect caught: even when the share total of the groups with receives drops and the limit goes up, a group at
+/// the limit is looked at again only when its buffers come back, so it stays stuck. With three groups (limit
+/// 21), A holds buffers and reaches the limit, and when B's receive ends (limit 32), A receives more even though
+/// it has returned no buffer. The third group only has a receive armed, so that A does not use up the shared
+/// pool even after the limit goes up.
 #[test]
 fn a_deferred_group_resumes_when_its_limit_rises() {
     let fixture = limits(3);
@@ -527,7 +542,7 @@ fn a_deferred_group_resumes_when_its_limit_rises() {
     let writer = pour_a(&fixture.clients[0], 4 << 20);
     let (mut a, mut b) = (Vec::new(), 0);
     fixture.pump(&mut a, &mut b, |f, _, _| f.stats(0).deferred > 0);
-    // 한도에 걸린 뒤 이미 받은 것을 다 비운다.
+    // Drains everything already received after reaching the limit.
     fixture.drain(&mut a, &mut b);
     let (before, deferred) = (a.len(), fixture.stats(0).deferred);
     assert!(deferred > 0);
@@ -546,8 +561,8 @@ fn a_deferred_group_resumes_when_its_limit_rises() {
     writer.join().unwrap();
 }
 
-/// 잡는 결함: 버퍼의 주인을 그룹 자리 번호로만 적어, 그룹을 없애고 같은 자리에 새 그룹을 만든 뒤 옛 그룹의
-/// 버퍼가 돌아오면 새 그룹의 쥔 수가 준다.
+/// Defect caught: a buffer's owner is recorded only by group slot number, so after a group is removed and a new
+/// group is created in the same slot, the old group's buffers coming back reduce the new group's held count.
 #[test]
 fn a_buffer_of_a_removed_group_does_not_count_against_its_slot_successor() {
     let server = Server::start(1);
@@ -573,7 +588,7 @@ fn a_buffer_of_a_removed_group_does_not_count_against_its_slot_successor() {
     assert!(matches!(server.next(), Seen::Recv(1, Ok(Some(_)), false)));
     let (before, after) = server.call(0, move |t, cx| {
         let before = cx.buffer_stats(new).unwrap().held;
-        // 옛 그룹이 받은 버퍼(먼저 쥔 것)를 돌려준다.
+        // Returns the buffers the old group received (the ones held first).
         let old_buf = t.held.remove(0);
         cx.release(old_buf);
         (before, cx.buffer_stats(new).unwrap().held)
@@ -585,9 +600,10 @@ fn a_buffer_of_a_removed_group_does_not_count_against_its_slot_successor() {
     );
 }
 
-/// 잡는 결함: io_uring 몫 모드에서 바퀴 예산 때문에 버퍼를 못 받은 묶음을 「한도에 이름」으로 보아 받기를 미루고
-/// 다시 보지 않는다. 버퍼 64개에서 몫 1인 그룹 A(한도 1)가 몫 100인 그룹 B 옆에서 쉬지 않고 받는다. 마지막 1초에도
-/// A가 받고, 예산 때문에 밀린 것은 `deferred`로 세지 않는다.
+/// Defect caught: in io_uring share mode, a buffer ring that got no buffer because of the round budget is taken
+/// as "at the limit", so its receive is deferred and never looked at again. With 64 buffers, group A with share 1
+/// (limit 1) receives without pause beside group B with share 100. A still receives in the last second, and what
+/// was pushed back by the budget is not counted in `deferred`.
 #[test]
 fn a_light_group_beside_a_heavy_one_keeps_receiving() {
     let server = Server::with(
@@ -614,7 +630,7 @@ fn a_light_group_beside_a_heavy_one_keeps_receiving() {
         pour_until(&client_b, &start, &stop),
     ];
     let (mut got_a, mut got_b) = (0usize, 0usize);
-    // 0.5초마다 (A, B)가 받은 바이트.
+    // The bytes (A, B) received every 0.5 seconds.
     let mut marks = Vec::new();
     let started = Instant::now();
     while started.elapsed() < Duration::from_secs(3) {
@@ -641,16 +657,17 @@ fn a_light_group_beside_a_heavy_one_keeps_receiving() {
         stats_a.deferred, 0,
         "receives held back by the round budget were counted: A {stats_a:?}"
     );
-    // 런타임이 받는 동안 멈추게 해, 쓰는 스레드가 막힌 채 남지 않게 한다.
+    // Stops the writers while the runtime is still receiving, so that no writer thread is left blocked.
     stop.store(true, Relaxed);
     for writer in writers {
         writer.join().unwrap();
     }
 }
 
-/// 잡는 결함: io_uring 몫 모드에서 그룹 한도 아래인데 공용 풀이 바닥나 버퍼를 못 받은 받기를 「한도에 이름」으로
-/// 보아 `ENOBUFS` 없이 조용히 미룬다. 같은 몫 두 그룹(한도 32)에서 버퍼를 따로 쥐어 공용 풀을 22개로 줄이고 A가
-/// 받은 버퍼를 쥐면, A의 받기는 한도 아래에서 `ENOBUFS`로 끝난다.
+/// Defect caught: in io_uring share mode, a receive below the group limit that got no buffer because the shared
+/// pool was exhausted is taken as "at the limit" and silently deferred without `ENOBUFS`. With two groups of
+/// equal shares (limit 32), buffers are held separately to shrink the shared pool to 22, and when A holds its
+/// received buffers, A's receive ends with `ENOBUFS` below the limit.
 #[test]
 fn the_pool_running_dry_below_the_group_limit_ends_with_enobufs() {
     let fixture = limits(2);
@@ -675,8 +692,9 @@ fn the_pool_running_dry_below_the_group_limit_ends_with_enobufs() {
     assert!(stats.held < stats.limit, "{stats:?}");
 }
 
-/// 잡는 결함: 몫을 바꿔 한도가 올라가도 한도에 걸린 그룹을 다시 보지 않는다. A가 버퍼를 쥐어 한도(32)에 걸린 뒤
-/// B의 몫을 1로 내리면(A의 한도 63) A는 버퍼를 돌려주지 않았는데도 더 받는다.
+/// Defect caught: even when changing a share raises the limit, a group at the limit is not looked at again. After
+/// A holds buffers and reaches the limit (32), lowering B's share to 1 (A's limit 63) lets A receive more even
+/// though it has returned no buffer.
 #[test]
 fn a_deferred_group_resumes_when_set_share_raises_its_limit() {
     let fixture = limits(2);
@@ -703,8 +721,9 @@ fn a_deferred_group_resumes_when_set_share_raises_its_limit() {
     writer.join().unwrap();
 }
 
-/// 잡는 결함: 한도에 걸린 그룹에서 다른 소켓의 받기가 처음 미뤄질 때 `deferred`를 세지 않는다(io_uring 길은 묶음
-/// 하나에 「셌다」 표시가 하나뿐이었다). a1이 미뤄져 1이 된 뒤, 같은 그룹의 a2에 받기를 걸고 데이터를 보내면 2다.
+/// Defect caught: in a group at the limit, `deferred` is not counted when another socket's receive is first
+/// deferred (on the io_uring path a buffer ring had only one "counted" flag). After a1 is deferred and the count
+/// becomes 1, arming a receive on a2 in the same group and sending data makes it 2.
 #[test]
 fn a_second_socket_deferred_at_the_limit_is_counted() {
     let server = Server::with(

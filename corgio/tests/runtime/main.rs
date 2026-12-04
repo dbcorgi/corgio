@@ -1,10 +1,12 @@
-//! 런타임 통합 테스트. 파일 하나가 한 가지를 본다: 끝에서 끝까지 돌려보내기(`echo`), 버퍼와 보내기의
-//! 규칙(`buffers`), 닫기와 죽은 번호(`close`), 받기(`recv`), 연결 맺기(`connect`), 타이머·메시지·멈춤·차례·떼어
-//! 내기(`runtime`), 그룹과 몫(`groups`), 설정(`builder`), 연결 분배(`distribution`, `balance`), CPU
-//! 고정(`placement`), 메시지(`message`), 멈추기(`stop`), 타이머(`timer`).
+//! Runtime integration tests. Each file checks one thing: end-to-end echo (`echo`), the rules for buffers and
+//! sending (`buffers`), closing and dead numbers (`close`), receiving (`recv`), connecting (`connect`), timers,
+//! messages, stopping, turns, and detaching (`runtime`), groups and shares (`groups`), settings (`builder`),
+//! connection distribution (`distribution`, `balance`), CPU pinning (`placement`), messages (`message`),
+//! stopping (`stop`), and timers (`timer`).
 //!
-//! 프로세스 전체를 건드리는 테스트(파일 디스크립터 한도를 낮추는 `tests/accept_retry.rs`, 신호 처리기를 다는
-//! `tests/signal.rs`)는 다른 테스트에 번지지 않도록 저마다 따로인 바이너리다.
+//! Tests that affect the whole process (`tests/accept_retry.rs`, which lowers the file descriptor limit, and
+//! `tests/signal.rs`, which installs a signal handler) are each a separate binary so that they do not affect
+//! other tests.
 
 mod common;
 

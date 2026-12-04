@@ -1,4 +1,4 @@
-//! 런타임 버퍼 위의 TLS 스트림 [`TlsStream`]과, 핸들러에 알리는 진행 상태 [`Progress`].
+//! The TLS stream on runtime buffers, [`TlsStream`], and the progress reported to the handler, [`Progress`].
 
 use crate::sock::{no_buffers, Sock};
 use crate::tls::error::StartError;
@@ -13,9 +13,10 @@ use std::sync::Arc;
 
 #[cfg(test)]
 thread_local! {
-    /// 평문 줄이 차서 받은 암호문 `Buf`를 쥔 횟수. 그 길을 실제로 탔는지 테스트가 본다.
+    /// How many times a received ciphertext `Buf` was held because the plaintext queue was full. Tests check that
+    /// this path was actually taken.
     pub(crate) static TLS_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// 쥔 암호문이 있는데 받기를 건 횟수. 늘 0이어야 한다.
+    /// How many times a receive was armed while ciphertext was held. Must always be 0.
     pub(crate) static TLS_RECV_WHILE_HELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -24,160 +25,174 @@ fn count(counter: &'static std::thread::LocalKey<std::cell::Cell<usize>>) {
     counter.with(|count| count.set(count.get() + 1));
 }
 
-/// 핸들러에 알리는 진행 상태. [`TlsStream::start`], [`on_recv`](TlsStream::on_recv),
-/// [`on_sent`](TlsStream::on_sent), [`resume`](TlsStream::resume)이 돌려준다.
+/// The progress reported to the handler. Returned by [`TlsStream::start`], [`on_recv`](TlsStream::on_recv),
+/// [`on_sent`](TlsStream::on_sent), and [`resume`](TlsStream::resume).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Progress {
-    /// 이 호출에서 핸드셰이크가 끝났다. 그 자리에서 [`read`](TlsStream::read)와 미뤄 둔
-    /// [`write`](TlsStream::write)를 한다.
+    /// The handshake finished in this call. Call [`read`](TlsStream::read) and any deferred
+    /// [`write`](TlsStream::write) right there.
     pub established_now: bool,
-    /// [`read`](TlsStream::read)로 꺼낼 평문이 있거나, 알릴 끝(`close_notify`, 오류)이 있다. 핸드셰이크가 끝난
-    /// 뒤에만 참이다. `read`를 [`WouldBlock`](ErrorKind::WouldBlock)까지 하고
-    /// [`resume`](TlsStream::resume)을 부른다.
+    /// There is plaintext to take out with [`read`](TlsStream::read), or an end to report (`close_notify`, an
+    /// error). True only after the handshake has finished. Call `read` until
+    /// [`WouldBlock`](ErrorKind::WouldBlock), then call [`resume`](TlsStream::resume).
     pub readable: bool,
-    /// 버퍼가 없어 받기나 보내기를 미뤘다. 버퍼가 돌아온 뒤 [`resume`](TlsStream::resume)을 부른다.
+    /// A receive or send was deferred for lack of buffers. Call [`resume`](TlsStream::resume) after buffers come
+    /// back.
     pub needs_buffers: bool,
 }
 
-// 보내는 쪽이 어디까지 닫혔는지.
+// How far the sending side has closed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sending {
-    // 평문을 받는다.
+    // Accepts plaintext.
     Open,
-    // close_notify를 세션에 넣었다. 암호문이 다 나가면 쓰기 닫기를 넣는다.
+    // close_notify is in the session. Once all ciphertext has gone out, the write shutdown is put in.
     Closing,
-    // 쓰기 닫기를 넣었다.
+    // The write shutdown has been put in.
     Closed,
 }
 
-/// 런타임 소켓 하나 위의 TLS 스트림. 서버 쪽([`server`](TlsStream::server))과 클라이언트 쪽
-/// ([`client`](TlsStream::client))이 같은 타입이다.
+/// A TLS stream on one runtime socket. The server side ([`server`](TlsStream::server)) and the client side
+/// ([`client`](TlsStream::client)) are the same type.
 ///
-/// 스트림은 자기 소켓에 받기([`recv_once`](Context::recv_once)), 보내기([`send`](Context::send)), 쓰기 닫기
-/// ([`shutdown_write`](Context::shutdown_write))만 넣고, 모두 만들 때 받은 토큰을 싣는다. 핸들러는 그 토큰으로
-/// 온 완료를 `Recv`는 [`on_recv`](TlsStream::on_recv), `Sent`는 [`on_sent`](TlsStream::on_sent), `Done`은
-/// [`on_done`](TlsStream::on_done)에 넘긴다. 소켓 닫기([`close`](Context::close))는 핸들러가 다른 토큰으로 한다.
-/// 핸들러가 지킬 것 넷은 [모듈 문서](super#핸들러가-지킬-것)에 있다.
+/// The stream puts only receives ([`recv_once`](Context::recv_once)), sends ([`send`](Context::send)), and
+/// write shutdowns ([`shutdown_write`](Context::shutdown_write)) on its socket, all carrying the token given at
+/// creation. The handler passes completions that come with that token on: `Recv` to
+/// [`on_recv`](TlsStream::on_recv), `Sent` to [`on_sent`](TlsStream::on_sent), and `Done` to
+/// [`on_done`](TlsStream::on_done). The handler closes the socket ([`close`](Context::close)) with another token.
+/// The four things the handler must uphold are in the [module docs](super#what-the-handler-must-uphold).
 ///
-/// # 받기
+/// # Receiving
 ///
-/// 받기는 한 번 받기로만 걸고, 아래 넷이 모두 맞을 때만 건다. 그래서 스트림 하나가 받기 쪽에서 쥐는 `Buf`는
-/// 많아야 1개다(걸린 받기 또는 쥔 암호문 가운데 하나).
+/// Receives are armed only as one-shot receives, and only when all four conditions below hold. So one stream
+/// holds at most 1 `Buf` on the receiving side (either the armed receive or the held ciphertext).
 ///
-/// - 쥔 암호문이 없다.
-/// - 받기가 걸려 있지 않다.
-/// - 세션이 더 받으려 한다(`wants_read`: 평문이 비었고, `close_notify`를 받지 않았고, 핸드셰이크 중이면 보낼
-///   암호문이 비었다).
-/// - 받기의 끝(EOF, 오류)을 아직 보지 않았다.
+/// - No ciphertext is held.
+/// - No receive is armed.
+/// - The session wants to receive more (`wants_read`: the plaintext is empty, `close_notify` has not been
+///   received, and during the handshake, the ciphertext to send is empty).
+/// - The end of receiving (EOF, an error) has not been seen yet.
 ///
-/// 받은 암호문은 세션에 넣고 처리한다. 세션의 평문 줄(16 KiB)이 차서 더 받지 않으면 남은 `Buf`를 쥐고
-/// [`Progress::readable`]을 알린다. 핸들러가 평문을 꺼낸 뒤 부르는 [`resume`](TlsStream::resume)이 쥔 것을
-/// 마저 넣는다. 받은 것의 답(핸드셰이크 메시지, 경보, KeyUpdate의 답)은 받은 자리에서 보낸다.
+/// Received ciphertext is fed to the session and processed. If the session's plaintext queue (16 KiB) is full
+/// and takes no more, the stream holds the remaining `Buf` and reports [`Progress::readable`]. The
+/// [`resume`](TlsStream::resume) the handler calls after taking out the plaintext feeds in the rest of what is
+/// held. Replies to what was received (handshake messages, alerts, replies to KeyUpdate) are sent right where
+/// they were received.
 ///
-/// 상대의 `close_notify` 뒤에 온 바이트는 rustls가 하는 대로 말없이 버린다(RFC 8446 6.1: `close_notify` 뒤의
-/// 데이터는 무시한다). 그 뒤로는 받기를 더 걸지 않는다.
+/// Bytes that come after the peer's `close_notify` are silently discarded, as rustls does (RFC 8446 6.1: data
+/// after `close_notify` is ignored). No further receive is armed after that.
 ///
-/// # 보내기
+/// # Sending
 ///
-/// 세션에 보낼 암호문이 있고 보내는 중이 아니면 [`alloc`](Context::alloc)한 버퍼에 담아 보낸다. 소켓마다
-/// 보내기는 하나라는 약속을 이 타입이 지킨다. 덜 보냈으면 나머지를 같은 버퍼로 다시 보낸다. 버퍼가 없으면 보낼
-/// 일을 남기고 [`Progress::needs_buffers`]를 알린다.
+/// When the session has ciphertext to send and nothing is being sent, the stream puts it into a buffer from
+/// [`alloc`](Context::alloc) and sends it. This type keeps the guarantee of one send per socket. After a short
+/// send it sends the rest again from the same buffer. Without a buffer it leaves the send pending and reports
+/// [`Progress::needs_buffers`].
 ///
-/// 세션이 쌓아 두는 보낼 암호문에는 한도가 있다([`set_buffer_limit`](TlsStream::set_buffer_limit), 처음은
-/// [`DEFAULT_BUFFER_LIMIT`](crate::tls::DEFAULT_BUFFER_LIMIT)). 상대가 읽지 않아 한도에 차면
-/// [`write`](TlsStream::write)가 [`WouldBlock`](ErrorKind::WouldBlock)을 돌려준다.
+/// The ciphertext the session queues for sending has a limit ([`set_buffer_limit`](TlsStream::set_buffer_limit),
+/// initially [`DEFAULT_BUFFER_LIMIT`](crate::tls::DEFAULT_BUFFER_LIMIT)). When it is at the limit because the
+/// peer does not read, [`write`](TlsStream::write) returns [`WouldBlock`](ErrorKind::WouldBlock).
 ///
-/// # 오류
+/// # Errors
 ///
-/// TLS 오류([`rustls::Error`])는 [`InvalidData`](ErrorKind::InvalidData)에 싸여 나온다. 받은 바이트가 TLS
-/// 오류를 일으키면 rustls가 넣어 둔 경보를 한 번 보내 보고, [`on_recv`](TlsStream::on_recv)나
-/// [`resume`](TlsStream::resume)이 그 오류를 바로 돌려준다. 같은 받기에 든 평문은 내주지 않는다. 핸드셰이크
-/// 실패도 여기로 온다. 소켓은 살아 있으므로 핸들러가 닫는다.
+/// TLS errors ([`rustls::Error`]) come wrapped in [`InvalidData`](ErrorKind::InvalidData). When received bytes
+/// cause a TLS error, the stream makes one attempt to send the alert rustls queued, and
+/// [`on_recv`](TlsStream::on_recv) or [`resume`](TlsStream::resume) returns the error right away. Plaintext in
+/// the same receive is not yielded. Handshake failures come here too. The socket is still alive, so the handler
+/// closes it.
 ///
-/// 그 밖의 오류는 늦게 알린다.
+/// Other errors are reported late.
 ///
-/// - **받기 쪽**: 받기 오류(`ENOBUFS` 빼고), `close_notify` 없는 TCP 끝
-///   ([`UnexpectedEof`](ErrorKind::UnexpectedEof)). [`read`](TlsStream::read)가 남은 평문을 다 내준 뒤에
-///   돌려준다. 핸드셰이크가 끝나기 전의 받기 오류와 TCP 끝은 `read`로 알릴 수 없으므로 `on_recv`가 바로
-///   돌려준다.
-/// - **보내기 쪽**: 보내기 오류. 다음 [`write`](TlsStream::write), [`flush`](TlsStream::flush),
-///   [`close_write`](TlsStream::close_write)가 돌려준다. `read`는 돌려주지 않는다. 그래서 상대가 보내고 끊은
-///   평문과 `close_notify`를 먼저 다 읽을 수 있다.
+/// - **Receiving side**: receive errors (except `ENOBUFS`), and the TCP stream ending without `close_notify`
+///   ([`UnexpectedEof`](ErrorKind::UnexpectedEof)). [`read`](TlsStream::read) returns them after yielding all
+///   remaining plaintext. A receive error or TCP end before the handshake finishes cannot be reported through
+///   `read`, so `on_recv` returns it right away.
+/// - **Sending side**: send errors. The next [`write`](TlsStream::write), [`flush`](TlsStream::flush), or
+///   [`close_write`](TlsStream::close_write) returns them. `read` does not. So the plaintext and `close_notify`
+///   the peer sent before disconnecting can all be read first.
 ///
-/// 늦게 알리는 오류는 한 번 돌려준다. `WouldBlock`이 아닌 오류를 돌려준 스트림은 더 쓸 수 없다. 핸들러가 소켓을
-/// 닫는다. 보내기가 실패한 뒤로는 더 보내지 않고, 쓰는 호출은 [`BrokenPipe`](ErrorKind::BrokenPipe)다.
+/// An error reported late is returned once. A stream that has returned an error other than `WouldBlock` can no
+/// longer be used. The handler closes the socket. After a send fails, nothing more is sent, and writing calls
+/// give [`BrokenPipe`](ErrorKind::BrokenPipe).
 ///
-/// # 닫기
+/// # Closing
 ///
-/// - 상대가 `close_notify`를 보냈으면 그때까지 온 평문을 다 내준 뒤 `read`가 `Ok(0)`이다. 이쪽의 쓰기는 계속할
-///   수 있다.
-/// - 이쪽의 보내기는 [`close_write`](TlsStream::close_write)로 끝낸다. `close_notify`와 그 앞의 암호문이 다
-///   나간 뒤 쓰기 닫기(TCP FIN)를 넣고, 그 결과가 `on_done`으로 온다.
+/// - If the peer sent `close_notify`, `read` returns `Ok(0)` after yielding all plaintext that came before it.
+///   This side can keep writing.
+/// - This side's sending ends with [`close_write`](TlsStream::close_write). After `close_notify` and the
+///   ciphertext before it have all gone out, the write shutdown (TCP FIN) is put in, and its result comes to
+///   `on_done`.
 ///
-/// # 끝내기
+/// # Shutting down
 ///
-/// 1. 핸들러가 소켓을 스트림 토큰이 아닌 토큰으로 [`close`](Context::close)한다.
-/// 2. 그 뒤 스트림 토큰으로 오는 완료(걸린 요청의 취소)를 계속 `on_recv`·`on_sent`·`on_done`에 넘긴다.
-/// 3. [`in_flight`](TlsStream::in_flight)가 0이 되면 [`into_parts`](TlsStream::into_parts)로 쥔 암호문 `Buf`를
-///    꺼내 [`release`](Context::release)한다. 보내는 중인 `Buf`는 그 `Sent`가 와야 돌려줄 수 있으므로, 보내는
-///    중에 `into_parts`를 부르면 패닉한다.
+/// 1. The handler [`close`](Context::close)s the socket with a token other than the stream token.
+/// 2. After that, it keeps passing completions that come with the stream token (cancellations of pending
+///    requests) to `on_recv`, `on_sent`, and `on_done`.
+/// 3. Once [`in_flight`](TlsStream::in_flight) reaches 0, it takes out the held ciphertext `Buf` with
+///    [`into_parts`](TlsStream::into_parts) and [`release`](Context::release)s it. A `Buf` being sent can be
+///    returned only after its `Sent` comes, so calling `into_parts` while sending panics.
 ///
-/// 이 순서를 따르지 않고 버리면 쥔 버퍼가 그 스레드에서 줄어든다.
+/// Dropping the stream without following this order leaves that thread with fewer buffers (the held ones are
+/// lost).
 ///
-/// # 다루지 않는 것
+/// # Not covered
 ///
-/// TLS 1.3의 0-RTT 데이터는 받지 않는다. 0-RTT 데이터를 받게 한 설정으로는 [`server`](TlsStream::server)가
-/// 시작하지 않는다.
+/// TLS 1.3 0-RTT data is not accepted. With a config that accepts 0-RTT data, [`server`](TlsStream::server)
+/// does not start.
 #[derive(Debug)]
 pub struct TlsStream {
     sock: Sock,
     session: Connection,
     token: u64,
-    // 세션이 복호화해 들고 있는 평문 바이트 수.
+    // The number of plaintext bytes the session has decrypted and holds.
     plaintext: usize,
-    // 상대의 close_notify를 받았다.
+    // The peer's close_notify was received.
     peer_closed: bool,
-    // 평문 줄이 차서 세션에 다 넣지 못한 받은 암호문.
+    // Received ciphertext not fully fed to the session because the plaintext queue was full.
     held: Option<Buf>,
-    // 보내는 중인 버퍼.
+    // The buffer being sent.
     out: Option<Buf>,
-    // 받기가 걸려 있다.
+    // A receive is armed.
     receiving: bool,
-    // 쓰기 닫기가 걸려 있다.
+    // A write shutdown is pending.
     shutting: bool,
-    // 받기의 끝(EOF, 오류, 상대의 close_notify 뒤 바이트, TLS 오류)을 보았다. 더 받지 않는다.
+    // The end of receiving (EOF, an error, bytes after the peer's close_notify, a TLS error) was seen. No more
+    // receiving.
     recv_ended: bool,
-    // 받기가 버퍼 부족으로 끝났다. resume이 다시 건다.
+    // A receive ended for lack of buffers. resume re-arms it.
     starved: bool,
     sending: Sending,
-    // 아직 알리지 않은 받기 쪽 오류.
+    // A receiving-side error not yet reported.
     recv_error: Option<io::Error>,
-    // 아직 알리지 않은 보내기 쪽 오류.
+    // A sending-side error not yet reported.
     send_error: Option<io::Error>,
-    // 보내기가 실패한 적이 있다. 더 보내지 않는다.
+    // A send has failed. Nothing more is sent.
     send_failed: bool,
 }
 
 impl TlsStream {
-    /// 받은 연결 `sock` 위에서 TLS 서버 쪽을 만든다. 이 호출은 소켓에 요청을 넣지 않는다. 만든 뒤
-    /// [`start`](TlsStream::start)를 부른다.
+    /// Creates the TLS server side on the accepted connection `sock`. This call puts no requests on the socket.
+    /// After creating it, call [`start`](TlsStream::start).
     ///
-    /// `prefix`는 TLS를 시작하기 전에 핸들러가 그 소켓에서 이미 받아 버린 상대의 TLS 바이트다. 평문으로 시작해
-    /// 같은 연결에서 TLS로 넘어가는 프로토콜에서는 마지막 평문과 첫 TLS 바이트가 한 번의 받기에 함께 올 수
-    /// 있다. 그 TLS 바이트를 주면 소켓의 바이트보다 먼저 세션에 들어간다. 없으면 `&[]`를 준다. 빈 조각은
-    /// 세션에 넣지 않는다(세션은 빈 조각을 TCP 끝으로 여긴다).
+    /// `prefix` is the peer's TLS bytes that the handler already received on that socket before starting TLS. In
+    /// protocols that start in plaintext and switch to TLS on the same connection, the last plaintext and the
+    /// first TLS bytes can arrive together in one receive. TLS bytes given here go into the session before the
+    /// socket's bytes. If there are none, pass `&[]`. An empty slice is not fed to the session (the session takes
+    /// an empty slice as the end of the TCP stream).
     ///
-    /// `token`은 스트림이 그 소켓에 넣는 모든 요청에 싣는다. [`MAX_TOKEN`](crate::MAX_TOKEN)보다
-    /// 크면 요청을 넣는 첫 호출이 패닉한다.
+    /// `token` is carried by every request the stream puts on that socket. If it is larger than
+    /// [`MAX_TOKEN`](crate::MAX_TOKEN), the first call that puts in a request panics.
     ///
     /// # Errors
     ///
-    /// 아래의 경우 [`StartError`]를 돌려준다. 그 안에 넘겨받은 `sock`이 있다. 핸들러가 꺼내 닫는다.
+    /// Returns a [`StartError`] in the cases below. It contains the `sock` that was passed in. The handler takes
+    /// it out and closes it.
     ///
-    /// - `config`가 0-RTT 데이터를 받게 돼 있다(`max_early_data_size`가 0이 아니다):
+    /// - `config` is set to accept 0-RTT data (`max_early_data_size` is not 0):
     ///   [`InvalidInput`](ErrorKind::InvalidInput).
-    /// - `config`로 세션을 만들지 못했거나 `prefix`가 TLS로 읽히지 않는다: [`InvalidData`](ErrorKind::InvalidData).
-    /// - 세션이 `prefix`를 끝까지 받지 않는다: [`InvalidData`](ErrorKind::InvalidData).
+    /// - A session could not be created from `config`, or `prefix` does not read as TLS:
+    ///   [`InvalidData`](ErrorKind::InvalidData).
+    /// - The session does not take all of `prefix`: [`InvalidData`](ErrorKind::InvalidData).
     pub fn server(
         sock: Sock,
         config: Arc<ServerConfig>,
@@ -197,16 +212,17 @@ impl TlsStream {
         }
     }
 
-    /// 소켓 `sock` 위에서 TLS 클라이언트 쪽을 만든다. 이 호출은 소켓에 요청을 넣지 않는다.
+    /// Creates the TLS client side on socket `sock`. This call puts no requests on the socket.
     ///
-    /// `name`은 상대 인증서에서 확인할 이름이고, DNS 이름이면 SNI로도 보낸다. `prefix`와 `token`은
-    /// [`server`](TlsStream::server)와 같다.
+    /// `name` is the name to verify in the peer's certificate; if it is a DNS name, it is also sent as SNI.
+    /// `prefix` and `token` are the same as for [`server`](TlsStream::server).
     ///
-    /// [`Context::connect`]로 만든 소켓이면 그 `Done(Ok)`를 받은 뒤에 [`start`](TlsStream::start)를 부른다.
+    /// For a socket made with [`Context::connect`], call [`start`](TlsStream::start) after receiving its
+    /// `Done(Ok)`.
     ///
     /// # Errors
     ///
-    /// [`server`](TlsStream::server)와 같다. 다만 0-RTT 데이터의 경우는 없다.
+    /// The same as [`server`](TlsStream::server), except that the 0-RTT data case does not apply.
     pub fn client(
         sock: Sock,
         config: Arc<ClientConfig>,
@@ -244,11 +260,12 @@ impl TlsStream {
             send_error: None,
             send_failed: false,
         };
-        // 세션은 한 번에 조금씩만 받으므로 다 들어갈 때까지 넣고 처리한다.
+        // The session takes only a little at a time, so this feeds and processes until everything is in.
         let mut rest = prefix;
         while !rest.is_empty() {
             let fed = match stream.session.read_tls(&mut rest) {
-                // 세션은 상대의 close_notify를 받은 뒤로는 바이트를 받지 않는다. 받아 줄 때까지 돌지 않는다.
+                // After receiving the peer's close_notify, the session takes no more bytes. Do not loop waiting
+                // for it to take them.
                 Ok(0) => Err(io::Error::new(
                     ErrorKind::InvalidData,
                     "the TLS session accepts no more of the prefix",
@@ -263,28 +280,31 @@ impl TlsStream {
         Ok(stream)
     }
 
-    /// 스트림을 시작한다. 첫 비행(클라이언트의 ClientHello, 서버가 `prefix`에 답할 것)을 보내고, 받을 수
-    /// 있으면 첫 받기를 건다. 만든 뒤 한 번 부른다.
+    /// Starts the stream. Sends the first flight (the client's ClientHello, or the server's reply to `prefix`),
+    /// and arms the first receive if it can receive. Call it once after creating the stream.
     ///
     /// # Errors
     ///
-    /// 지금은 오류를 돌려주지 않는다. 버퍼가 없어 미룬 일은 [`Progress::needs_buffers`]로 알린다.
+    /// Currently returns no errors. Work deferred for lack of buffers is reported with
+    /// [`Progress::needs_buffers`].
     pub fn start<M>(&mut self, cx: &mut Context<'_, M>) -> io::Result<Progress> {
         Ok(self.progress(cx, self.session.is_handshaking()))
     }
 
-    /// 스트림 토큰으로 온 [`Recv`](crate::Completion::Recv) 완료의 결과를 넘긴다.
+    /// Passes in the result of a [`Recv`](crate::Completion::Recv) completion that came with the stream token.
     ///
-    /// 받은 암호문을 세션에 넣고, 그 답을 보내고, 조건이 맞으면 다음 받기를 건다. EOF(`Ok(None)`)는 세션에 TCP
-    /// 끝을 알린다. `ENOBUFS`로 끝난 받기는 오류가 아니다. [`Progress::needs_buffers`]를 알리고, 버퍼가 돌아온
-    /// 뒤의 [`resume`](TlsStream::resume)이 다시 건다.
+    /// Feeds the received ciphertext to the session, sends the replies, and arms the next receive if the
+    /// conditions hold. EOF (`Ok(None)`) tells the session that the TCP stream ended. A receive that ended with
+    /// `ENOBUFS` is not an error. It reports [`Progress::needs_buffers`], and the [`resume`](TlsStream::resume)
+    /// after buffers come back re-arms it.
     ///
     /// # Errors
     ///
-    /// 받은 바이트가 TLS 오류를 일으키면(핸드셰이크 실패 포함) 경보를 한 번 보내 보고
-    /// [`InvalidData`](ErrorKind::InvalidData)에 싼 [`rustls::Error`]를 돌려준다. 핸드셰이크가 끝나기 전의 받기
-    /// 오류는 그 오류를, TCP 끝은 [`UnexpectedEof`](ErrorKind::UnexpectedEof)를 돌려준다. 핸드셰이크가 끝난 뒤의
-    /// 받기 오류는 [`read`](TlsStream::read)가 늦게 알린다.
+    /// If the received bytes cause a TLS error (handshake failures included), makes one attempt to send the alert
+    /// and returns the [`rustls::Error`] wrapped in [`InvalidData`](ErrorKind::InvalidData). Before the handshake
+    /// finishes, a receive error is returned as is, and the end of the TCP stream as
+    /// [`UnexpectedEof`](ErrorKind::UnexpectedEof). A receive error after the handshake finishes is reported late
+    /// by [`read`](TlsStream::read).
     pub fn on_recv<M>(
         &mut self,
         cx: &mut Context<'_, M>,
@@ -296,7 +316,8 @@ impl TlsStream {
             Ok(Some(buf)) => self.feed(cx, buf)?,
             Ok(None) => {
                 self.recv_ended = true;
-                // 빈 조각은 세션에 TCP 끝을 적는다. 그 뒤의 read가 평문 다음에 끝을 알린다.
+                // An empty slice records the end of the TCP stream in the session. A later read reports the end
+                // after the plaintext.
                 let _ = self.session.read_tls(&mut io::empty());
                 if handshaking {
                     return Err(io::Error::new(
@@ -317,15 +338,16 @@ impl TlsStream {
         Ok(self.progress(cx, handshaking))
     }
 
-    /// 스트림 토큰으로 온 [`Sent`](crate::Completion::Sent) 완료의 결과를 넘긴다.
+    /// Passes in the result of a [`Sent`](crate::Completion::Sent) completion that came with the stream token.
     ///
-    /// 덜 보냈으면 나머지를 같은 버퍼로 다시 보낸다. 다 보냈으면 버퍼를 돌려주고 다음 암호문을 보낸다.
-    /// [`close_write`](TlsStream::close_write)를 불렀고 남은 것이 없으면 쓰기 닫기를 넣는다. 보내기 오류(우리가
-    /// 소켓을 닫아 취소된 것도)는 버퍼를 돌려주고 늦게 알릴 오류로 적는다.
+    /// After a short send, sends the rest again from the same buffer. After a full send, returns the buffer and
+    /// sends the next ciphertext. If [`close_write`](TlsStream::close_write) was called and nothing remains, puts
+    /// in the write shutdown. On a send error (including a cancellation because we closed the socket), returns
+    /// the buffer and records the error to report late.
     ///
     /// # Panics
     ///
-    /// 이 스트림의 보내기가 걸려 있지 않으면 패닉한다.
+    /// Panics if no send of this stream is pending.
     pub fn on_sent<M>(&mut self, cx: &mut Context<'_, M>, result: io::Result<usize>) -> Progress {
         let mut buf = self
             .out
@@ -350,12 +372,13 @@ impl TlsStream {
         self.progress(cx, self.session.is_handshaking())
     }
 
-    /// 스트림 토큰으로 온 [`Done`](crate::Completion::Done) 완료(쓰기 닫기의 결과)를 넘긴다. 받은
-    /// 결과를 그대로 돌려준다. `Ok(())`면 `close_notify`와 그 앞의 암호문이 다 나간 뒤 쓰기 닫기가 끝났다.
+    /// Passes in a [`Done`](crate::Completion::Done) completion (the result of the write shutdown) that came
+    /// with the stream token. Returns the result as received. `Ok(())` means the write shutdown finished after
+    /// `close_notify` and the ciphertext before it had all gone out.
     ///
     /// # Errors
     ///
-    /// 쓰기 닫기의 오류다.
+    /// The error of the write shutdown.
     pub fn on_done<M>(
         &mut self,
         cx: &mut Context<'_, M>,
@@ -366,17 +389,18 @@ impl TlsStream {
         result
     }
 
-    /// 평문을 읽는다. `cx`를 받지 않고 소켓을 건드리지 않는다.
+    /// Reads plaintext. Takes no `cx` and does not touch the socket.
     ///
-    /// - `Ok(n)` (`n > 0`): 평문 `n`바이트.
-    /// - `Ok(0)`: 상대가 `close_notify`로 보내기를 끝냈다(`buf`가 비어 있을 때도 0이다).
-    /// - [`WouldBlock`](ErrorKind::WouldBlock): 세션에 평문이 없다. [`resume`](TlsStream::resume)을 부른다.
+    /// - `Ok(n)` (`n > 0`): `n` bytes of plaintext.
+    /// - `Ok(0)`: the peer finished sending with `close_notify` (it is also 0 when `buf` is empty).
+    /// - [`WouldBlock`](ErrorKind::WouldBlock): the session has no plaintext. Call [`resume`](TlsStream::resume).
     ///
     /// # Errors
     ///
-    /// 핸드셰이크가 끝나기 전이면 [`NotConnected`](ErrorKind::NotConnected)다. 평문이 비었을 때 늦게 알릴 받기 쪽
-    /// 오류가 있으면 `Ok(0)`이나 `WouldBlock` 대신 그 오류를 한 번 돌려준다. 상대가 `close_notify` 없이 TCP를
-    /// 닫았으면 [`UnexpectedEof`](ErrorKind::UnexpectedEof)다.
+    /// [`NotConnected`](ErrorKind::NotConnected) before the handshake finishes. When the plaintext is empty and a
+    /// receiving-side error is waiting to be reported late, returns that error once instead of `Ok(0)` or
+    /// `WouldBlock`. If the peer closed TCP without `close_notify`, the error is
+    /// [`UnexpectedEof`](ErrorKind::UnexpectedEof).
     pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.established()?;
         let result = self.session.reader().read(buf);
@@ -393,13 +417,13 @@ impl TlsStream {
         }
     }
 
-    /// 쥔 암호문을 세션에 마저 넣고, 그 답과 미룬 보내기를 보내고, 조건이 맞으면 받기를 건다. `read`가
-    /// [`WouldBlock`](ErrorKind::WouldBlock)을 돌려준 뒤, 그리고 버퍼가 모자라 미룬 일([`Progress::needs_buffers`])
-    /// 은 버퍼가 돌아온 뒤 부른다.
+    /// Feeds the rest of the held ciphertext to the session, sends the replies and deferred sends, and arms a
+    /// receive if the conditions hold. Call it after `read` returns [`WouldBlock`](ErrorKind::WouldBlock), and,
+    /// for work deferred for lack of buffers ([`Progress::needs_buffers`]), after buffers come back.
     ///
     /// # Errors
     ///
-    /// 쥔 암호문이 TLS 오류를 일으키면 [`on_recv`](TlsStream::on_recv)와 같다.
+    /// If the held ciphertext causes a TLS error, the same as [`on_recv`](TlsStream::on_recv).
     pub fn resume<M>(&mut self, cx: &mut Context<'_, M>) -> io::Result<Progress> {
         let handshaking = self.session.is_handshaking();
         self.starved = false;
@@ -409,18 +433,19 @@ impl TlsStream {
         Ok(self.progress(cx, handshaking))
     }
 
-    /// 평문을 쓴다. 받은 만큼을 세션에 넣고 보내기를 해 본다. `Ok(n)`은 평문 `n`바이트를 받았다는 뜻이고, 그
-    /// 암호문이 다 나갔다는 뜻은 아니다.
+    /// Writes plaintext. Puts what it accepts into the session and tries to send. `Ok(n)` means `n` bytes of
+    /// plaintext were accepted, not that their ciphertext has all gone out.
     ///
     /// # Errors
     ///
-    /// - 핸드셰이크가 끝나기 전이면 [`NotConnected`](ErrorKind::NotConnected),
-    ///   [`close_write`](TlsStream::close_write)를 부른 뒤면 [`BrokenPipe`](ErrorKind::BrokenPipe)다.
-    /// - 적어 둔 보내기 오류가 있으면 그것을 돌려준다.
-    /// - 세션의 암호문이 한도에 차서 한 바이트도 받지 못하면 [`WouldBlock`](ErrorKind::WouldBlock)이다. 보내는
-    ///   중이므로 다음 [`on_sent`](TlsStream::on_sent) 뒤에 다시 쓴다.
-    /// - 보내는 중이 아닌데 남은 버퍼가 없으면 평문을 받지 않고 `ENOBUFS`(Windows에서는 `WSAENOBUFS`)를
-    ///   돌려준다. 버퍼가 돌아온 뒤 [`resume`](TlsStream::resume)을 부르고 다시 쓴다.
+    /// - [`NotConnected`](ErrorKind::NotConnected) before the handshake finishes, and
+    ///   [`BrokenPipe`](ErrorKind::BrokenPipe) after [`close_write`](TlsStream::close_write) was called.
+    /// - If a send error was recorded, returns it.
+    /// - If the session's ciphertext is at the limit and not a single byte can be accepted,
+    ///   [`WouldBlock`](ErrorKind::WouldBlock). A send is in progress, so write again after the next
+    ///   [`on_sent`](TlsStream::on_sent).
+    /// - If nothing is being sent and no buffers are left, accepts no plaintext and returns `ENOBUFS`
+    ///   (`WSAENOBUFS` on Windows). Call [`resume`](TlsStream::resume) after buffers come back, then write again.
     pub fn write<M>(&mut self, cx: &mut Context<'_, M>, buf: &[u8]) -> io::Result<usize> {
         self.established()?;
         self.send_failure()?;
@@ -433,7 +458,8 @@ impl TlsStream {
         if buf.is_empty() {
             return Ok(0);
         }
-        // 받은 평문을 보낼 버퍼가 있어야 받는다. 보내는 중이면 그 `Sent` 뒤에 보낸다.
+        // Plaintext is accepted only if there is a buffer to send it in. If a send is in progress, it is sent
+        // after that `Sent`.
         if self.out.is_none() && cx.free_buffers() == 0 {
             return Err(no_buffers());
         }
@@ -445,12 +471,12 @@ impl TlsStream {
         }
     }
 
-    /// 보낼 암호문도 보내는 중인 버퍼도 없으면 `Ok(())`다. 아니면 보내기를 해 보고
-    /// [`WouldBlock`](ErrorKind::WouldBlock)을 돌려준다. 핸드셰이크 중에도 부를 수 있다.
+    /// Returns `Ok(())` if there is neither ciphertext to send nor a buffer being sent. Otherwise tries to send
+    /// and returns [`WouldBlock`](ErrorKind::WouldBlock). It may be called during the handshake too.
     ///
     /// # Errors
     ///
-    /// 적어 둔 보내기 오류가 있으면 그것을 돌려준다. 버퍼가 없어 보내지 못했으면 `ENOBUFS`다
+    /// If a send error was recorded, returns it. If nothing could be sent for lack of buffers, `ENOBUFS`
     /// ([`write`](TlsStream::write)).
     pub fn flush<M>(&mut self, cx: &mut Context<'_, M>) -> io::Result<()> {
         self.send_failure()?;
@@ -463,15 +489,17 @@ impl TlsStream {
         }
     }
 
-    /// 보내기를 끝낸다. `close_notify`를 세션에 한 번만 넣고 보내기를 해 본다. 남은 암호문이 다 나간 뒤 쓰기
-    /// 닫기(TCP FIN)를 넣고, 그 결과가 [`on_done`](TlsStream::on_done)으로 온다. 여러 번 불러도
-    /// `close_notify`는 한 번만 나간다. 읽기는 그대로 할 수 있다.
+    /// Ends sending. Puts `close_notify` into the session only once and tries to send. After the remaining
+    /// ciphertext has all gone out, puts in the write shutdown (TCP FIN), and its result comes to
+    /// [`on_done`](TlsStream::on_done). Even if called several times, `close_notify` goes out only once. Reading
+    /// can continue as before.
     ///
     /// # Errors
     ///
-    /// 핸드셰이크가 끝나기 전이면 [`NotConnected`](ErrorKind::NotConnected)이고 아무 일도 하지 않는다. 적어 둔
-    /// 보내기 오류가 있으면 그것을 돌려준다. 버퍼가 없어 보내지 못했으면 `ENOBUFS`다. 그때도 `close_notify`는
-    /// 세션에 들어갔고, 버퍼가 돌아온 뒤의 [`resume`](TlsStream::resume)이 마저 보낸다.
+    /// Before the handshake finishes, returns [`NotConnected`](ErrorKind::NotConnected) and does nothing. If a
+    /// send error was recorded, returns it. If nothing could be sent for lack of buffers, `ENOBUFS`. Even then
+    /// `close_notify` is in the session, and the [`resume`](TlsStream::resume) after buffers come back sends the
+    /// rest.
     pub fn close_write<M>(&mut self, cx: &mut Context<'_, M>) -> io::Result<()> {
         self.established()?;
         self.send_failure()?;
@@ -485,51 +513,54 @@ impl TlsStream {
         }
     }
 
-    /// 스트림 토큰으로 넣고 아직 마지막 완료가 오지 않은 요청 수(받기, 보내기, 쓰기 닫기. 0~3).
+    /// The number of requests put in with the stream token whose last completion has not come yet (receive,
+    /// send, write shutdown; 0 to 3).
     pub fn in_flight(&self) -> usize {
         usize::from(self.receiving) + usize::from(self.out.is_some()) + usize::from(self.shutting)
     }
 
-    /// 핸드셰이크가 아직 끝나지 않았는가.
+    /// Whether the handshake has not finished yet.
     pub fn is_handshaking(&self) -> bool {
         self.session.is_handshaking()
     }
 
-    /// 세션이 복호화해 들고 있고 아직 [`read`](TlsStream::read)로 내주지 않은 평문의 바이트 수.
+    /// The number of plaintext bytes the session has decrypted and holds, not yet yielded by
+    /// [`read`](TlsStream::read).
     pub fn buffered_plaintext(&self) -> usize {
         self.plaintext
     }
 
-    /// 보낼 암호문을 세션이 얼마나 쌓아 둘지의 한도를 바이트로 정한다. 처음은
-    /// [`DEFAULT_BUFFER_LIMIT`](crate::tls::DEFAULT_BUFFER_LIMIT)이다. rustls는 한도를 평문 바이트로 세고,
-    /// 핸드셰이크 메시지와 경보는 한도와 상관없이 쌓인다.
+    /// Sets the limit, in bytes, on how much ciphertext to send the session queues. Initially
+    /// [`DEFAULT_BUFFER_LIMIT`](crate::tls::DEFAULT_BUFFER_LIMIT). rustls counts the limit in plaintext bytes,
+    /// and handshake messages and alerts are queued regardless of the limit.
     ///
     /// # Panics
     ///
-    /// `limit`이 0이면 패닉한다. 0이면 [`write`](TlsStream::write)가 평문을 영영 받지 못한다.
+    /// Panics if `limit` is 0. With 0, [`write`](TlsStream::write) could never accept plaintext.
     pub fn set_buffer_limit(&mut self, limit: usize) {
         assert!(limit > 0, "the buffer limit must be at least 1 byte");
         self.session.set_buffer_limit(Some(limit));
     }
 
-    /// TLS 세션. 핸드셰이크의 결과(프로토콜 버전, ALPN, 상대 인증서 등)를 여기서 읽는다.
+    /// The TLS session. Read the results of the handshake (protocol version, ALPN, peer certificates, and so on)
+    /// here.
     pub fn connection(&self) -> &Connection {
         &self.session
     }
 
-    /// 소켓 번호. 핸들러가 소켓을 닫거나 주소를 물을 때 쓴다. 이 소켓에 받기나 보내기를 직접 넣으면 TLS
-    /// 스트림이 깨진다.
+    /// The socket number. The handler uses it to close the socket or ask for addresses. Putting a receive or send
+    /// on this socket directly breaks the TLS stream.
     pub fn sock(&self) -> Sock {
         self.sock
     }
 
-    /// 스트림을 소켓 번호, 세션, 쥔 암호문 `Buf`로 나눈다. 쥔 `Buf`는 핸들러가 돌려준다
-    /// ([`TlsStream`]의 「끝내기」). 걸린 받기가 있으면 그 완료가 버퍼를 싣고 올 수 있으므로,
-    /// [`in_flight`](TlsStream::in_flight)가 0일 때 부른다.
+    /// Splits the stream into the socket number, the session, and the held ciphertext `Buf`. The handler returns
+    /// the held `Buf` ("Shutting down" in [`TlsStream`]). If a receive is pending, its completion may carry a
+    /// buffer, so call this when [`in_flight`](TlsStream::in_flight) is 0.
     ///
     /// # Panics
     ///
-    /// 보내는 중이면 패닉한다. 보내는 중인 `Buf`는 그 `Sent`가 와야 돌려줄 수 있다.
+    /// Panics while sending. A `Buf` being sent can be returned only after its `Sent` comes.
     pub fn into_parts(self) -> (Sock, Connection, Option<Buf>) {
         assert!(
             self.out.is_none(),
@@ -538,7 +569,7 @@ impl TlsStream {
         (self.sock, self.session, self.held)
     }
 
-    // 핸드셰이크가 끝났는지 본다.
+    // Checks whether the handshake has finished.
     fn established(&self) -> io::Result<()> {
         if self.session.is_handshaking() {
             return Err(io::Error::new(
@@ -549,7 +580,7 @@ impl TlsStream {
         Ok(())
     }
 
-    // 늦게 알릴 보내기 오류. 한 번 돌려준 뒤에는 BrokenPipe다.
+    // The send error to report late. After it is returned once, BrokenPipe.
     fn send_failure(&mut self) -> io::Result<()> {
         if let Some(error) = self.send_error.take() {
             return Err(error);
@@ -563,7 +594,8 @@ impl TlsStream {
         Ok(())
     }
 
-    // 받은 암호문을 다 넣을 때까지 세션에 넣고 처리한다. 평문 줄이 차면 남은 것을 쥔다.
+    // Feeds received ciphertext to the session and processes it until all of it is in. If the plaintext queue
+    // fills, holds the rest.
     fn feed<M>(&mut self, cx: &mut Context<'_, M>, mut buf: Buf) -> io::Result<()> {
         while !buf.is_empty() {
             let read = {
@@ -572,10 +604,11 @@ impl TlsStream {
                 self.session.read_tls(&mut rest)
             };
             match read {
-                // 상대의 close_notify를 받은 세션은 더 받지 않는다. 그 뒤에 남은 바이트는 rustls처럼 말없이 버린다
-                // (RFC 8446 6.1, rustls-0.23.46 `conn.rs` 949-958). 되풀이하면 헛도므로 여기서 멈춘다. rustls가
-                // `close_notify`와 한 번에 받은 바이트를 이미 버렸으면 여기에 오지 않고, `read_tls` 한 번이 받는
-                // 조각(4096바이트)의 경계 뒤에 바이트가 남았을 때 온다.
+                // A session that received the peer's close_notify takes no more. Bytes remaining after it are
+                // silently discarded, as rustls does (RFC 8446 6.1, rustls-0.23.46 `conn.rs` 949-958). Repeating
+                // would spin, so this stops here. If rustls already discarded the bytes it received together with
+                // `close_notify`, this is not reached; it is reached when bytes remain past the boundary of the
+                // piece (4096 bytes) one `read_tls` takes.
                 Ok(0) => {
                     self.recv_ended = true;
                     break;
@@ -585,20 +618,20 @@ impl TlsStream {
                     if let Err(error) = self.process() {
                         cx.release(buf);
                         self.recv_ended = true;
-                        // rustls가 넣어 둔 경보를 한 번 보내 본다. 연결은 이미 끝났다.
+                        // Makes one attempt to send the alert rustls queued. The connection is already over.
                         self.send(cx);
                         return Err(error);
                     }
                 }
-                // 받은 바이트의 Read는 오류를 내지 않으므로 Other는 rustls의 평문 줄이 찼다는 것뿐이다.
-                // 오류가 아니다. 남은 것을 쥐고 받기를 더 걸지 않는다.
+                // Read on the received bytes does not fail, so Other only means rustls's plaintext queue is full.
+                // It is not an error. Holds the rest and arms no further receive.
                 Err(error) if error.kind() == ErrorKind::Other => {
                     #[cfg(test)]
                     count(&TLS_HELD);
                     self.held = Some(buf);
                     return Ok(());
                 }
-                // 세션이 읽어 둘 수 있는 크기를 넘은 메시지다.
+                // A message larger than the session can buffer.
                 Err(error) => {
                     cx.release(buf);
                     self.recv_ended = true;
@@ -610,7 +643,8 @@ impl TlsStream {
         Ok(())
     }
 
-    // 넣은 암호문을 처리하고 세션이 든 평문의 양과 상대의 close_notify를 적는다.
+    // Processes the ciphertext fed in, and records the amount of plaintext the session holds and the peer's
+    // close_notify.
     fn process(&mut self) -> io::Result<()> {
         let state = self.session.process_new_packets().map_err(tls_error)?;
         self.plaintext = state.plaintext_bytes_to_read();
@@ -618,7 +652,7 @@ impl TlsStream {
         Ok(())
     }
 
-    // 미룬 보내기를 해 보고, 조건이 맞으면 받기를 걸고, 진행 상태를 만든다.
+    // Tries the deferred send, arms a receive if the conditions hold, and builds the progress.
     fn progress<M>(&mut self, cx: &mut Context<'_, M>, was_handshaking: bool) -> Progress {
         let needs_buffers = self.send(cx) | self.starved;
         self.arm(cx);
@@ -634,8 +668,8 @@ impl TlsStream {
         }
     }
 
-    // 보낼 암호문이 있고 보내는 중이 아니면 보낸다. close_write를 불렀고 남은 것이 없으면 쓰기 닫기를 넣는다.
-    // 버퍼가 없어 미뤘으면 참이다.
+    // Sends if there is ciphertext to send and nothing is being sent. If close_write was called and nothing
+    // remains, puts in the write shutdown. Returns true if it deferred for lack of buffers.
     fn send<M>(&mut self, cx: &mut Context<'_, M>) -> bool {
         if self.out.is_some() || self.send_failed {
             return false;
@@ -660,7 +694,8 @@ impl TlsStream {
         false
     }
 
-    // 쥔 암호문이 없고, 받기가 걸려 있지 않고, 세션이 더 받으려 하고, 받기의 끝을 보지 않았으면 받기를 건다.
+    // Arms a receive if no ciphertext is held, no receive is armed, the session wants to receive more, and the
+    // end of receiving has not been seen.
     fn arm<M>(&mut self, cx: &mut Context<'_, M>) {
         if self.held.is_none()
             && !self.receiving
@@ -678,12 +713,12 @@ impl TlsStream {
     }
 }
 
-// 버퍼가 모자라 끝난 받기의 오류인가.
+// Whether this is the error of a receive that ended for lack of buffers.
 fn is_no_buffers(error: &io::Error) -> bool {
     error.raw_os_error().is_some() && error.raw_os_error() == no_buffers().raw_os_error()
 }
 
-// TLS 오류를 io::Error에 싼다. rustls의 `complete_io`와 같은 종류(InvalidData)를 쓴다.
+// Wraps a TLS error in an io::Error. Uses the same kind as rustls's `complete_io` (InvalidData).
 fn tls_error(error: rustls::Error) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, error)
 }
@@ -703,7 +738,8 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(10);
     const TOKEN: u64 = 1;
-    // 끝난 뒤 한가한 동안을 포함해, 테스트 하나에서 루프가 깨도 되는 횟수의 상한. 헛도는 루프는 수천 번 깬다.
+    // The upper bound on loop wakeups allowed in one test, including the idle time after it finishes. A spinning
+    // loop wakes thousands of times.
     const WAKEUPS: usize = 20;
 
     type Versions = &'static [&'static SupportedProtocolVersion];
@@ -719,7 +755,8 @@ mod tests {
         ]
     }
 
-    // 테스트마다 새로 만든 자체 서명 인증서로 서버 설정과, 그 인증서만 믿는 클라이언트 설정.
+    // A server config with a self-signed certificate made fresh for each test, and a client config that trusts
+    // only that certificate.
     fn configs(versions: Versions) -> (Arc<ServerConfig>, Arc<ClientConfig>) {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let certificate: CertificateDer<'static> = certified.cert.der().clone();
@@ -740,21 +777,23 @@ mod tests {
 
     struct Job(Box<Work>);
 
-    // 받은 연결 하나에 TLS 서버 쪽을 얹고, 한 차례에 한 번만 읽어 평문을 모으는 핸들러.
+    // A handler that puts the TLS server side on one accepted connection and collects plaintext, reading only once
+    // per turn.
     struct Probe {
         config: Arc<ServerConfig>,
-        // 한 번에 읽는 평문의 상한.
+        // The upper bound on plaintext read at a time.
         chunk: usize,
-        // `read`가 `WouldBlock`이면 곧바로 `resume`하지 않고, 답 한 바이트를 보내 그 `Sent`가 온 뒤에 한다.
+        // When `read` gives `WouldBlock`, do not `resume` right away; send a one-byte reply and `resume` after its
+        // `Sent` comes.
         ack: bool,
         tls: Option<TlsStream>,
         got: Vec<u8>,
-        // `read`가 끝(`Ok(0)`)이나 오류로 끝났으면 그 결과.
+        // The result, if `read` ended with the end (`Ok(0)`) or an error.
         end: Option<io::Result<()>>,
-        // 답을 보내고 `resume`을 미뤘다. `Sent`가 오면 `acked`가 된다.
+        // A reply was sent and `resume` deferred. When `Sent` comes, this becomes `acked`.
         acking: bool,
         acked: bool,
-        // 다음 차례에 더 읽는다.
+        // Read more on the next turn.
         more: bool,
     }
 
@@ -766,7 +805,8 @@ mod tests {
             }
         }
 
-        // 한 번 읽는다. 읽었으면 다음 차례를 요청하고, `WouldBlock`이면 `resume`한다(또는 답을 보내고 미룬다).
+        // Reads once. If something was read, requests the next turn; on `WouldBlock`, calls `resume` (or sends a
+        // reply and defers it).
         fn pump(&mut self, cx: &mut Context<'_, Job>) {
             let Some(tls) = self.tls.as_mut() else { return };
             let mut buf = vec![0; self.chunk];
@@ -840,7 +880,7 @@ mod tests {
         }
     }
 
-    // `buffer`는 런타임 버퍼 하나의 바이트다.
+    // `buffer` is the size in bytes of one runtime buffer.
     fn start(config: Arc<ServerConfig>, chunk: usize, ack: bool, buffer: usize) -> Runtime<Job> {
         Builder::new()
             .threads(1)
@@ -871,7 +911,7 @@ mod tests {
         answer.recv_timeout(TIMEOUT).unwrap()
     }
 
-    // `done`이 참이 될 때까지 런타임 스레드에 묻는다.
+    // Asks the runtime thread until `done` is true.
     fn wait_for(runtime: &Runtime<Job>, done: fn(&Probe) -> bool) {
         let deadline = Instant::now() + TIMEOUT;
         while !call(runtime, move |probe, _cx| done(probe)) {
@@ -880,7 +920,7 @@ mod tests {
         }
     }
 
-    // 블로킹 TLS 클라이언트로 붙고 핸드셰이크를 끝낸다.
+    // Connects with a blocking TLS client and finishes the handshake.
     fn client(
         addr: std::net::SocketAddr,
         config: Arc<ClientConfig>,
@@ -900,9 +940,11 @@ mod tests {
         (0..len).map(|i| (i * 31 % 251) as u8).collect()
     }
 
-    // 평문, `close_notify`, TLS가 아닌 16바이트를 이은 바이트열과 그 평문. `close_notify` 레코드가 4096바이트(세션이
-    // `read_tls` 한 번에 받는 양)에서 끝나도록 평문의 길이를 맞춘다. 그래서 16바이트가 다음 `read_tls`로 남아
-    // `feed`의 `Ok(0)` 갈래를 탄다. 레코드 하나에 덧붙는 크기는 평문 길이와 상관없으므로 첫 레코드로 잰다.
+    // A byte string of plaintext, `close_notify`, and 16 non-TLS bytes joined together, plus that plaintext. The
+    // plaintext length is set so that the `close_notify` record ends at 4096 bytes (the amount the session takes
+    // in one `read_tls`). So the 16 bytes are left for the next `read_tls` and take the `Ok(0)` branch of `feed`.
+    // The overhead added to a record does not depend on the plaintext length, so it is measured on the first
+    // record.
     fn close_notify_then_junk(conn: &mut ClientConnection) -> (Vec<u8>, Vec<u8>) {
         const FIRST: usize = 1000;
         let mut plain = payload(FIRST);
@@ -912,7 +954,7 @@ mod tests {
             conn.write_tls(&mut wire).unwrap();
         }
         let overhead = wire.len() - FIRST;
-        // 둘째 레코드(평문 rest)와 close_notify 레코드(경보 2바이트)를 더해 4096이 되게 한다.
+        // Adds the second record (plaintext rest) and the close_notify record (a 2-byte alert) to make 4096.
         let rest = 4096 - wire.len() - overhead - (overhead + 2);
         let second = vec![b'p'; rest];
         conn.writer().write_all(&second).unwrap();
@@ -926,11 +968,15 @@ mod tests {
         (wire, plain)
     }
 
-    // 이 테스트가 잡는 결함: 쥔 암호문이 있는데 받기를 걸어 스트림 하나가 받기 쪽 버퍼를 둘 이상 쥠.
-    // 상대가 평문 200 KiB를 한 번에 보내고 핸들러는 차례마다 1 KiB만 읽으므로 평문 줄이 차서 암호문을 쥔다.
-    // `read`가 `WouldBlock`이면 답을 보내고 그 `Sent`가 온 뒤에 `resume`하므로, 평문이 비었고 암호문을 쥔 채로
-    // `on_sent`가 받기를 걸지 정하는 때가 생긴다.
-    // 버퍼 하나의 암호문이 rustls의 평문 줄(16 KiB)보다 커야 줄이 차므로 버퍼를 64 KiB로 띄운다.
+    // Defect this test catches: arming a receive while ciphertext is held, so that one stream holds two or more
+    // buffers on the receiving side.
+    // The peer sends 200 KiB of plaintext at once and the handler reads only 1 KiB per turn, so the plaintext
+    // queue fills and the stream holds ciphertext.
+    // On `WouldBlock` from `read`, the handler sends a reply and calls `resume` after its `Sent` comes, so there
+    // is a moment when `on_sent` decides whether to arm a receive while the plaintext is empty and ciphertext is
+    // held.
+    // The queue fills only if one buffer of ciphertext is larger than rustls's plaintext queue (16 KiB), so the
+    // runtime starts with 64 KiB buffers.
     #[test]
     fn a_held_buffer_blocks_the_next_receive() {
         const LEN: usize = 200 * 1024;
@@ -957,7 +1003,8 @@ mod tests {
                     counters.1,
                 )
             });
-            // 받기를 쥔 암호문 위에 걸면 그 뒤의 순서도 깨지므로, 그 횟수를 먼저 본다.
+            // Arming a receive over held ciphertext also breaks the order after it, so that count is checked
+            // first.
             assert_eq!(recv_while_held, 0, "a receive was armed over a held buffer");
             assert!(held > 0, "the plaintext line never filled");
             assert!(!end, "the connection ended");
@@ -969,9 +1016,10 @@ mod tests {
         }
     }
 
-    // 이 테스트가 잡는 결함: `close_notify` 뒤 바이트에서 `read_tls`의 `Ok(0)`을 되풀이하는 헛돌기, 그 앞의 평문을
-    // 잃음. 상대는 평문, `close_notify`, TLS가 아닌 16바이트를 한 번의 쓰기로 보낸다(`close_notify_then_junk`).
-    // 뒤의 바이트는 rustls처럼 말없이 버리므로 읽기는 `Ok(0)`으로 끝난다.
+    // Defects this test catches: spinning on bytes after `close_notify` by repeating `read_tls`'s `Ok(0)`, and
+    // losing the plaintext before it. The peer sends plaintext, `close_notify`, and 16 non-TLS bytes in one write
+    // (`close_notify_then_junk`). The trailing bytes are silently discarded as rustls does, so the read ends with
+    // `Ok(0)`.
     #[test]
     fn bytes_after_close_notify_end_the_read_once() {
         for versions in versions() {

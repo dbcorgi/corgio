@@ -1,7 +1,9 @@
-//! 런타임 버퍼 [`Buf`]와, 버퍼마다 지키는 상태 [`BufState`], 콜백 밖에서 쓰는 손잡이 [`Buffers`].
+//! The runtime buffer [`Buf`], the per-buffer state [`BufState`], and the handle [`Buffers`] used outside
+//! callbacks.
 //!
-//! 버퍼의 저장소는 길마다 다르다(poll 길은 `poll::pool`, io_uring 길은 `uring::pool`). 버퍼를 꺼냈는지, 보내는
-//! 중인지, 몇 개가 남았는지는 길과 상관없이 [`BufState`] 하나가 본다.
+//! Buffer storage differs by path (`poll::pool` on the poll path, `uring::pool` on the io_uring path). Whether a
+//! buffer is taken, whether it is sending, and how many are left are tracked by a single [`BufState`]
+//! regardless of the path.
 
 use crate::poll;
 use crate::shares::Group;
@@ -11,42 +13,43 @@ use std::io;
 use std::marker::PhantomData;
 use std::rc::Rc;
 
-/// 버퍼 하나의 기본 크기([`Builder::buffer_size`](crate::Builder::buffer_size)).
+/// The default size of one buffer ([`Builder::buffer_size`](crate::Builder::buffer_size)).
 pub(crate) const DEFAULT_BUFFER_SIZE: usize = 16 * 1024;
 
-/// 한 번에 읽는 바이트의 기본값([`Builder::read_size`](crate::Builder::read_size)).
+/// The default number of bytes read at once ([`Builder::read_size`](crate::Builder::read_size)).
 pub(crate) const DEFAULT_READ_SIZE: usize = 64 * 1024;
 
-/// 스레드 하나의 버퍼 메모리 기본값([`Builder::buffer_memory`](crate::Builder::buffer_memory)).
+/// The default buffer memory per thread ([`Builder::buffer_memory`](crate::Builder::buffer_memory)).
 pub(crate) const DEFAULT_BUFFER_MEMORY: usize = 128 * 1024 * 1024;
 
-/// 버퍼 하나 크기의 범위. 위 끝은 몫을 나누는 바퀴 하나의 바이트(`flows::R`)다. 버퍼 하나나 한 번의 읽기가
-/// 이보다 크면 바퀴의 몫을 나눌 단위가 없어진다.
+/// The range of the size of one buffer. The upper end is the bytes of one round in which shares are divided
+/// (`flows::R`). If one buffer or one read were larger, there would be no unit left to divide a round by share.
 pub(crate) const MIN_BUFFER_SIZE: usize = 16 * 1024;
 pub(crate) const MAX_BUFFER_SIZE: usize = crate::flows::R;
 
-/// 스레드 하나의 버퍼 수 범위. 위 끝은 버퍼 번호가 `u16`이라서다(io_uring 받기 묶음 항목의 버퍼 번호도 16비트,
-/// 커널 `struct io_uring_buf`의 `bid`). 그룹 묶음의 칸 수와는 상관없다.
+/// The range of the buffer count per thread. The upper end is because buffer numbers are `u16` (the buffer number
+/// in an io_uring receive buffer ring entry is 16 bits too, `bid` in the kernel's `struct io_uring_buf`). It has
+/// nothing to do with the number of entries in a group ring.
 const MIN_BUFFER_COUNT: usize = 64;
 const MAX_BUFFER_COUNT: usize = 1 << 16;
 
-/// 스레드 하나의 버퍼 크기와 수, 한 번에 읽는 바이트. 런타임을 띄울 때 검사해 정하고([`Sizes::new`]) 스레드가
-/// 도는 동안 바뀌지 않는다.
+/// The buffer size and count per thread, and the bytes read at once. They are validated and set when the runtime
+/// starts ([`Sizes::new`]) and do not change while the thread runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Sizes {
-    /// 버퍼 하나의 바이트. 받기 완료 하나가 많아야 이만큼을 싣는다.
+    /// The bytes of one buffer. One receive completion carries at most this much.
     pub(crate) buffer: usize,
-    /// 스레드 하나의 버퍼 수. 모자라면 받기가 `ENOBUFS`로 끝나고 [`Context::alloc`]이 `None`을 돌려줄 뿐,
-    /// 틀리지는 않는다.
+    /// The buffer count per thread. If it is too small, receives end with `ENOBUFS` and [`Context::alloc`]
+    /// returns `None`, but nothing goes wrong.
     ///
     /// [`Context::alloc`]: crate::Context::alloc
     pub(crate) count: usize,
-    /// poll 길에서 꽉 찬 읽기 다음에 한 번에 읽는 바이트(버퍼 `read / buffer`개).
+    /// The bytes read at once on the poll path after a full read (`read / buffer` buffers).
     pub(crate) read: usize,
 }
 
 impl Sizes {
-    /// 설정값을 검사한다. 규칙을 어기면 그 규칙을 적은 `InvalidInput`이다.
+    /// Validates the settings. A broken rule gives an `InvalidInput` stating that rule.
     pub(crate) fn new(buffer: usize, read: usize, memory: usize) -> io::Result<Sizes> {
         let invalid = |message: String| Err(io::Error::new(io::ErrorKind::InvalidInput, message));
         if !(MIN_BUFFER_SIZE..=MAX_BUFFER_SIZE).contains(&buffer) || !buffer.is_power_of_two() {
@@ -72,7 +75,7 @@ impl Sizes {
         })
     }
 
-    /// 버퍼 번호 `0..count`.
+    /// Buffer numbers `0..count`.
     pub(crate) fn bids(&self) -> impl DoubleEndedIterator<Item = u16> {
         (0..self.count).map(|bid| bid as u16)
     }
@@ -89,18 +92,20 @@ impl Default for Sizes {
     }
 }
 
-/// 런타임 버퍼 하나의 쓰는 범위 `[start, end)`.
+/// The used range `[start, end)` of one runtime buffer.
 ///
-/// 받기 완료가 받은 바이트를 담아 주거나([`Completion::Recv`]), [`Context::alloc`]이 빈 버퍼로 준다. 다 쓰면
-/// [`Context::release`]로 돌려준다. 값으로만 돌려주므로 두 번 돌려줄 수 없다. 돌려주지 않고 버리면 그 스레드의
-/// 버퍼가 그만큼 줄어든다.
+/// A receive completion hands it over holding the received bytes ([`Completion::Recv`]), or [`Context::alloc`]
+/// gives it as an empty buffer. When done with it, return it with [`Context::release`]. It is returned only by
+/// value, so it cannot be returned twice. Dropping it without returning it leaves the thread with that many fewer
+/// buffers.
 ///
-/// 복제할 수 없고 그 스레드 밖으로 보낼 수 없다(`!Send`, `!Sync`). 버퍼 번호는 그 스레드의 버퍼 묶음에서만
-/// 뜻이 있다.
+/// It cannot be cloned or sent outside its thread (`!Send`, `!Sync`). A buffer number means something only in
+/// that thread's buffer pool.
 ///
-/// io_uring 길에서 커널이 버퍼 하나를 여러 받기에 이어 쓰면(`IOU_PBUF_RING_INC`, Linux 6.12 이상) 받은 `Buf`는
-/// 그 버퍼의 한 조각이다. 조각의 빈 곳은 0바이트라 [`fill`](Buf::fill)로 더 채울 수 없다(뒤 조각을 덮는다).
-/// 같은 버퍼의 조각끼리는 빌림 규칙에서 같은 버퍼로 친다([`Buffers`]의 「빌림」).
+/// On the io_uring path, when the kernel uses one buffer for several consecutive receives (`IOU_PBUF_RING_INC`,
+/// Linux 6.12 or later), a received `Buf` is one piece of that buffer. A piece's empty space is 0 bytes, so it
+/// cannot be filled further with [`fill`](Buf::fill) (it would overwrite the following piece). Pieces of the same
+/// buffer count as the same buffer under the borrowing rules ([`Buffers`], "Borrowing").
 ///
 /// [`Completion::Recv`]: crate::Completion::Recv
 /// [`Context::alloc`]: crate::Context::alloc
@@ -110,9 +115,9 @@ pub struct Buf {
     pub(crate) bid: u16,
     pub(crate) start: u32,
     pub(crate) end: u32,
-    // 버퍼 하나의 크기(그 스레드의 `Sizes::buffer`).
+    // The size of one buffer (the thread's `Sizes::buffer`).
     cap: u32,
-    // 크기 0. `Buf`를 `!Send`·`!Sync`로 만든다.
+    // Size 0. Makes `Buf` `!Send` and `!Sync`.
     _thread: PhantomData<*const ()>,
 }
 
@@ -121,7 +126,7 @@ impl Buf {
         Buf::piece(bid, 0, end, cap)
     }
 
-    /// 버퍼 `bid`의 `[start, end)`. `cap`은 [`fill`](Buf::fill)이 채울 수 있는 끝이다.
+    /// `[start, end)` of buffer `bid`. `cap` is the end up to which [`fill`](Buf::fill) can fill.
     pub(crate) fn piece(bid: u16, start: usize, end: usize, cap: usize) -> Buf {
         Buf {
             bid,
@@ -132,37 +137,37 @@ impl Buf {
         }
     }
 
-    /// [`fill`](Buf::fill)이 채울 수 있는 끝.
+    /// The end up to which [`fill`](Buf::fill) can fill.
     pub(crate) fn cap(&self) -> usize {
         self.cap as usize
     }
 
-    /// 쓰는 범위의 바이트 수.
+    /// The number of bytes in the used range.
     pub fn len(&self) -> usize {
         (self.end - self.start) as usize
     }
 
-    /// 쓰는 범위가 비었는가.
+    /// Whether the used range is empty.
     pub fn is_empty(&self) -> bool {
         self.start == self.end
     }
 
-    /// 앞의 `n`바이트를 쓴 것으로 친다. 덜 보낸 보내기 뒤에 나머지를 보낼 때 쓴다.
+    /// Treats the first `n` bytes as consumed. Use it to send the rest after a partial send.
     ///
     /// # Panics
     ///
-    /// `n`이 [`len`](Buf::len)보다 크면 패닉한다.
+    /// Panics if `n` is greater than [`len`](Buf::len).
     pub fn advance(&mut self, n: usize) {
         assert!(n <= self.len(), "advance past the end of the buffer");
         self.start += n as u32;
     }
 
-    /// 버퍼 뒤쪽 빈 곳([`Context::spare`](crate::Context::spare))의 앞 `n`바이트를 쓰는 범위에
-    /// 넣는다. 빈 곳에 바이트를 쓴 뒤에 부른다.
+    /// Adds the first `n` bytes of the empty space at the back of the buffer
+    /// ([`Context::spare`](crate::Context::spare)) to the used range. Call it after writing bytes into that space.
     ///
     /// # Panics
     ///
-    /// `n`이 빈 곳보다 크면 패닉한다.
+    /// Panics if `n` is greater than the empty space.
     pub fn fill(&mut self, n: usize) {
         assert!(
             n <= (self.cap - self.end) as usize,
@@ -172,17 +177,18 @@ impl Buf {
     }
 }
 
-/// 버퍼마다의 상태: 호출자가 쥔 수(꺼낸 버퍼는 1, io_uring 길의 INC 조각은 조각마다 1), 보내는 중인 수.
+/// The per-buffer state: the count the caller holds (1 for a taken buffer, 1 per piece for INC pieces on the
+/// io_uring path) and the count sending.
 ///
-/// 보내기가 끝나기 전에 버퍼를 돌려주면 다른 받기가 그 버퍼에 써서 다른 연결의 바이트가 섞여 나갈 수 있다
-/// (io_uring 길). 그래서 운영 빌드에서도 [`give`](BufState::give)가 패닉한다.
+/// If a buffer is returned before its send ends, another receive can write into it and another connection's
+/// bytes can go out mixed in (the io_uring path). So [`give`](BufState::give) panics even in release builds.
 pub(crate) struct BufState {
     taken: Box<[u32]>,
     sending: Box<[u32]>,
 }
 
 impl BufState {
-    /// 버퍼 `count`개를 하나도 꺼내지 않은 상태.
+    /// The state of `count` buffers with none taken.
     pub(crate) fn new(count: usize) -> BufState {
         BufState {
             taken: vec![0; count].into_boxed_slice(),
@@ -190,21 +196,21 @@ impl BufState {
         }
     }
 
-    /// 남은 버퍼 하나를 호출자 몫으로 꺼낸다.
+    /// Takes one remaining buffer for the caller.
     pub(crate) fn take(&mut self, bid: u16) {
         let taken = &mut self.taken[bid as usize];
         assert!(*taken == 0, "buffer {bid} is already taken");
         *taken = 1;
     }
 
-    /// 받기 묶음의 버퍼 `bid`에서 조각 하나를 더 호출자 몫으로 넘긴다(io_uring 길의 INC).
+    /// Hands one more piece of buffer `bid` in the receive buffer ring to the caller (INC on the io_uring path).
     #[cfg(all(target_os = "linux", feature = "uring"))]
     pub(crate) fn take_piece(&mut self, bid: u16) {
         self.taken[bid as usize] += 1;
     }
 
-    /// 호출자 몫의 버퍼(조각)를 하나 돌려받는다. 그 버퍼에 쥔 것이 더 없으면 `true`다. 쥔 것이 모두 보내는
-    /// 중이면 패닉한다.
+    /// Takes back one buffer (piece) from the caller. `true` if nothing more of that buffer is held. Panics if
+    /// everything held is sending.
     pub(crate) fn give(&mut self, bid: u16) -> bool {
         let (taken, sending) = (self.taken[bid as usize], self.sending[bid as usize]);
         assert!(
@@ -216,19 +222,19 @@ impl BufState {
         taken == 1
     }
 
-    /// 호출자가 쥔 것이 있는가.
+    /// Whether the caller holds anything.
     #[cfg(all(target_os = "linux", feature = "uring"))]
     pub(crate) fn taken(&self, bid: u16) -> bool {
         self.taken[bid as usize] > 0
     }
 
-    /// 호출자 몫의 버퍼인지 본다.
+    /// Checks that the buffer is held by the caller.
     pub(crate) fn check(&self, bid: u16) {
         assert!(self.taken[bid as usize] > 0, "buffer {bid} is not taken");
     }
 
-    /// 보내기를 시작한다. 쥔 것보다 많이 보내면 패닉한다(완료 하나가 셈을 하나 줄이므로, 겹친 보내기가 있으면
-    /// 앞 완료 뒤에 돌려줄 수 있게 된다).
+    /// Starts a send. Panics if it sends more than is held (each completion lowers the count by one, so with
+    /// overlapping sends the buffer could be returned after the first completion).
     pub(crate) fn start_send(&mut self, bid: u16) {
         self.check(bid);
         let sending = &mut self.sending[bid as usize];
@@ -239,55 +245,57 @@ impl BufState {
         *sending += 1;
     }
 
-    /// 보내기가 끝났다. `Sent` 완료를 전하기 바로 앞에서 부른다.
+    /// The send has ended. Called right before delivering the `Sent` completion.
     pub(crate) fn end_send(&mut self, bid: u16) {
         self.sending[bid as usize] -= 1;
     }
 }
 
-/// 받기 버퍼 지표: 그룹 하나 또는 스레드 전체의 받기 버퍼 수, 한도, 미뤄진 받기 수.
-/// [`Context::buffer_stats`](crate::Context::buffer_stats)와
-/// [`Context::buffer_stats_total`](crate::Context::buffer_stats_total)이 준다.
+/// Receive buffer metrics: the receive buffer count, limit, and deferred receive count of one group or the whole
+/// thread. Given by [`Context::buffer_stats`](crate::Context::buffer_stats) and
+/// [`Context::buffer_stats_total`](crate::Context::buffer_stats_total).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferStats {
-    /// 받기로 넘겨 아직 돌려받지 않은 버퍼 수. io_uring 길은 그룹 받기 묶음에 넣어 둔(커널이 곧 받기에 쓸)
-    /// 버퍼도 센다. 보낼 버퍼([`Context::alloc`](crate::Context::alloc))는 세지 않는다.
+    /// The number of buffers handed over by receives and not yet returned. The io_uring path also counts buffers
+    /// put into the group's receive buffer ring (which the kernel will soon use for receiving). Buffers for
+    /// sending ([`Context::alloc`](crate::Context::alloc)) are not counted.
     pub held: usize,
-    /// `held`의 한도. 스레드 전체는 스레드의 버퍼 수다.
+    /// The limit on `held`. For the whole thread it is the thread's buffer count.
     pub limit: usize,
-    /// 받기가 버퍼 때문에 미뤄진 횟수: 그룹 한도에 걸려 읽지(채우지) 못했거나, 공용 풀이 바닥나 받기가
-    /// `ENOBUFS`로 끝났다. 몫을 나누느라 다음 바퀴로 밀린 것은 세지 않는다.
+    /// The number of times a receive was deferred for lack of buffers: it could not read (fill) because the group
+    /// was at the limit, or the shared pool ran out and the receive ended with `ENOBUFS`. Receives pushed to the
+    /// next round by share division are not counted.
     pub deferred: u64,
 }
 
-// 그룹 자리 하나의 받기 버퍼 셈. `group`이 그 자리를 지금 쓰는 그룹이다.
+// The receive buffer count of one group slot. `group` is the group currently using the slot.
 #[derive(Clone, Copy)]
 struct Count {
     group: Group,
     held: usize,
     deferred: u64,
-    // 한도에 걸린 받기가 있다. 버퍼가 돌아오면 `returned`에 넣는다.
+    // A receive is at the limit. When a buffer comes back, the group is put into `returned`.
     blocked: bool,
 }
 
-/// 그룹마다의 받기 버퍼 장부: 받기로 넘긴 버퍼마다 그 그룹(자리와 세대), 그룹마다 쥔 수와 미뤄진 수. 두 길의
-/// 풀이 함께 쓴다.
+/// The per-group receive buffer accounting: for each buffer handed over by a receive, its group (slot and
+/// generation), and per group the held count and the deferred count. The pools of both paths share it.
 ///
-/// 버퍼의 주인을 세대까지 적으므로, 그룹을 없애고 같은 자리에 새 그룹을 만든 뒤 옛 그룹의 버퍼가 돌아와도 새
-/// 그룹의 쥔 수는 줄지 않는다.
+/// A buffer's owner is recorded down to the generation, so if a group is removed and a new group is created in the
+/// same slot, a buffer of the old group coming back does not lower the new group's held count.
 pub(crate) struct GroupBufs {
-    // 버퍼마다 받기로 넘어간 그룹.
+    // For each buffer, the group it was handed to by a receive.
     owner: Box<[Option<Group>]>,
-    // 그룹 자리 번호마다의 셈.
+    // The count for each group slot number.
     counts: Vec<Option<Count>>,
-    // 받기로 넘겨 돌려받지 않은 버퍼의 합.
+    // The total of buffers handed over by receives and not returned.
     held: usize,
-    // 미뤄진 받기의 합(없어진 그룹의 것도 든다).
+    // The total of deferred receives (including those of removed groups).
     deferred: u64,
-    // 한도에 걸린 받기가 있었고 그 뒤 버퍼가 돌아온 그룹.
+    // Groups that had a receive at the limit and then got a buffer back.
     returned: Vec<Group>,
-    // 한도에 걸린 받기가 있는(`Count::blocked`) 그룹 수. 0이면 그룹 자리를 훑지 않는다.
+    // The number of groups with a receive at the limit (`Count::blocked`). If 0, group slots are not scanned.
     blocked: usize,
 }
 
@@ -303,7 +311,7 @@ impl GroupBufs {
         }
     }
 
-    // 그룹의 셈. 그 자리를 옛 그룹이 쓰던 것이면 새로 시작한다.
+    // The group's count. If an old group was using the slot, it starts over.
     fn count_mut(&mut self, group: Group) -> &mut Count {
         let slot = group.slot();
         if self.counts.len() <= slot {
@@ -337,7 +345,7 @@ impl GroupBufs {
             .filter(|count| count.group == group)
     }
 
-    /// 버퍼 `bid`를 받기로 그룹 `group`에 넘겼다.
+    /// Buffer `bid` was handed to group `group` by a receive.
     pub(crate) fn received(&mut self, bid: u16, group: Group) {
         debug_assert!(self.owner[bid as usize].is_none());
         self.owner[bid as usize] = Some(group);
@@ -345,7 +353,8 @@ impl GroupBufs {
         self.held += 1;
     }
 
-    /// 버퍼 `bid`가 돌아왔다. 받기로 넘긴 버퍼면 그 그룹의 쥔 수를 줄인다(그 그룹이 이미 없어졌으면 건너뛴다).
+    /// Buffer `bid` came back. If it was handed over by a receive, lowers that group's held count (skipped if the
+    /// group is already removed).
     pub(crate) fn released(&mut self, bid: u16) {
         let Some(group) = self.owner[bid as usize].take() else {
             return;
@@ -364,21 +373,23 @@ impl GroupBufs {
         }
     }
 
-    /// 그룹의 받기가 버퍼 때문에 미뤄졌다(그룹 한도 또는 공용 풀 바닥). 받기가 처음 미뤄질 때만 부른다.
+    /// The group's receive was deferred for lack of buffers (the group limit or an empty shared pool). Call it
+    /// only when a receive is first deferred.
     pub(crate) fn defer(&mut self, group: Group) {
         self.count_mut(group).deferred += 1;
         self.deferred += 1;
     }
 
-    /// 그룹의 받기가 그룹 한도에 걸려 기다린다. 그 그룹의 버퍼가 돌아오거나 한도가 올라가면 `returned`에 든다.
+    /// The group's receive waits at the group limit. When the group's buffers come back or the limit rises, the
+    /// group goes into `returned`.
     pub(crate) fn block(&mut self, group: Group) {
         if !std::mem::replace(&mut self.count_mut(group).blocked, true) {
             self.blocked += 1;
         }
     }
 
-    /// 한도가 올라갔다(받기가 있는 그룹들의 몫 합이 줄었다). 한도에 걸려 기다리는 그룹을 모두 `returned`에 넣어
-    /// 다시 보게 한다.
+    /// The limit rose (the sum of shares of groups with receives dropped). Puts every group waiting at the limit
+    /// into `returned` so it is looked at again.
     pub(crate) fn wake_blocked(&mut self) {
         if self.blocked == 0 {
             return;
@@ -391,55 +402,56 @@ impl GroupBufs {
         self.blocked = 0;
     }
 
-    /// 한도에 걸려 기다리는 그룹이 있는가.
+    /// Whether any group is waiting at the limit.
     pub(crate) fn any_blocked(&self) -> bool {
         self.blocked > 0
     }
 
-    /// 그룹이 받기로 쥔 버퍼 수.
+    /// The number of buffers the group holds for receiving.
     pub(crate) fn held(&self, group: Group) -> usize {
         self.count(group).map_or(0, |count| count.held)
     }
 
-    /// 그룹이 미뤄진 받기 수.
+    /// The number of the group's deferred receives.
     pub(crate) fn deferred(&self, group: Group) -> u64 {
         self.count(group).map_or(0, |count| count.deferred)
     }
 
-    /// 받기로 넘겨 돌려받지 않은 버퍼의 합과 미뤄진 받기의 합.
+    /// The total of buffers handed over by receives and not returned, and the total of deferred receives.
     pub(crate) fn totals(&self) -> (usize, u64) {
         (self.held, self.deferred)
     }
 
-    /// 한도에 걸린 뒤 버퍼가 돌아온 그룹을 꺼내 `into` 뒤에 붙인다.
+    /// Takes the groups that got buffers back after being at the limit and appends them to `into`.
     pub(crate) fn take_returned(&mut self, into: &mut Vec<Group>) {
         into.append(&mut self.returned);
     }
 
-    /// 한도에 걸린 뒤 버퍼가 돌아온 그룹이 있는가. 있으면 루프는 기다리지 않고 다음 바퀴에 그 그룹의 받기를
-    /// 잇는다.
+    /// Whether any group got buffers back after being at the limit. If so, the loop does not wait and continues
+    /// that group's receives in the next round.
     pub(crate) fn has_returned(&self) -> bool {
         !self.returned.is_empty()
     }
 
-    /// 받기로 넘긴 버퍼의 그룹(io_uring 길의 시험 빌드).
+    /// The group of a buffer handed over by a receive (test builds on the io_uring path).
     #[cfg(all(test, target_os = "linux", feature = "uring"))]
     pub(crate) fn owner(&self, bid: u16) -> Option<Group> {
         self.owner[bid as usize]
     }
 }
 
-/// 이 스레드의 버퍼를 핸들러 콜백 밖에서 다루는 손잡이. [`Context::buffers`]가 준다.
+/// A handle for working with this thread's buffers outside handler callbacks. Given by [`Context::buffers`].
 ///
-/// [`Context`]를 쥘 수 없는 곳에서 버퍼를 꺼내고, 읽고, 쓰고, 돌려준다. 복제하면 같은
-/// 버퍼 묶음을 가리킨다. 그 스레드 밖으로 보낼 수 없다(`!Send`).
+/// It takes, reads, writes, and returns buffers where a [`Context`] is not available. A clone points to the same
+/// buffer pool. It cannot be sent outside its thread (`!Send`).
 ///
-/// # 빌림
+/// # Borrowing
 ///
-/// [`bytes`](Buffers::bytes)와 [`spare`](Buffers::spare)는 버퍼 자리마다 따로 빌린다. 서로 다른 두 버퍼는
-/// 함께 빌릴 수 있다(받은 버퍼의 `bytes`를 쥔 채 새 버퍼의 `spare`에 복사하는 것). **같은 버퍼**를
-/// `spare`로 빌린 채 다시 빌리거나, `bytes`로 빌린 채 `spare`로 빌리면 패닉한다. 빌림을 쥔 채 그 버퍼를
-/// 돌려주면([`release`](Buffers::release)) 패닉한다.
+/// [`bytes`](Buffers::bytes) and [`spare`](Buffers::spare) borrow each buffer slot separately. Two different
+/// buffers can be borrowed at the same time (holding a received buffer's `bytes` while copying into a new
+/// buffer's `spare`). Borrowing **the same buffer** again while it is borrowed with `spare`, or borrowing it with
+/// `spare` while it is borrowed with `bytes`, panics. Returning a buffer ([`release`](Buffers::release)) while
+/// holding a borrow of it panics.
 ///
 /// [`Context::buffers`]: crate::Context::buffers
 /// [`Context`]: crate::Context
@@ -448,17 +460,17 @@ pub struct Buffers {
     pub(crate) store: Store,
 }
 
-/// 길마다 다른 버퍼 저장소.
+/// The buffer storage, which differs by path.
 #[derive(Clone)]
 pub(crate) enum Store {
-    /// poll 길: 버퍼마다 `Box<[u8]>`.
+    /// The poll path: a `Box<[u8]>` per buffer.
     Poll(Rc<poll::pool::Pool>),
-    /// io_uring 길: 공용 버퍼 풀. 그룹마다의 받기 묶음이 이 풀의 버퍼를 돌려 쓴다.
+    /// The io_uring path: the shared buffer pool. Each group's receive buffer ring reuses this pool's buffers.
     #[cfg(all(target_os = "linux", feature = "uring"))]
     Uring(Rc<crate::uring::pool::Pool>),
 }
 
-// 저장소의 같은 이름 메서드를 부른다. 두 저장소의 메서드는 이름과 모양이 같다.
+// Calls the method of the same name on the storage. Both storages' methods have the same names and signatures.
 macro_rules! on_store {
     ($store:expr, $pool:ident => $body:expr) => {
         match $store {
@@ -470,37 +482,40 @@ macro_rules! on_store {
 }
 
 impl Buffers {
-    /// 보낼 바이트를 담을 빈 버퍼를 꺼낸다. 남은 버퍼가 없으면 `None`이다. 그때는 다음 완료를 받은 뒤(대개
-    /// `Sent`나, 받은 버퍼를 돌려준 뒤) 다시 해 본다.
+    /// Takes an empty buffer to hold bytes to send. `None` if no buffers are left. In that case, retry after the
+    /// next completion arrives (usually `Sent`, or after returning a received buffer).
     pub fn alloc(&self) -> Option<Buf> {
         on_store!(&self.store, pool => pool.take().map(|bid| Buf::new(bid, 0, pool.sizes().buffer)))
     }
 
-    /// 버퍼의 쓰는 범위. 같은 버퍼를 [`spare`](Buffers::spare)로 빌리고 있으면 패닉한다([빌림](Buffers#빌림)).
+    /// The buffer's used range. Panics if the same buffer is borrowed with [`spare`](Buffers::spare)
+    /// ([Borrowing](Buffers#borrowing)).
     pub fn bytes(&self, buf: &Buf) -> Ref<'_, [u8]> {
         on_store!(&self.store, pool => pool.bytes(buf))
     }
 
-    /// 버퍼 뒤쪽 빈 곳(쓰는 범위의 끝부터 버퍼 끝까지). 여기에 바이트를 쓰고 [`Buf::fill`]로 쓰는 범위에
-    /// 넣는다. 같은 버퍼를 이미 빌리고 있으면 패닉한다([빌림](Buffers#빌림)).
+    /// The empty space at the back of the buffer (from the end of the used range to the end of the buffer). Write
+    /// bytes here and add them to the used range with [`Buf::fill`]. Panics if the same buffer is already borrowed
+    /// ([Borrowing](Buffers#borrowing)).
     pub fn spare(&self, buf: &mut Buf) -> RefMut<'_, [u8]> {
         on_store!(&self.store, pool => pool.spare(buf))
     }
 
-    /// 버퍼를 돌려준다.
+    /// Returns the buffer.
     ///
     /// # Panics
     ///
-    /// 그 버퍼가 보내는 중이면(그 보내기의 `Sent` 완료를 받기 전이면) 패닉한다. 그 버퍼의 빌림
-    /// ([`bytes`](Buffers::bytes), [`spare`](Buffers::spare))이 살아 있어도 패닉한다([빌림](Buffers#빌림)).
+    /// Panics if the buffer is sending (before that send's `Sent` completion has arrived). Also panics if a borrow
+    /// of the buffer ([`bytes`](Buffers::bytes), [`spare`](Buffers::spare)) is alive
+    /// ([Borrowing](Buffers#borrowing)).
     pub fn release(&self, buf: Buf) {
         on_store!(&self.store, pool => pool.give(buf.bid));
     }
 
-    /// 공용 풀의 빈 버퍼 수. 받기와 [`alloc`](Buffers::alloc)이 이 풀을 함께 쓴다. 0이면 받기가 `ENOBUFS`로
-    /// 끝날 수 있다.
+    /// The number of free buffers in the shared pool. Receives and [`alloc`](Buffers::alloc) share this pool. If
+    /// it is 0, a receive can end with `ENOBUFS`.
     ///
-    /// io_uring 길은 그룹 묶음에 넣어 둔(커널이 곧 받기에 쓸) 버퍼를 빼고 센다.
+    /// The io_uring path leaves out buffers put into group rings (which the kernel will soon use for receiving).
     pub fn free(&self) -> usize {
         on_store!(&self.store, pool => pool.free())
     }
