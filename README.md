@@ -649,6 +649,7 @@ cargo run --release -p corgio-examples --example redis_relay -- \
 - `-cpus LIST` / `-auto fill|interleave`: Pins thread i to the ith CPU of `LIST`, or to CPUs chosen from the machine's NUMA layout (`Placement::Auto`).
 - `-balance fewest`: Hands connections to the thread with the fewest sockets (both client side and target side). The default is round-robin.
 - `-io auto|uring|poll`: The runtime's I/O path (`corgio::Io`). Default `auto`. The io_uring path needs `--features uring` (for example `cargo run --release -p corgio-examples --features uring --example redis_relay -- ... -io uring`). The startup line prints the path chosen as `io=`.
+- `-buffer-size BYTES` / `-buffer-memory BYTES`: `Builder::buffer_size` and `Builder::buffer_memory` (bytes of one buffer, and bytes of buffer memory per thread). Without them the runtime's defaults apply.
 
 With TLS enabled, `-connect-timeout-ms` covers not only the TCP connection to the target but also until the TLS handshakes on both sides complete. Connections not fully established within it are closed.
 

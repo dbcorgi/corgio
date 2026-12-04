@@ -5,7 +5,11 @@
 //! redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats]
 //!             [-tls-cert FILE -tls-key FILE] [-backend-tls -backend-ca FILE [-backend-name NAME]]
 //!             [-cpus LIST | -auto fill|interleave] [-balance fewest] [-io auto|uring|poll]
+//!             [-buffer-size BYTES] [-buffer-memory BYTES]
 //! ```
+//!
+//! `-buffer-size`와 `-buffer-memory`는 `corgio::Builder`의 같은 이름 설정이다(버퍼 하나의 크기, 스레드마다 쓰는
+//! 버퍼 메모리). 주지 않으면 런타임의 기본값이다.
 //!
 //! `-io`는 런타임의 길(`corgio::Io`)이다. 기본값 `auto`는 `uring` 기능으로 빌드했고 Linux에서 io_uring을 쓸 수
 //! 있으면 io_uring 길, 아니면 poll 길이다. `uring`은 io_uring 길을 강제하고 쓸 수 없으면 시작하지 않는다. 고른
@@ -976,6 +980,9 @@ struct Args {
     placement: Placement,
     balance: Balance,
     io: Io,
+    // `Builder::buffer_size`, `Builder::buffer_memory`. 없으면 런타임의 기본값이다.
+    buffer_size: Option<usize>,
+    buffer_memory: Option<usize>,
 }
 
 fn usage() -> ! {
@@ -983,7 +990,8 @@ fn usage() -> ! {
         "usage: redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N \
          [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats] \
          [-tls-cert FILE -tls-key FILE] [-backend-tls -backend-ca FILE [-backend-name NAME]] \
-         [-cpus LIST | -auto fill|interleave] [-balance fewest] [-io auto|uring|poll]\n\
+         [-cpus LIST | -auto fill|interleave] [-balance fewest] [-io auto|uring|poll] \
+         [-buffer-size BYTES] [-buffer-memory BYTES]\n\
          SHARE: share of the pair's group on every thread, 1..={MAX_SHARE} (default {DEFAULT_SHARE})\n\
          -stats: every second, per -pair in the order given, handler_ms = time the handler spent on \
          that pair's connections summed over all threads, handler_pct = its part of the total, \
@@ -994,7 +1002,9 @@ fn usage() -> ! {
          -balance fewest: hand each accepted connection to the thread with the fewest sockets \
          (default: threads in turn; the io_uring path ignores it)\n\
          -io: the runtime's I/O path; auto (default) takes io_uring when built with the uring feature \
-         on Linux and available, else poll; uring fails to start without io_uring"
+         on Linux and available, else poll; uring fails to start without io_uring\n\
+         -buffer-size: bytes of one buffer, a power of two (default: the runtime's)\n\
+         -buffer-memory: bytes of buffer memory per thread (default: the runtime's)"
     );
     std::process::exit(2)
 }
@@ -1048,6 +1058,7 @@ fn parse() -> Args {
     let mut placement = Placement::Unpinned;
     let mut balance = Balance::RoundRobin;
     let mut io = Io::Auto;
+    let (mut buffer_size, mut buffer_memory) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1079,6 +1090,8 @@ fn parse() -> Args {
                     _ => usage(),
                 }
             }
+            "-buffer-size" => buffer_size = Some(number(args.next()) as usize),
+            "-buffer-memory" => buffer_memory = Some(number(args.next()) as usize),
             _ => usage(),
         }
     }
@@ -1106,6 +1119,8 @@ fn parse() -> Args {
             placement,
             balance,
             io,
+            buffer_size,
+            buffer_memory,
         },
         _ => usage(),
     }
@@ -1224,6 +1239,12 @@ fn main() -> io::Result<()> {
         .placement(args.placement.clone())
         .balance(args.balance)
         .io(args.io);
+    if let Some(bytes) = args.buffer_size {
+        builder = builder.buffer_size(bytes);
+    }
+    if let Some(bytes) = args.buffer_memory {
+        builder = builder.buffer_memory(bytes);
+    }
     let mut targets = Vec::with_capacity(args.pairs.len());
     for (listen, target, share) in &args.pairs {
         builder = builder.listen(resolve(listen)?);
