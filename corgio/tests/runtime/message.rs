@@ -1,8 +1,8 @@
 //! 메시지: 런타임 밖에서 스레드로, 스레드에서 다른 스레드로. 옛 준비 방식 테스트(`tests/message.rs`)에서
 //! 옮겼다. 소켓을 실어 넘기는 길은 `runtime`의 `a_detached_socket_is_attached_on_another_thread`가 본다.
 
-use crate::common::TIMEOUT;
-use corgio::{Builder, Completion, Context, Handler, SendError, Sock};
+use crate::common::{builder, TIMEOUT};
+use corgio::{Completion, Context, Handler, SendError, Sock};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -32,7 +32,7 @@ impl Handler for Hop {
 #[test]
 fn messages_arrive_exactly_once() {
     let (seen, reports) = mpsc::channel();
-    let runtime = Builder::new()
+    let runtime = builder()
         .threads(THREADS)
         .start(move |_cx| Hop { seen: seen.clone() })
         .unwrap();
@@ -69,7 +69,7 @@ fn messages_arrive_exactly_once() {
 #[test]
 fn sending_to_a_stopped_runtime_returns_the_message() {
     let (seen, _reports) = mpsc::channel();
-    let runtime = Builder::new()
+    let runtime = builder()
         .threads(1)
         .start(move |_cx| Hop { seen: seen.clone() })
         .unwrap();
@@ -104,7 +104,7 @@ impl Handler for Record {
 #[test]
 fn burst_larger_than_one_inbox_batch_arrives_in_order() {
     let (seen, reports) = mpsc::channel();
-    let runtime = Builder::new()
+    let runtime = builder()
         .threads(1)
         .start(move |_cx| Record { seen: seen.clone() })
         .unwrap();

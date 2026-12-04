@@ -12,7 +12,7 @@ use corgio::tls::rustls::{
 };
 use corgio::tls::{Progress, StartError, TlsStream};
 use corgio::{Buf, Completion, Context, Handler, Sock};
-use corgio::{Builder, Runtime};
+use corgio::{Builder, Io, Runtime};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use socket2::{Domain, SockRef, Socket, Type};
 use std::collections::HashMap;
@@ -25,6 +25,29 @@ use std::time::{Duration, Instant};
 
 /// 상대가 답하지 않을 때 테스트가 멈춰 서지 않고 실패하게 하는 제한 시간.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 테스트가 고른 길로 설정한 [`Builder`]. 길은 `CORGIO_TEST_IO`(`poll`, `uring`, `auto`, 없으면 `auto`)로
+/// 고른다. `tests/runtime/common`의 같은 이름 함수와 같다.
+pub fn builder() -> Builder {
+    let io = match std::env::var("CORGIO_TEST_IO").as_deref() {
+        Err(_) | Ok("auto") => Io::Auto,
+        Ok("poll") => Io::Poll,
+        Ok("uring") => Io::Uring,
+        Ok(other) => panic!("CORGIO_TEST_IO must be poll, uring or auto, not {other:?}"),
+    };
+    Builder::new().io(io)
+}
+
+/// 런타임이 테스트가 요구한 길로 도는지 단언한다(`CORGIO_TEST_REQUIRE_URING=1`이면 io_uring 길,
+/// `CORGIO_TEST_IO=poll`이면 poll 길).
+pub fn check_io<M>(runtime: &Runtime<M>) {
+    if std::env::var("CORGIO_TEST_REQUIRE_URING").as_deref() == Ok("1") {
+        assert_eq!(runtime.io(), Io::Uring, "CORGIO_TEST_REQUIRE_URING=1");
+    }
+    if std::env::var("CORGIO_TEST_IO").as_deref() == Ok("poll") {
+        assert_eq!(runtime.io(), Io::Poll, "CORGIO_TEST_IO=poll");
+    }
+}
 
 /// 블로킹 상대 소켓의 받는 버퍼 크기. 줄여 두어야 루프백에서도 런타임의 보내기가 덜 보내고 끝난다.
 pub const SOCKET_BUFFER: usize = 4096;
@@ -453,7 +476,18 @@ pub struct Server(Option<Runtime<Job>>);
 impl Server {
     /// 받은 연결을 `server`대로 다루는 런타임을 띄운다.
     pub fn start(server: Option<(Arc<ServerConfig>, Policy)>) -> Server {
-        let runtime = Builder::new()
+        let started = Server::launch(builder(), server);
+        check_io(started.runtime());
+        started
+    }
+
+    /// poll 길로 띄운다. 길에 따라 달라지는 것에 기대는 poll 전용 테스트가 쓴다.
+    pub fn start_poll(server: Option<(Arc<ServerConfig>, Policy)>) -> Server {
+        Server::launch(Builder::new().io(Io::Poll), server)
+    }
+
+    fn launch(builder: Builder, server: Option<(Arc<ServerConfig>, Policy)>) -> Server {
+        let runtime = builder
             .threads(1)
             .listen("127.0.0.1:0".parse().unwrap())
             .start(move |_cx| Host {

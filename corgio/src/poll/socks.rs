@@ -21,11 +21,19 @@
 //!
 //! 소켓마다 그룹이 하나 있고(처음에는 기본 그룹), 받기가 걸린 동안 그 소켓은 그룹의 흐름 하나다
 //! (`flows`). 받기를 끄는 곳은 [`Entry::take_recv`] 하나뿐이고, 흐름은 거기서만 뺀다. 흐름 있는
-//! 그룹이 하나 이하이면 읽을 줄의 소켓마다 버퍼 하나씩 읽고, 둘 이상이면 읽을 줄을 그룹 큐에 넣어 몫대로
+//! 그룹이 하나 이하이면 읽을 줄의 소켓마다 한 번씩 읽고, 둘 이상이면 읽을 줄을 그룹 큐에 넣어 몫대로
 //! 꺼내 읽는다([`Socks::read_round`]).
+//!
+//! 한 번 읽기는 버퍼 하나다. 다만 소켓의 직전 읽기가 꺼낸 버퍼를 꽉 채웠으면 다음 읽기는 버퍼
+//! `Sizes::read / Sizes::buffer`개를 `readv` 한 번으로 채운다([`Socks::read_one`]). 받은 버퍼마다 받기 완료를
+//! 차례대로 낸다.
+//!
+//! 그룹마다 받기로 함께 쥘 수 있는 버퍼 수에 한도가 있다(`Flows::limit`). 한도에 이른 그룹의 소켓은 읽지 않고
+//! 그 그룹의 기다리는 줄(`waiting`)에 둔다. 받기는 끝나지 않는다. 그 그룹의 버퍼가 돌아오면 다음 바퀴 처음에 그
+//! 줄을 읽을 줄 앞에 붙인다.
 
-use crate::buf::{Buf, BUF_SIZE};
-use crate::flows::{Flows, G};
+use crate::buf::{Buf, BufferStats, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE};
+use crate::flows::Flows;
 use crate::handler::Completion;
 use crate::poll::pool::Pool;
 use crate::shares::Group;
@@ -34,10 +42,14 @@ use crate::sock::{canceled, no_buffers, not_found, Sock};
 use mio::event::Event;
 use mio::net::TcpStream;
 use mio::{Interest, Registry};
+use std::cell::RefMut;
 use std::collections::VecDeque;
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, IoSliceMut, Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::rc::Rc;
+
+// 한 번 읽기에 채우는 버퍼 수의 상한: 한 번에 읽는 바이트의 상한을 버퍼 크기의 하한으로 나눈 수(`buf::Sizes`).
+const MAX_READ_BUFS: usize = MAX_BUFFER_SIZE / MIN_BUFFER_SIZE;
 
 /// 핸들러에 전할 완료 하나.
 pub(crate) struct Finished {
@@ -73,6 +85,13 @@ struct Entry {
     read_closed: bool,
     // 읽을 소켓 줄(`reads`)이나 그룹 큐에 들어 있다. 둘 가운데 한 곳에 한 번만 든다.
     queued: bool,
+    // 그룹 한도에 걸려 그 그룹의 기다리는 줄(`Socks::waiting`)에 있다. 받기가 끝나면 끈다(줄에 남은 번호는
+    // 꺼낼 때 건너뛴다).
+    waiting: bool,
+    // 한도에 걸렸다가 다시 보려고 꺼냈다. 또 걸려도 `deferred`를 다시 세지 않는다. 읽으면 끈다.
+    woken: bool,
+    // 직전 읽기가 꺼낸 버퍼를 꽉 채웠다. 다음 읽기는 버퍼를 여러 개 채운다.
+    full: bool,
     // 맺기를 기다리는 connect의 토큰.
     connect: Option<u64>,
     recv: Option<Recv>,
@@ -83,6 +102,8 @@ impl Entry {
     // 걸린 받기를 끈다. 받기를 끄는 곳은 여기뿐이고, 걸려 있었으면 그 그룹의 흐름을 뺀다.
     fn take_recv(&mut self, flows: &mut Flows) -> Option<Recv> {
         let recv = self.recv.take()?;
+        self.waiting = false;
+        self.woken = false;
         flows.end(self.group);
         Some(recv)
     }
@@ -99,6 +120,10 @@ pub(crate) struct Socks {
     reads: Vec<Sock>,
     // 이번 바퀴에 읽는 중인 줄. `reads`와 바꿔 쓰고 비워 두어, 바퀴마다 할당하지 않는다.
     reading: Vec<Sock>,
+    // 그룹 자리 번호마다 그룹 한도에 걸려 기다리는 소켓.
+    waiting: Vec<Vec<Sock>>,
+    // 한도에 걸린 뒤 버퍼가 돌아온 그룹. 바퀴 처음에 그 그룹의 기다리는 줄을 읽을 줄 앞에 붙인다.
+    returned: Vec<Group>,
     // request_turn이 있었다.
     turn: bool,
 }
@@ -113,14 +138,21 @@ impl Socks {
             finished: VecDeque::new(),
             reads: Vec::new(),
             reading: Vec::new(),
+            waiting: Vec::new(),
+            returned: Vec::new(),
             turn: false,
         }
     }
 
-    /// 기다리지 않고 다음 바퀴를 돌아야 하는가: 전할 완료나 읽을 소켓(읽을 줄이나 그룹 큐)이 남았거나 차례를
-    /// 요청했다.
+    /// 기다리지 않고 다음 바퀴를 돌아야 하는가: 전할 완료나 읽을 소켓(읽을 줄이나 그룹 큐)이 남았거나, 차례를
+    /// 요청했거나, 한도에 걸렸던 그룹에 버퍼가 돌아왔다.
     pub(crate) fn busy(&self) -> bool {
-        self.turn || !self.finished.is_empty() || !self.reads.is_empty() || self.flows.queued() > 0
+        self.turn
+            || !self.finished.is_empty()
+            || !self.reads.is_empty()
+            || self.flows.queued() > 0
+            || self.pool.groups().has_returned()
+            || (self.flows.limit_rose() && self.pool.groups().any_blocked())
     }
 
     pub(crate) fn request_turn(&mut self) {
@@ -162,6 +194,9 @@ impl Socks {
             writable: ready,
             read_closed: false,
             queued: false,
+            waiting: false,
+            woken: false,
+            full: false,
             connect,
             recv: None,
             send: None,
@@ -240,6 +275,27 @@ impl Socks {
         self.flows.remove(group)
     }
 
+    /// 그룹의 받기 버퍼 지표. 죽은 번호면 `NotFound`다.
+    pub(crate) fn buffer_stats(&self, group: Group) -> io::Result<BufferStats> {
+        let limit = self.flows.limit(group, self.pool.sizes().count)?;
+        let groups = self.pool.groups();
+        Ok(BufferStats {
+            held: groups.held(group),
+            limit,
+            deferred: groups.deferred(group),
+        })
+    }
+
+    /// 스레드 전체의 받기 버퍼 지표.
+    pub(crate) fn buffer_stats_total(&self) -> BufferStats {
+        let (held, deferred) = self.pool.groups().totals();
+        BufferStats {
+            held,
+            limit: self.pool.sizes().count,
+            deferred,
+        }
+    }
+
     /// 소켓을 `group`으로 옮긴다. 받기가 걸려 있거나 읽을 줄·그룹 큐에 남아 있으면 그 그룹의 흐름 수와 큐가
     /// 어긋나므로 `ResourceBusy`다.
     pub(crate) fn set_group(&mut self, sock: Sock, group: Group) -> io::Result<()> {
@@ -269,7 +325,7 @@ impl Socks {
         );
         entry.recv = Some(Recv { token, once });
         self.flows.start(entry.group);
-        if entry.readable && !entry.queued {
+        if entry.readable && !entry.queued && !entry.waiting {
             entry.queued = true;
             self.reads.push(sock);
         }
@@ -413,7 +469,7 @@ impl Socks {
         let Some(entry) = self.table.get_mut(sock.key()) else {
             return;
         };
-        if entry.recv.is_some() && entry.readable && !entry.queued {
+        if entry.recv.is_some() && entry.readable && !entry.queued && !entry.waiting {
             entry.queued = true;
             self.reads.push(sock);
         }
@@ -423,7 +479,7 @@ impl Socks {
     fn write(&mut self, sock: Sock) {
         let entry = self.table.get_mut(sock.key()).expect("live socket");
         let send = entry.send.as_mut().expect("pending send");
-        let storage = self.pool.storage(send.bid).borrow();
+        let storage = self.pool.whole(send.bid);
         let result = loop {
             if send.start == send.end {
                 break Some(Ok(()));
@@ -457,13 +513,14 @@ impl Socks {
         });
     }
 
-    /// 이번 바퀴의 받기. 흐름 있는 그룹이 하나 이하이면 읽을 줄의 소켓마다 버퍼 하나씩 읽고, 둘 이상이면
-    /// 몫대로 나눠 읽는다([`share_round`](Socks::share_round)). 받기가 이어지고 아직 읽어 볼 만한 소켓은 다음
-    /// 바퀴의 줄에 다시 넣는다.
+    /// 이번 바퀴의 받기. 흐름 있는 그룹이 하나 이하이면 읽을 줄의 소켓마다 한 번 읽고(버퍼 하나, 직전 읽기가 꽉
+    /// 찼으면 `read_size`만큼), 둘 이상이면 몫대로 나눠 읽는다([`share_round`](Socks::share_round)). 받기가
+    /// 이어지고 아직 읽어 볼 만한 소켓은 다음 바퀴의 줄에 다시 넣는다.
     ///
     /// 나누다가 나누지 않게 됐는데 그룹 큐에 소켓이 남아 있으면, 매기지 않고 모두 꺼내 읽을 줄 앞에 둔다.
     /// 걸린 받기는 그대로 둔다.
     pub(crate) fn read_round(&mut self) {
+        self.wake_returned();
         if self.flows.shared() {
             return self.share_round();
         }
@@ -484,17 +541,54 @@ impl Socks {
             if entry.recv.is_none() || !entry.readable {
                 continue;
             }
-            self.read_one(sock, BUF_SIZE);
+            self.read_one(sock, MAX_READ_BUFS);
             self.queue_read(sock);
         }
         reading.clear();
         self.reading = reading;
     }
 
+    // 한도에 걸린 뒤 버퍼가 돌아왔거나 한도가 올라간 그룹의 기다리는 소켓을 읽을 줄 앞에 붙인다. 그 그룹으로
+    // 기다리던 것만 꺼낸다(받기가 끝났거나 다른 그룹으로 옮긴 소켓의 번호는 건너뛴다).
+    fn wake_returned(&mut self) {
+        let mut groups = self.pool.groups();
+        if self.flows.take_limit_rose() {
+            groups.wake_blocked();
+        }
+        groups.take_returned(&mut self.returned);
+        drop(groups);
+        if self.returned.is_empty() {
+            return;
+        }
+        let mut front = Vec::new();
+        for group in self.returned.drain(..) {
+            let Some(waiting) = self.waiting.get_mut(group.slot()) else {
+                continue;
+            };
+            for sock in waiting.drain(..) {
+                let Some(entry) = self.table.get_mut(sock.key()) else {
+                    continue;
+                };
+                if !entry.waiting || entry.group != group {
+                    continue;
+                }
+                entry.waiting = false;
+                entry.woken = true;
+                if entry.readable && !entry.queued {
+                    entry.queued = true;
+                    front.push(sock);
+                }
+            }
+        }
+        front.append(&mut self.reads);
+        self.reads = front;
+    }
+
     // 몫을 나누는 바퀴. 읽을 줄의 소켓을 그 그룹 큐에 넣고, 이번 바퀴에 내줄 바이트(`flows::R`)가 남은 동안
-    // 몫대로 하나씩 꺼내 `G`바이트까지 읽어 읽은 바이트를 그 그룹에 매긴다. 다 읽은 소켓은 이번 바퀴의 그룹
-    // 큐가 아니라 다음 바퀴의 읽을 줄에 넣으므로, 바퀴는 처음에 큐에 있던 것까지만 돈다. 큐에 남은 소켓은 다음
-    // 바퀴에 먼저 나온다.
+    // 몫대로 하나씩 꺼내 한 번씩 읽어 읽은 바이트를 그 그룹에 매긴다. 한 번 읽기가 채우는 버퍼 수는 이번 바퀴에
+    // 남은 바이트를 버퍼 크기로 올림한 수까지다. 그래서 한 바퀴는 버퍼 하나 미만만큼 넘을 수 있다. 다 읽은 소켓은
+    // 이번 바퀴의 그룹 큐가 아니라 다음 바퀴의 읽을 줄에 넣으므로, 바퀴는 처음에 큐에 있던 것까지만 돈다. 큐에
+    // 남은 소켓은 다음 바퀴에 먼저 나온다.
     fn share_round(&mut self) {
         for &sock in &self.reads {
             let Some(entry) = self.table.get_mut(sock.key()) else {
@@ -525,7 +619,8 @@ impl Socks {
             }
             #[cfg(test)]
             let group = entry.group;
-            let read = self.read_one(sock, G.min(BUF_SIZE));
+            let most = self.flows.left().div_ceil(self.pool.sizes().buffer);
+            let read = self.read_one(sock, most);
             self.flows.charge(read);
             #[cfg(test)]
             {
@@ -554,24 +649,85 @@ impl Socks {
         }
     }
 
-    // `limit`바이트(버퍼 하나 이하)까지 읽고 읽은 바이트 수를 돌려준다. 받은 것이 없으면(막혔다, EOF, 오류,
-    // 버퍼가 없다) 0이다.
-    fn read_one(&mut self, sock: Sock, limit: usize) -> usize {
-        let Some(bid) = self.pool.take() else {
+    /// 소켓을 한 번 읽고 읽은 바이트 수를 돌려준다. 받은 것이 없으면(막혔다, EOF, 오류, 버퍼가 없다) 0이다.
+    ///
+    /// 채우는 버퍼 수는 직전 읽기가 꽉 찼으면 `Sizes::read / Sizes::buffer`, 아니면(한 번 받기도) 하나다. 그
+    /// 수를 `most`와 공용 풀의 빈 수 안으로 줄인다(풀이 비었으면 하나를 꺼내려다 `ENOBUFS`로 끝낸다). 받은
+    /// 버퍼마다 받기 완료를 차례대로 넣고, 마지막 버퍼가 덜 찼으면 그 버퍼까지만 넣는다. 쓰지 않은 버퍼는 풀로
+    /// 돌려준다.
+    fn read_one(&mut self, sock: Sock, most: usize) -> usize {
+        let sizes = self.pool.sizes();
+        let entry = self.table.get(sock.key()).expect("live socket");
+        let group = entry.group;
+        let once = entry.recv.as_ref().expect("pending receive").once;
+        // 그룹 한도: 남은 수가 없으면 읽지 않고 기다린다. 받기는 이어지고, 읽어 볼 만하다는 표시도 그대로다. 흐름
+        // 있는 그룹이 하나뿐이면 한도가 버퍼 수라서 한도에 이른 것은 공용 풀 바닥이다. 그때는 아래에서 `ENOBUFS`로
+        // 끝낸다.
+        let limit = self
+            .flows
+            .limit(group, sizes.count)
+            .expect("a socket's group is alive");
+        let room = limit.saturating_sub(self.pool.groups().held(group));
+        if room == 0 && (self.pool.free() > 0 || self.flows.shared()) {
+            let entry = self.table.get_mut(sock.key()).expect("live socket");
+            let mut groups = self.pool.groups();
+            if !std::mem::take(&mut entry.woken) {
+                groups.defer(group);
+            }
+            groups.block(group);
+            entry.waiting = true;
+            let slot = group.slot();
+            if self.waiting.len() <= slot {
+                self.waiting.resize_with(slot + 1, Vec::new);
+            }
+            self.waiting[slot].push(sock);
+            return 0;
+        }
+        let want = if entry.full && !once {
+            sizes.read / sizes.buffer
+        } else {
+            1
+        };
+        let want = want.min(most).min(room).min(self.pool.free()).max(1);
+        let mut bids = [0u16; MAX_READ_BUFS];
+        let Some(first) = self.pool.take() else {
             // 읽어 볼 만하다는 표시는 그대로 둔다. 버퍼가 돌아온 뒤 다시 걸면 곧바로 읽는다.
+            self.pool.groups().defer(group);
             let entry = self.table.get_mut(sock.key()).expect("live socket");
             let recv = entry.take_recv(&mut self.flows).expect("pending receive");
             self.push(recv.token, Completion::Recv(Err(no_buffers()), false));
             return 0;
         };
+        bids[0] = first;
+        for bid in &mut bids[1..want] {
+            *bid = self.pool.take().expect("counted free buffer");
+        }
+        let bids = &bids[..want];
         let entry = self.table.get_mut(sock.key()).expect("live socket");
         let read = {
-            let mut storage = self.pool.storage(bid).borrow_mut();
-            (&entry.stream).read(&mut storage[..limit])
+            // 버퍼마다 따로 빌린다. 빌림이 읽기 동안만 산다.
+            let mut storage: [Option<RefMut<'_, [u8]>>; MAX_READ_BUFS] =
+                std::array::from_fn(|_| None);
+            let mut slices: [IoSliceMut<'_>; MAX_READ_BUFS] =
+                std::array::from_fn(|_| IoSliceMut::new(&mut []));
+            for ((held, slice), &bid) in storage.iter_mut().zip(&mut slices).zip(bids) {
+                *slice = IoSliceMut::new(held.insert(self.pool.whole_mut(bid)));
+            }
+            (&entry.stream).read_vectored(&mut slices[..want])
         };
+        let total = want * sizes.buffer;
+        #[cfg(test)]
+        super::run::READS.with(|reads| {
+            reads
+                .borrow_mut()
+                .push((want, *read.as_ref().unwrap_or(&0)))
+        });
         let (completion, read) = match read {
             Ok(0) => {
-                self.pool.give(bid);
+                entry.full = false;
+                for &bid in bids {
+                    self.pool.give(bid);
+                }
                 let recv = entry.take_recv(&mut self.flows).expect("pending receive");
                 (Some((recv.token, Completion::Recv(Ok(None), false))), 0)
             }
@@ -579,19 +735,34 @@ impl Socks {
                 // 짧게 읽었으면 소켓이 비었다. 다만 상대가 보내기를 끝냈으면 다음 읽기가 EOF를 알려야 하므로
                 // 표시를 남긴다. Windows에서는 `WouldBlock`을 받아야 `mio`가 이벤트를 다시 켜므로, 짧게
                 // 읽어도 표시를 남기고 다음 읽기의 `WouldBlock`에서 내린다.
-                if n < limit && !entry.read_closed && !cfg!(windows) {
+                if n < total && !entry.read_closed && !cfg!(windows) {
                     entry.readable = false;
                 }
+                entry.full = n == total;
+                entry.woken = false;
                 let recv = entry.recv.as_ref().expect("pending receive");
                 let (token, more) = (recv.token, !recv.once);
                 if !more {
                     entry.take_recv(&mut self.flows);
                 }
-                let buf = Buf::new(bid, n);
-                (Some((token, Completion::Recv(Ok(Some(buf)), more))), n)
+                for (at, &bid) in bids.iter().enumerate() {
+                    let start = at * sizes.buffer;
+                    if start < n {
+                        let len = (n - start).min(sizes.buffer);
+                        let buf = Buf::new(bid, len, sizes.buffer);
+                        self.pool.groups().received(bid, group);
+                        self.push(token, Completion::Recv(Ok(Some(buf)), more));
+                    } else {
+                        self.pool.give(bid);
+                    }
+                }
+                (None, n)
             }
             Err(error) => {
-                self.pool.give(bid);
+                entry.full = false;
+                for &bid in bids {
+                    self.pool.give(bid);
+                }
                 let completion = match error.kind() {
                     ErrorKind::WouldBlock => {
                         entry.readable = false;

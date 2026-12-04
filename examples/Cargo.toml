@@ -5,6 +5,10 @@ edition = "2021"
 rust-version.workspace = true
 publish = false
 
+# `redis_relay -io uring`이 쓸 io_uring 길(corgio의 `uring` 기능, Linux만).
+[features]
+uring = ["corgio/uring"]
+
 [dev-dependencies]
 corgio = { path = "../corgio", features = ["aws-lc-rs", "tls12", "logging"] }
 # redis_relay의 테스트가 TLS 판마다 인증 기관과 인증서를 새로 만든다. corgio의 dev-dependency와 같은 판이다.

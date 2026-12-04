@@ -165,7 +165,8 @@ mod errno {
 
 /// accept가 낸 오류가 수락하려던 연결 하나에 그치는 것인가. 그렇다면 그 연결만 건너뛰고 곧바로 다음
 /// 연결을 수락한다. 아니면(파일 디스크립터나 메모리가 모자란 경우 등) 쉬었다가 다시 수락한다.
-fn is_per_connection(error: &io::Error) -> bool {
+/// io_uring 길의 accept 완료도 이것으로 가른다.
+pub(crate) fn is_per_connection(error: &io::Error) -> bool {
     error
         .raw_os_error()
         .is_some_and(|code| errno::PER_CONNECTION.contains(&code))

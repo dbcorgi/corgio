@@ -3,7 +3,7 @@
 //! 옮겼다. 셈을 올리는 소켓은 UDP 소켓 대신 핸들러를 만드는 함수가 맺는(`connect`) TCP 소켓이다.
 
 use crate::common::{connect, TIMEOUT};
-use corgio::{Balance, Builder, Completion, Context, Handler, Runtime, Sock};
+use corgio::{Balance, Builder, Completion, Context, Handler, Io, Runtime, Sock};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -60,6 +60,8 @@ impl Server {
         let (accepted, accepted_rx) = mpsc::channel();
         let (released, released_rx) = mpsc::channel();
         let runtime = Builder::new()
+            // `Balance`는 poll 길에서만 쓴다. io_uring 길은 커널이 SO_REUSEPORT로 나눈다.
+            .io(Io::Poll)
             .threads(THREADS)
             .balance(balance)
             .listen("127.0.0.1:0".parse().unwrap())

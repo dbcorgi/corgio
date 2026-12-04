@@ -1,6 +1,7 @@
 //! 스레드를 CPU에 고정하는 설정(`Placement`): 잘못된 설정은 시작 전에 거절되고, 고정한 스레드는 그 CPU에서만
 //! 돌며, 고정하지 못한 스레드는 고정되지 않은 채로 돈다. 옛 준비 방식 테스트(`tests/placement.rs`)에서 옮겼다.
 
+use crate::common::builder;
 use corgio::{Builder, Completion, Context, Handler, Numa, Placement, Sock};
 use std::io;
 use std::sync::mpsc;
@@ -33,9 +34,9 @@ fn start(builder: Builder) -> io::Result<corgio::Runtime<u32>> {
 #[test]
 fn invalid_cpu_lists_are_rejected_before_any_thread_starts() {
     for builder in [
-        Builder::new().placement(Placement::Cpus(vec![])),
-        Builder::new().placement(Placement::Cpus(vec![0, 1, 0])),
-        Builder::new()
+        builder().placement(Placement::Cpus(vec![])),
+        builder().placement(Placement::Cpus(vec![0, 1, 0])),
+        builder()
             .threads(2)
             .placement(Placement::Cpus(vec![0, 1, 2])),
     ] {
@@ -46,7 +47,7 @@ fn invalid_cpu_lists_are_rejected_before_any_thread_starts() {
 
 #[test]
 fn unpinned_threads_report_no_cpu() {
-    let runtime = start(Builder::new().threads(2)).unwrap();
+    let runtime = start(builder().threads(2)).unwrap();
     assert_eq!(runtime.cpus(), [None, None]);
     runtime.stop();
     runtime.join().unwrap();
@@ -56,7 +57,7 @@ fn unpinned_threads_report_no_cpu() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn assert_runs_unpinned(placement: Placement) {
     let (tx, rx) = mpsc::channel();
-    let runtime = Builder::new()
+    let runtime = builder()
         .threads(1)
         .placement(placement)
         .start(move |_cx| Reply(tx.clone()))
@@ -107,7 +108,7 @@ mod linux {
         // 핸들러를 만드는 함수 안에서 이 스레드가 돌 수 있는 CPU 목록을 읽는다. 고정이 그 전에 끝났어야 한다.
         let (seen_tx, seen_rx) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
-        let runtime = Builder::new()
+        let runtime = builder()
             .placement(Placement::Cpus(cpus.clone()))
             .start(move |cx| {
                 let list = allowed_list("/proc/thread-self/status");
@@ -148,7 +149,7 @@ mod linux {
         .exists();
         let (seen_tx, seen_rx) = mpsc::channel();
         let (tx, _rx) = mpsc::channel();
-        let mut builder = Builder::new().placement(Placement::Auto(numa));
+        let mut builder = builder().placement(Placement::Auto(numa));
         if let Some(threads) = threads {
             builder = builder.threads(threads);
         }
@@ -207,7 +208,7 @@ mod linux {
     #[test]
     fn auto_rejects_more_threads_than_allowed_cpus() {
         let allowed = parse_list(&allowed_list("/proc/self/status"));
-        let builder = Builder::new()
+        let builder = builder()
             .threads(allowed.len() + 1)
             .placement(Placement::Auto(Numa::Interleave));
         let error = start(builder).unwrap_err();
@@ -224,7 +225,7 @@ fn pinned_affinity(placement: Placement) -> (Vec<Option<usize>>, (bool, u16, usi
 
     let (seen_tx, seen_rx) = mpsc::channel();
     let (tx, _rx) = mpsc::channel();
-    let runtime = Builder::new()
+    let runtime = builder()
         .threads(1)
         .placement(placement)
         .start(move |_cx| {
@@ -282,7 +283,7 @@ fn pinning_is_not_supported_on_macos() {
 fn auto_runs_unpinned_on_macos() {
     assert_runs_unpinned(Placement::Auto(Numa::Fill));
     // 스레드 수를 정하지 않아도 시작되고, 어느 스레드도 고정되지 않는다.
-    let runtime = start(Builder::new().placement(Placement::Auto(Numa::Interleave))).unwrap();
+    let runtime = start(builder().placement(Placement::Auto(Numa::Interleave))).unwrap();
     assert!(runtime.cpus().iter().all(Option::is_none));
     runtime.stop();
     runtime.join().unwrap();

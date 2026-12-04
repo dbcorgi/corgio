@@ -4,8 +4,12 @@
 //! ```sh
 //! redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats]
 //!             [-tls-cert FILE -tls-key FILE] [-backend-tls -backend-ca FILE [-backend-name NAME]]
-//!             [-cpus LIST | -auto fill|interleave] [-balance fewest]
+//!             [-cpus LIST | -auto fill|interleave] [-balance fewest] [-io auto|uring|poll]
 //! ```
+//!
+//! `-io`는 런타임의 길(`corgio::Io`)이다. 기본값 `auto`는 `uring` 기능으로 빌드했고 Linux에서 io_uring을 쓸 수
+//! 있으면 io_uring 길, 아니면 poll 길이다. `uring`은 io_uring 길을 강제하고 쓸 수 없으면 시작하지 않는다. 고른
+//! 길은 시작 줄의 `io=`에 찍힌다. 같은 바이너리로 두 길을 잰다.
 //!
 //! `-pair` 하나(대상 하나)가 스레드마다 그룹 하나다. 연결의 두 소켓은 받기를 걸기 전에 그 연결이 들어온
 //! `-pair`의 그룹에 넣는다. 그래서 한 스레드가 여러 대상의 연결을 맡으면, 받는 바이트가 `@SHARE`로 준
@@ -50,7 +54,7 @@ use corgio::tls::rustls::pki_types::pem::PemObject;
 use corgio::tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use corgio::tls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use corgio::tls::{Progress, StartError, TlsStream};
-use corgio::{Balance, Builder, Group, Numa, Placement, TimerId, DEFAULT_SHARE, MAX_SHARE};
+use corgio::{Balance, Builder, Group, Io, Numa, Placement, TimerId, DEFAULT_SHARE, MAX_SHARE};
 use corgio::{Buf, Completion, Context, Handler, Sock};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
@@ -97,6 +101,9 @@ struct Counters {
     forwards: AtomicU64,
     // `-pair`별로, 이 스레드가 그 `-pair`의 연결을 돌리는 데 쓴 시간(나노초). `-stats`를 켰을 때만 잰다.
     pair_nanos: Box<[AtomicU64]>,
+    // `-pair`별로, 이 스레드의 그 그룹 받기 버퍼 지표(`Context::buffer_stats`)의 마지막 값: 쥔 수, 한도, 미뤄진
+    // 받기 수. `-stats`를 켰을 때만 적는다.
+    pair_buffers: Box<[[AtomicU64; 3]]>,
 }
 
 impl Counters {
@@ -105,6 +112,7 @@ impl Counters {
             conns: AtomicUsize::new(0),
             forwards: AtomicU64::new(0),
             pair_nanos: (0..pairs).map(|_| AtomicU64::new(0)).collect(),
+            pair_buffers: (0..pairs).map(|_| Default::default()).collect(),
         }
     }
 }
@@ -305,7 +313,9 @@ impl Relay {
         let buffers = cx.buffers();
         let waiting = &mut conn.dirs[s].waiting;
         while let Some(buf) = waiting.front_mut() {
-            match tls.write(cx, &buffers.bytes(buf)) {
+            // 빌림은 쓰기가 끝나면 놓는다. 쥔 채 그 버퍼를 돌려주면 패닉한다(`Buffers`의 「빌림」).
+            let written = tls.write(cx, &buffers.bytes(buf));
+            match written {
                 Ok(n) => {
                     conn.moved = true;
                     buf.advance(n);
@@ -835,6 +845,17 @@ impl Handler for Relay {
     // 버퍼 부족으로 멈춘 받기를 버퍼가 있으면 다시 건다. TLS 쪽이 있는 연결은 스트림을 `resume`하고 두 방향을
     // 다시 돌린다. 버퍼가 없으면 다음 바퀴(버퍼가 돌아온 뒤)에 다시 본다.
     fn after_completions(&mut self, cx: &mut Context<'_, ()>) {
+        if self.stats {
+            let counters = &self.counters[cx.thread()];
+            for (pair, &group) in self.groups.iter().enumerate() {
+                if let Ok(stats) = cx.buffer_stats(group) {
+                    let values = [stats.held as u64, stats.limit as u64, stats.deferred];
+                    for (slot, value) in counters.pair_buffers[pair].iter().zip(values) {
+                        slot.store(value, Relaxed);
+                    }
+                }
+            }
+        }
         while cx.free_buffers() > 0 {
             let Some((slot, generation, s)) = self.starved.pop() else {
                 return;
@@ -889,7 +910,8 @@ impl Handler for Relay {
 }
 
 // 1초마다 스레드 수, 스레드별 연결 수, 그 1초 동안의 전달 횟수와 `-pair`별로 쓴 시간을 찍는다. 핸들러가 자기
-// 호출을 직접 잰 값이다.
+// 호출을 직접 잰 값이다. 그리고 `-pair`별로 그 그룹의 받기 버퍼 지표를 모든 스레드에서 더한 값(쥔 수, 한도, 미뤄진
+// 받기 수)을 찍는다.
 fn stats(counters: &[Counters]) -> ! {
     let pairs = counters[0].pair_nanos.len();
     loop {
@@ -916,13 +938,25 @@ fn stats(counters: &[Counters]) -> ! {
             .iter()
             .map(|&nanos| format!("{:.1}", nanos as f64 * 100.0 / total))
             .collect();
+        let buffers: Vec<String> = (0..pairs)
+            .map(|pair| {
+                let [held, limit, deferred] = [0, 1, 2].map(|at| {
+                    counters
+                        .iter()
+                        .map(|c| c.pair_buffers[pair][at].load(Relaxed))
+                        .sum::<u64>()
+                });
+                format!("{held}/{limit}/{deferred}")
+            })
+            .collect();
         eprintln!(
-            "stats threads={} conns={} forwards={} handler_ms={} handler_pct={}",
+            "stats threads={} conns={} forwards={} handler_ms={} handler_pct={} buffers={}",
             counters.len(),
             conns.join(","),
             forwards,
             millis.join(","),
-            percent.join(",")
+            percent.join(","),
+            buffers.join(",")
         );
     }
 }
@@ -941,6 +975,7 @@ struct Args {
     backend_tls: Option<(String, Option<String>)>,
     placement: Placement,
     balance: Balance,
+    io: Io,
 }
 
 fn usage() -> ! {
@@ -948,15 +983,18 @@ fn usage() -> ! {
         "usage: redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N \
          [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats] \
          [-tls-cert FILE -tls-key FILE] [-backend-tls -backend-ca FILE [-backend-name NAME]] \
-         [-cpus LIST | -auto fill|interleave] [-balance fewest]\n\
+         [-cpus LIST | -auto fill|interleave] [-balance fewest] [-io auto|uring|poll]\n\
          SHARE: share of the pair's group on every thread, 1..={MAX_SHARE} (default {DEFAULT_SHARE})\n\
          -stats: every second, per -pair in the order given, handler_ms = time the handler spent on \
-         that pair's connections summed over all threads, handler_pct = its part of the total\n\
+         that pair's connections summed over all threads, handler_pct = its part of the total, \
+         buffers = held/limit/deferred receive buffers of the pair's group summed over all threads\n\
          -cpus: comma-separated CPU numbers (e.g. 0,1,2,3); thread i is pinned to the i-th CPU\n\
          -auto: pin threads on CPUs chosen from the machine topology, NUMA nodes filled one by one \
          (fill) or taken in turn (interleave)\n\
          -balance fewest: hand each accepted connection to the thread with the fewest sockets \
-         (default: threads in turn)"
+         (default: threads in turn; the io_uring path ignores it)\n\
+         -io: the runtime's I/O path; auto (default) takes io_uring when built with the uring feature \
+         on Linux and available, else poll; uring fails to start without io_uring"
     );
     std::process::exit(2)
 }
@@ -1009,6 +1047,7 @@ fn parse() -> Args {
     let (mut backend_tls, mut backend_ca, mut backend_name) = (false, None, None);
     let mut placement = Placement::Unpinned;
     let mut balance = Balance::RoundRobin;
+    let mut io = Io::Auto;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -1032,6 +1071,14 @@ fn parse() -> Args {
                 Some("fewest") => balance = Balance::FewestSources,
                 _ => usage(),
             },
+            "-io" => {
+                io = match args.next().as_deref() {
+                    Some("auto") => Io::Auto,
+                    Some("uring") => Io::Uring,
+                    Some("poll") => Io::Poll,
+                    _ => usage(),
+                }
+            }
             _ => usage(),
         }
     }
@@ -1058,6 +1105,7 @@ fn parse() -> Args {
             backend_tls,
             placement,
             balance,
+            io,
         },
         _ => usage(),
     }
@@ -1174,7 +1222,8 @@ fn main() -> io::Result<()> {
     let mut builder = Builder::new()
         .threads(args.threads)
         .placement(args.placement.clone())
-        .balance(args.balance);
+        .balance(args.balance)
+        .io(args.io);
     let mut targets = Vec::with_capacity(args.pairs.len());
     for (listen, target, share) in &args.pairs {
         builder = builder.listen(resolve(listen)?);
@@ -1276,13 +1325,28 @@ mod tests {
         let targets: Arc<[Target]> = targets.into();
         let counters: Arc<[Counters]> =
             (0..threads).map(|_| Counters::new(targets.len())).collect();
-        let mut builder = Builder::new().threads(threads);
+        // 길은 `CORGIO_TEST_IO`(`poll`, `uring`, `auto`, 없으면 `auto`)로 고른다(corgio 테스트의 `builder`와 같다).
+        let io = match std::env::var("CORGIO_TEST_IO").as_deref() {
+            Err(_) | Ok("auto") => Io::Auto,
+            Ok("poll") => Io::Poll,
+            Ok("uring") => Io::Uring,
+            Ok(other) => panic!("CORGIO_TEST_IO must be poll, uring or auto, not {other:?}"),
+        };
+        let mut builder = Builder::new().threads(threads).io(io);
         for _ in targets.iter() {
             builder = builder.listen("127.0.0.1:0".parse().unwrap());
         }
-        builder
+        let runtime = builder
             .start(move |cx| relay(cx, &targets, &client_tls, &counters, TIMEOUT, None, false))
-            .unwrap()
+            .unwrap();
+        // 테스트가 요구한 길로 도는지 본다(corgio 테스트의 `check_io`와 같다).
+        if std::env::var("CORGIO_TEST_REQUIRE_URING").as_deref() == Ok("1") {
+            assert_eq!(runtime.io(), Io::Uring, "CORGIO_TEST_REQUIRE_URING=1");
+        }
+        if io == Io::Poll {
+            assert_eq!(runtime.io(), Io::Poll, "CORGIO_TEST_IO=poll");
+        }
+        runtime
     }
 
     fn value(len: usize) -> Vec<u8> {

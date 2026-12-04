@@ -4,6 +4,8 @@
 use crate::common::*;
 use std::any::Any;
 use std::panic::{self, AssertUnwindSafe};
+use std::sync::mpsc;
+use std::thread;
 
 // 패닉의 문구.
 fn message(payload: Box<dyn Any + Send>) -> String {
@@ -16,12 +18,20 @@ fn message(payload: Box<dyn Any + Send>) -> String {
     }
 }
 
-// 런타임이 핸들러의 패닉으로 끝나기를 기다려 그 문구를 받아 온다.
+// 런타임이 핸들러의 패닉으로 끝나기를 기다려 그 문구를 받아 온다. `join`은 다른 스레드에서 기다린다. 패닉이 나지
+// 않아 런타임이 끝나지 않으면 테스트가 멈추지 않고 「join이 돌아오지 않았다」로 실패한다(⑥-2 A 검수 P3-9).
 fn join_panic(server: Server) -> String {
     let Server { runtime, seen } = server;
-    let joined = panic::catch_unwind(AssertUnwindSafe(|| runtime.join()));
+    let (joined, join) = mpsc::channel();
+    thread::spawn(move || {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| runtime.join()));
+        let _ = joined.send(result.map_err(message));
+    });
+    let joined = join
+        .recv_timeout(TIMEOUT)
+        .expect("join did not return: the handler did not panic");
     drop(seen);
-    message(joined.expect_err("the handler panic reaches join"))
+    joined.expect_err("the handler panic reaches join")
 }
 
 #[test]
@@ -107,4 +117,20 @@ fn borrowing_the_same_buffer_twice_panics() {
     });
     let text = join_panic(server);
     assert!(text.contains("borrow"), "{text}");
+}
+
+/// 검수 P2. 잡는 결함: 빌림을 쥔 채 돌려준 버퍼를 런타임(io_uring 길은 커널)이 다시 써서, 살아 있는 빌림과
+/// 쓰기가 겹친다.
+#[test]
+fn releasing_a_borrowed_buffer_panics() {
+    let server = Server::start(1);
+    server.post(0, |_t, cx| {
+        let mut buf = cx.alloc().unwrap();
+        buf.fill(1);
+        let buffers = cx.buffers().clone();
+        let _bytes = buffers.bytes(&buf);
+        buffers.release(buf);
+    });
+    let text = join_panic(server);
+    assert!(text.contains("released while borrowed"), "{text}");
 }

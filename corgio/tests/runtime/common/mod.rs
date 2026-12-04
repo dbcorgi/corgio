@@ -3,11 +3,15 @@
 //! [`Tester`]는 받은 것을 모두 테스트 스레드에 [`Seen`]으로 알리는 핸들러다. 런타임 스레드에서 할 일은 메시지
 //! [`Job`]에 실어 보낸다. 받은 버퍼는 바이트를 복사해 알린 뒤 곧바로 돌려주고, 보낸 버퍼는 `Sent`가 오면
 //! 돌려준다.
+//!
+//! 같은 테스트를 두 길로 돌린다. 런타임은 [`builder`]로 띄우고, 길은 환경 변수 `CORGIO_TEST_IO`(`poll`,
+//! `uring`, `auto`, 없으면 `auto`)로 고른다. `CORGIO_TEST_REQUIRE_URING=1`이면 io_uring 길로 돌았는지 단언한다
+//! ([`check_io`]).
 
 #![allow(dead_code)]
 
 use corgio::{Buf, Completion, Context, Handler, Sock};
-use corgio::{Builder, Runtime, TimerId};
+use corgio::{Builder, Io, Runtime, TimerId};
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -15,6 +19,36 @@ use std::time::Duration;
 
 /// 런타임이 답하지 않을 때 테스트가 멈춰 서지 않고 실패하게 하는 제한 시간.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// 테스트가 고른 길(`CORGIO_TEST_IO`). 그 밖의 값이면 패닉한다.
+pub fn test_io() -> Io {
+    match std::env::var("CORGIO_TEST_IO").as_deref() {
+        Err(_) | Ok("auto") => Io::Auto,
+        Ok("poll") => Io::Poll,
+        Ok("uring") => Io::Uring,
+        Ok(other) => panic!("CORGIO_TEST_IO must be poll, uring or auto, not {other:?}"),
+    }
+}
+
+/// io_uring 길로 돌아야 하는가(`CORGIO_TEST_REQUIRE_URING=1`).
+pub fn require_uring() -> bool {
+    std::env::var("CORGIO_TEST_REQUIRE_URING").as_deref() == Ok("1")
+}
+
+/// 테스트가 고른 길로 설정한 [`Builder`].
+pub fn builder() -> Builder {
+    Builder::new().io(test_io())
+}
+
+/// 런타임이 테스트가 요구한 길로 도는지 단언한다.
+pub fn check_io<M>(runtime: &Runtime<M>) {
+    if require_uring() {
+        assert_eq!(runtime.io(), Io::Uring, "CORGIO_TEST_REQUIRE_URING=1");
+    }
+    if test_io() == Io::Poll {
+        assert_eq!(runtime.io(), Io::Poll, "CORGIO_TEST_IO=poll");
+    }
+}
 
 /// 런타임 스레드에서 돌릴 일.
 pub struct Job(pub Box<Work>);
@@ -42,7 +76,14 @@ pub struct Tester {
     pub held: Vec<Buf>,
     /// `after_completions`를 알릴까.
     pub after: bool,
+    /// 받기 완료를 알린 뒤 그 완료 안에서 부를 일(토큰, 데이터가 실렸는가). 런타임 스레드에서 넣는다.
+    pub react: Option<Box<React>>,
+    /// 이 토큰의 받은 버퍼는 돌려주지 않고 `held`에 쥔다(바이트는 그대로 알린다).
+    pub keep: Option<u64>,
 }
+
+/// [`Tester::react`]의 일.
+pub type React = dyn FnMut(&mut Context<'_, Job>, u64, bool);
 
 impl Handler for Tester {
     type Message = Job;
@@ -56,12 +97,20 @@ impl Handler for Tester {
     }
 
     fn completed(&mut self, cx: &mut Context<'_, Job>, token: u64, completion: Completion) {
+        let received = match &completion {
+            Completion::Recv(result, _) => Some(matches!(result, Ok(Some(_)))),
+            _ => None,
+        };
         let seen = match completion {
             Completion::Recv(result, more) => {
                 let result = result.map(|buf| {
                     buf.map(|buf| {
                         let bytes = cx.bytes(&buf).to_vec();
-                        cx.release(buf);
+                        if self.keep == Some(token) {
+                            self.held.push(buf);
+                        } else {
+                            cx.release(buf);
+                        }
                         bytes
                     })
                 });
@@ -77,6 +126,9 @@ impl Handler for Tester {
             Completion::Done(result) => Seen::Done(token, result),
         };
         self.seen.send(seen).unwrap();
+        if let (Some(data), Some(react)) = (received, self.react.as_mut()) {
+            react(cx, token, data);
+        }
     }
 
     fn after_completions(&mut self, _cx: &mut Context<'_, Job>) {
@@ -112,13 +164,24 @@ impl Server {
     /// 리슨 소켓 하나와 스레드 `threads`개로 띄운다.
     pub fn start(threads: usize) -> Server {
         Server::with(
-            Builder::new()
+            builder()
                 .threads(threads)
                 .listen("127.0.0.1:0".parse().unwrap()),
         )
     }
 
     pub fn with(builder: Builder) -> Server {
+        let server = Server::launch(builder);
+        check_io(&server.runtime);
+        server
+    }
+
+    /// poll 길로 띄운다. 길에 따라 달라지는 것을 보는 poll 전용 테스트가 쓴다.
+    pub fn with_poll(builder: Builder) -> Server {
+        Server::launch(builder.io(Io::Poll))
+    }
+
+    fn launch(builder: Builder) -> Server {
         let (seen, seen_rx) = mpsc::channel();
         let runtime = builder
             .start(move |_cx| Tester {
@@ -126,6 +189,8 @@ impl Server {
                 sending: Vec::new(),
                 held: Vec::new(),
                 after: false,
+                react: None,
+                keep: None,
             })
             .unwrap();
         Server {

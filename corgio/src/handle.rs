@@ -12,6 +12,7 @@ use std::sync::Arc;
 /// 메시지 큐에 들어가는 것.
 pub(crate) enum Mail<M> {
     /// 리슨 소켓을 가진 스레드가 수락해서 이 스레드에 맡긴 연결. 아직 어느 Poll에도 등록된 적이 없다.
+    /// io_uring 길에서는 스레드마다 제 리슨 소켓에서 수락하므로 쓰이지 않는다.
     Accepted { listener: usize, stream: TcpStream },
     /// [`Handle::send`]로 보낸 메시지.
     Message(M),
@@ -27,6 +28,9 @@ pub(crate) struct Remote<M> {
 pub(crate) enum Wake {
     /// 그 스레드의 Poll에 등록한 mio waker.
     Mio(Waker),
+    /// io_uring 길: 그 스레드가 링에 `Read`를 걸어 둔 eventfd.
+    #[cfg(all(target_os = "linux", feature = "uring"))]
+    EventFd(std::os::fd::OwnedFd),
 }
 
 impl Wake {
@@ -34,6 +38,8 @@ impl Wake {
     pub(crate) fn wake(&self) -> io::Result<()> {
         match self {
             Wake::Mio(waker) => waker.wake(),
+            #[cfg(all(target_os = "linux", feature = "uring"))]
+            Wake::EventFd(fd) => crate::uring::wake(fd),
         }
     }
 }

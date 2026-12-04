@@ -9,7 +9,8 @@ use crate::common::{
 use crate::peer::{blocking_listener, Certs, Mode, PeerRuntime};
 use corgio::tls::rustls::pki_types::CertificateDer;
 use corgio::tls::rustls::{
-    AlertDescription, CertificateError, ClientConnection, Connection, Error,
+    AlertDescription, CertificateError, ClientConnection, Connection, Error, NamedGroup,
+    ProtocolVersion,
 };
 use socket2::SockRef;
 use std::io::{ErrorKind, Read, Write};
@@ -107,6 +108,13 @@ fn handshake_results_are_read_from_the_connection() {
         let certificates: &[CertificateDer<'_>] = client.conn.peer_certificates().unwrap();
         assert_eq!(certificates, slice::from_ref(&pki.leaf));
         assert_eq!(client.conn.alpn_protocol(), Some(&b"mysql"[..]));
+        // aws-lc-rs만 켜면 TLS 1.3은 양자내성 하이브리드 그룹으로 키를 나눈다.
+        if cfg!(all(feature = "aws-lc-rs", not(feature = "ring")))
+            && versions[0].version == ProtocolVersion::TLSv1_3
+        {
+            let group = client.conn.negotiated_key_exchange_group().unwrap().name();
+            assert_eq!(group, NamedGroup::X25519MLKEM768);
+        }
         // 서버 핸들러가 `TlsStream::connection`으로 읽은 것.
         let id = server.first_link();
         let (version, alpn, sni) = server.call(move |peer, _cx| {

@@ -2,14 +2,14 @@
 //! 작은 메시지가 오가고, 보내기만 닫은 클라이언트도 나머지를 받고, 이벤트 버퍼보다 많은 이벤트도 잃지 않는다.
 //! 뒤의 셋은 옛 준비 방식 테스트(`tests/echo.rs`)에서 옮겼다.
 
-use crate::common::{connect, TIMEOUT};
+use crate::common::{builder, connect, TIMEOUT};
+use corgio::Runtime;
 use corgio::{Buf, Completion, Context, Handler, Sock};
-use corgio::{Builder, Runtime};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::thread;
 
-// 연결마다 보내는 바이트 수. 버퍼(64 KiB)보다 커서 여러 번 받고 여러 번 보낸다.
+// 연결마다 보내는 바이트 수. 한 번 읽기(`read_size`)보다 커서 여러 번 받고 여러 번 보낸다.
 const LEN: usize = 1024 * 1024;
 const CLIENTS: usize = 4;
 
@@ -74,7 +74,7 @@ impl Handler for Echo {
 
 #[test]
 fn echoes_large_payloads_on_many_connections() {
-    let runtime = Builder::new()
+    let runtime = builder()
         .threads(2)
         .listen("127.0.0.1:0".parse().unwrap())
         .start(|_cx| Echo { conns: Vec::new() })
@@ -109,11 +109,39 @@ fn echoes_large_payloads_on_many_connections() {
     runtime.join().unwrap();
 }
 
+/// B-8. 잡는 결함: 버퍼 크기가 기본값이 아닐 때 받은 바이트의 범위나 보낼 범위가 버퍼 크기와 어긋나 바이트를 잃거나
+/// 바꾼다. 16 KiB·64 KiB·256 KiB 버퍼에서 1 MiB를 돌려받는다(`read_size`는 정하지 않아 `max(64 KiB, buffer_size)`).
+#[test]
+fn echoes_one_mebibyte_at_every_buffer_size() {
+    for size in [16 << 10, 64 << 10, 256 << 10] {
+        let runtime = builder()
+            .threads(1)
+            .buffer_size(size)
+            .listen("127.0.0.1:0".parse().unwrap())
+            .start(|_cx| Echo { conns: Vec::new() })
+            .unwrap();
+        let payload = payload(LEN);
+        let mut stream = connect(runtime.local_addrs()[0]);
+        let mut reader = stream.try_clone().unwrap();
+        let reading = thread::spawn(move || {
+            let mut echoed = vec![0; LEN];
+            reader.read_exact(&mut echoed).unwrap();
+            echoed
+        });
+        stream.write_all(&payload).unwrap();
+        let echoed = reading.join().unwrap();
+        assert!(echoed == payload, "echo differs at buffer size {size}");
+        drop(stream);
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+}
+
 // 옮긴 테스트의 스레드 수.
 const THREADS: usize = 3;
 
 fn start(event_capacity: usize) -> (Runtime<()>, SocketAddr) {
-    let runtime = Builder::new()
+    let runtime = builder()
         .threads(THREADS)
         .event_capacity(event_capacity)
         .listen("127.0.0.1:0".parse().unwrap())

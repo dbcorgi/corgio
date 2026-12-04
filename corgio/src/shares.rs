@@ -50,12 +50,14 @@ pub const DEFAULT_SHARE: u32 = 100;
 /// 나누는 것은 받은 바이트다.
 ///
 /// - 받기가 걸린 소켓이 있는 그룹이 둘 이상일 때만 나눈다. 그런 그룹이 하나 이하이면 몫을 보지 않고 받기가
-///   걸린 소켓마다 루프 한 바퀴에 버퍼 하나씩 읽는다. 만든 그룹 수가 아니라 받기가 걸린 그룹 수로 센다.
+///   걸린 소켓마다 루프 한 바퀴에 한 번 읽는다(버퍼 하나, 직전 읽기가 버퍼를 꽉 채웠으면 `read_size`만큼). 만든
+///   그룹 수가 아니라 받기가 걸린 그룹 수로 센다.
 /// - 나눌 때는 루프 한 바퀴에 읽는 바이트를 상한(512 KiB, 마지막 받기 하나만큼 넘을 수 있다)까지 두고, 읽을
 ///   것이 있는 그룹들이 그 바이트를 몫에 비례해 나눠 받는다. 읽을 것이 있는 그룹이 하나뿐이면 그 그룹이 다
 ///   받는다. 쉬던 그룹은 몫을 모아 두지 못한다.
-/// - 한 바퀴에 소켓 하나는 버퍼 하나(64 KiB)까지만 읽는다. 그래서 몫은 읽을 소켓이 한 바퀴의 상한을 채울
-///   만큼(8개) 넘을 때 작동하고, 바쁜 소켓이 그보다 적은 그룹은 몫보다 덜 받을 수 있다.
+/// - 한 바퀴에 소켓 하나는 한 번 읽기(많아야 `read_size`, 기본 64 KiB)까지만 읽는다. 그래서 몫은 읽을 소켓이 한
+///   바퀴의 상한을 채울 만큼(기본값에서 8개) 넘을 때 작동하고, 바쁜 소켓이 그보다 적은 그룹은 몫보다 덜 받을 수
+///   있다.
 /// - 핸들러 호출에 걸린 시간은 재지 않는다. 그래서 바이트 하나에 드는 일이 무거운 그룹(TLS를 쓴다, 받은
 ///   것을 해석한다)은 몫보다 CPU를 더 쓴다.
 /// - 보내기, 타이머, 메시지, 수락은 몫과 상관없이 전해진다.
@@ -185,6 +187,11 @@ impl<T> Shares<T> {
         Ok(())
     }
 
+    /// 그룹의 몫. 죽은 번호면 `NotFound`다.
+    pub(crate) fn share(&self, group: Group) -> io::Result<u32> {
+        Ok(self.state(group)?.share)
+    }
+
     /// 그룹을 없앤다. 죽은 번호면 `NotFound`, 기본 그룹이면 `InvalidInput`, 등록된 소스가 남아 있으면
     /// `ResourceBusy`이고, 어느 쪽이든 아무것도 바꾸지 않는다.
     ///
@@ -312,6 +319,23 @@ impl<T> Shares<T> {
     /// 모든 그룹의 큐에 들어 있는 것의 수.
     pub(crate) fn queued(&self) -> usize {
         self.queued
+    }
+
+    /// 모든 그룹의 큐를 비워 든 것을 `into` 뒤에 붙인다. 가상 시간이 작은 그룹부터, 그룹 안에서는 넣은 순서다.
+    ///
+    /// 매기지 않고, 가상 시간과 `floor`, 앞서 일한 그룹(`running`)도 건드리지 않는다. [`pop`](Shares::pop)으로
+    /// 꺼내 비우면 `floor`가 남은 그룹 가운데 가장 큰 가상 시간까지 올라, 다음에 넣을 때 모든 그룹이 같은
+    /// 선에서 다시 시작한다(쌓인 앞섬이 지워진다).
+    pub(crate) fn drain(&mut self, into: &mut Vec<T>) {
+        if let Some(slot) = self.running {
+            let state = self.slots[slot].state.as_mut().expect("running group");
+            into.extend(state.queue.drain(..));
+        }
+        while let Some(Reverse((_, slot))) = self.active.pop() {
+            let state = self.slots[slot].state.as_mut().expect("active group");
+            into.extend(state.queue.drain(..));
+        }
+        self.queued = 0;
     }
 
     /// 살아 있는 그룹의 수. 기본 그룹이 있으므로 1 이상이다.

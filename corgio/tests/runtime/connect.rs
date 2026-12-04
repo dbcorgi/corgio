@@ -50,10 +50,17 @@ fn a_refused_connection_ends_with_an_error_and_its_sock_is_closed_by_the_handler
 
 // 브로드캐스트 주소로는 그 자리에서 연결하지 못한다(Linux는 ENETUNREACH나 EACCES, macOS는 EAFNOSUPPORT).
 // Windows에서 어떻게 되는지는 확인하지 못했다.
+//
+// poll 전용: poll 길은 `connect(2)`를 그 자리에서 불러 실패를 곧바로 안다. io_uring 길은 소켓만 그 자리에서
+// 만들고 맺기는 링에서 하므로, 이 실패는 살아 있는 번호의 `Done(Err)`로 온다.
 #[test]
 #[cfg(unix)]
 fn a_connection_that_fails_at_once_returns_a_dead_sock() {
-    let server = Server::start(1);
+    let server = Server::with_poll(
+        corgio::Builder::new()
+            .threads(1)
+            .listen("127.0.0.1:0".parse().unwrap()),
+    );
     let addr = "255.255.255.255:80".parse().unwrap();
     let kind = server.call(0, move |_t, cx| {
         let sock = cx.connect(addr, 1);

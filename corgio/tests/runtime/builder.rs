@@ -1,7 +1,7 @@
 //! 설정: 기본값, 잘못된 값, 핸들러를 만드는 함수가 불리는 방식. 옛 준비 방식 테스트(`tests/builder.rs`)에서
 //! 옮겼다.
 
-use crate::common::{connect, TIMEOUT};
+use crate::common::{builder, connect, TIMEOUT};
 use corgio::{Buf, Builder, Completion, Context, Handler, Sock};
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
@@ -21,12 +21,56 @@ impl Handler for Idle {
 
 #[test]
 fn zero_values_are_rejected() {
-    for builder in [
-        Builder::new().threads(0),
-        Builder::new().threads(1).event_capacity(0),
-    ] {
+    for builder in [builder().threads(0), builder().threads(1).event_capacity(0)] {
         let error = builder.start(|_cx| Idle).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+}
+
+/// B-7. 잡는 결함: 버퍼 크기·한 번 읽기·버퍼 메모리의 규칙을 검사하지 않거나 경계값을 거절한다.
+#[test]
+fn buffer_settings_are_checked_at_start() {
+    const KIB: usize = 1024;
+    let base = || builder().threads(1);
+    let rejected = [
+        // 버퍼 크기: 범위 밖, 2의 거듭제곱 아님.
+        ("buffer_size", base().buffer_size(8 * KIB)),
+        (
+            "buffer_size",
+            base().buffer_size(1024 * KIB).read_size(1024 * KIB),
+        ),
+        (
+            "buffer_size",
+            base().buffer_size(48 * KIB).read_size(96 * KIB),
+        ),
+        // 한 번 읽기: 버퍼보다 작음, 배수 아님, 512 KiB 넘음.
+        ("read_size", base().read_size(8 * KIB)),
+        ("read_size", base().read_size(40 * KIB)),
+        ("read_size", base().read_size(1024 * KIB)),
+        // 버퍼 수: 64개 미만, 65536개 넘음.
+        ("buffer_memory", base().buffer_memory(63 * 16 * KIB)),
+        ("buffer_memory", base().buffer_memory(65537 * 16 * KIB)),
+    ];
+    for (rule, builder) in rejected {
+        let error = builder.start(|_cx| Idle).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{rule}: {error}");
+        assert!(error.to_string().contains(rule), "{rule}: {error}");
+    }
+    let accepted = [
+        base().buffer_size(16 * KIB).read_size(16 * KIB),
+        base()
+            .buffer_size(512 * KIB)
+            .read_size(512 * KIB)
+            .buffer_memory(64 * 512 * KIB),
+        // `read_size`를 정하지 않으면 `max(64 KiB, buffer_size)`라 큰 버퍼만 정해도 된다.
+        base().buffer_size(128 * KIB),
+        base().buffer_memory(64 * 16 * KIB),
+        base().buffer_memory(65536 * 16 * KIB),
+    ];
+    for builder in accepted {
+        let runtime = builder.start(|_cx| Idle).unwrap();
+        runtime.stop();
+        runtime.join().unwrap();
     }
 }
 
@@ -34,7 +78,7 @@ fn zero_values_are_rejected() {
 fn bind_failure_is_returned_from_start() {
     // 이미 쓰이고 있는 주소에는 묶을 수 없다. 오류를 돌려줄 때 스레드는 남아 있지 않다.
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
-    let result = Builder::new()
+    let result = builder()
         .threads(2)
         .listen(taken.local_addr().unwrap())
         .start(|_cx| Idle);
@@ -129,7 +173,7 @@ fn factory_can_connect_attach_and_create_groups() {
     let mut attached_peer = other.accept().unwrap().0;
     attached_peer.set_read_timeout(Some(TIMEOUT)).unwrap();
 
-    let runtime = Builder::new()
+    let runtime = builder()
         .threads(1)
         .start(move |cx| {
             let group = cx.create_group(200).unwrap();

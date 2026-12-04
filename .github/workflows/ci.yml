@@ -37,6 +37,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy -p corgio --all-targets --locked -- -D warnings
       - run: cargo clippy -p corgio --all-targets --locked --features aws-lc-rs,tls12,logging -- -D warnings
+      # io_uring 길(Linux). Windows에서는 아무것도 끌려오지 않고 컴파일되는지 본다.
+      - run: cargo clippy -p corgio --all-targets --locked --features uring -- -D warnings
 
   test:
     strategy:
@@ -51,6 +53,14 @@ jobs:
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo test -p corgio --locked --no-fail-fast
       - run: cargo test -p corgio --locked --no-fail-fast --features aws-lc-rs,tls12,logging
+      # io_uring 길과 같은 빌드의 poll 길. 러너에서 io_uring을 쓸 수 있는지는 모르므로 요구하지 않는다
+      # (CORGIO_TEST_REQUIRE_URING을 두지 않는다). 어느 길로 돌았는지는 로그의 `corgio: io:` 줄에 남는다.
+      - if: runner.os == 'Linux'
+        run: cargo test -p corgio --locked --no-fail-fast --features uring
+      - if: runner.os == 'Linux'
+        run: cargo test -p corgio --locked --no-fail-fast --features uring
+        env:
+          CORGIO_TEST_IO: poll
 
   # 다른 암호화 백엔드(ring)로 TLS를 빌드하고 테스트한다. 앞의 것은 tls12·logging 없이 TLS 1.3만 쓰는 경로다.
   test-ring:
@@ -81,6 +91,7 @@ jobs:
       - run: cargo check --workspace --all-targets --locked
       - run: cargo check -p corgio --all-targets --locked
       - run: cargo check -p corgio --all-targets --locked --features aws-lc-rs,tls12,logging
+      - run: cargo check -p corgio --all-targets --locked --features uring
 
   # 공개 API에 mio의 타입이 없는지 본다. --no-deps로 만든 문서는 시그니처의 외부 타입을 링크 없이 그려
   # 잡히지 않으므로, 의존성까지 문서를 만들고 corgio의 문서에서 mio의 문서로 가는 링크가 없는지 본다.

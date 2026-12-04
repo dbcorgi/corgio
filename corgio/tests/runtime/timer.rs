@@ -4,7 +4,8 @@
 //! 수 있어서, 라이브러리 안의 단위 테스트(`poll::run::tests`)가 본다. 옛 준비 방식 테스트(`tests/timer.rs`)에서
 //! 옮겼다.
 
-use corgio::{Builder, Completion, Context, Handler, Runtime, Sock, TimerId};
+use crate::common::builder;
+use corgio::{Completion, Context, Handler, Runtime, Sock, TimerId};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -63,7 +64,7 @@ struct Fixture {
 
 fn start() -> Fixture {
     let (fired, fires) = mpsc::channel();
-    let runtime = Builder::new()
+    let runtime = builder()
         .threads(1)
         .start(move |_cx| Probe {
             fired: fired.clone(),

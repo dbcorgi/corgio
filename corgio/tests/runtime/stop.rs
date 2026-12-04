@@ -2,7 +2,8 @@
 //! 전체가 멈춘다. 옛 준비 방식 테스트(`tests/stop.rs`)에서 옮겼다. 자던 스레드가 곧바로 끝나는지는
 //! `runtime`의 `stop_ends_idle_threads_promptly`가 본다.
 
-use corgio::{Builder, Completion, Context, Handler, Sock};
+use crate::common::builder;
+use corgio::{Completion, Context, Handler, Sock};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
@@ -45,7 +46,7 @@ impl Drop for Probe {
 fn start() -> (corgio::Runtime<&'static str>, Arc<AtomicUsize>) {
     let dropped = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&dropped);
-    let runtime = Builder::new()
+    let runtime = builder()
         .threads(THREADS)
         .listen("127.0.0.1:0".parse().unwrap())
         .start(move |_cx| Probe {

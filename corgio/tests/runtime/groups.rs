@@ -5,9 +5,9 @@
 //! 빠지는지는 크레이트 안 테스트(`poll::run::tests`)가 본다. 여기서는 루프백 연결로 끝에서 끝까지
 //! 돌려 넉넉한 범위로 본다.
 
-use crate::common::{connect, TIMEOUT};
-use corgio::{Builder, Group, Runtime, DEFAULT_SHARE};
+use crate::common::{builder, connect, TIMEOUT};
 use corgio::{Completion, Context, Handler, Sock, TimerId};
+use corgio::{Group, Runtime, DEFAULT_SHARE};
 use std::io::{self, ErrorKind, Write};
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -138,7 +138,7 @@ fn start(shares: Option<[u32; 2]>, arm: [bool; 2]) -> Fixture {
     let (seen, seen_rx) = mpsc::channel();
     let counted = Arc::clone(&bytes);
     let any = "127.0.0.1:0".parse().unwrap();
-    let runtime = Builder::new()
+    let runtime = builder()
         .threads(1)
         .listen(any)
         .listen(any)
@@ -194,12 +194,6 @@ impl Fixture {
         }
     }
 
-    // `listener`번 리슨 소켓에 아무것도 보내지 않는 연결을 맺는다.
-    fn idle(&mut self, listener: usize) {
-        let (client, _, _) = self.accept(listener);
-        self.silent.push(client);
-    }
-
     fn received(&self) -> [u64; 2] {
         [self.bytes[0].load(Relaxed), self.bytes[1].load(Relaxed)]
     }
@@ -250,8 +244,8 @@ fn ratio([a, b]: [u64; 2]) -> f64 {
 
 // 이 테스트가 잡는 결함: 몫이 받은 바이트를 나누는 데 쓰이지 않음.
 //
-// 소켓 하나는 한 바퀴에 버퍼 하나만 읽히므로, 몫은 읽을 소켓이 한 바퀴의 바이트(`R`, 버퍼 8개)를 넘을 때
-// 나뉜다. 그래서 그룹마다 연결을 8개 둔다.
+// 소켓 하나는 한 바퀴에 한 번(기본 `read_size` 64 KiB)만 읽히므로, 몫은 읽을 소켓이 한 바퀴의 바이트(`R`, 한 번
+// 읽기 8개)를 넘을 때 나뉜다. 그래서 그룹마다 연결을 8개 둔다.
 #[test]
 fn shares_one_to_three_divide_the_bytes_one_to_three() {
     let mut fixture = start(Some([100, 300]), [true; 2]);
@@ -274,8 +268,8 @@ fn shares_one_to_three_divide_the_bytes_one_to_three() {
 
 // 이 테스트가 잡는 결함: 몫을 나누지 않음, 그룹이 아니라 소켓을 돌아가며 읽음.
 //
-// B의 연결 수는 한 바퀴에 제 몫(`R`의 절반, 버퍼 4개)을 채울 만큼이다. 연결이 그보다 적은 그룹은 소켓마다
-// 바퀴에 버퍼 하나씩만 받는다.
+// B의 연결 수는 한 바퀴에 제 몫(`R`의 절반, 한 번 읽기 4개)을 채울 만큼이다. 연결이 그보다 적은 그룹은 소켓마다
+// 바퀴에 한 번 읽기만 받는다.
 #[test]
 fn equal_shares_divide_the_bytes_by_group_not_by_connection() {
     let mut fixture = start(Some([DEFAULT_SHARE; 2]), [true; 2]);
@@ -296,7 +290,7 @@ fn equal_shares_divide_the_bytes_by_group_not_by_connection() {
         (0.5..2.0).contains(&grouped),
         "groups gave B/A = {grouped:.2}"
     );
-    // 그룹이 없으면 연결마다 버퍼 하나씩이라 연결 수의 비율(4 / 16)에 가깝다.
+    // 그룹이 없으면 연결마다 한 번 읽기씩이라 연결 수의 비율(4 / 16)에 가깝다.
     assert!(
         (0.15..0.35).contains(&ungrouped),
         "no groups gave B/A = {ungrouped:.2}"
@@ -306,25 +300,61 @@ fn equal_shares_divide_the_bytes_by_group_not_by_connection() {
 // 이 테스트가 잡는 결함: 쉬는 그룹의 몫만큼 한 바퀴의 바이트를 비워 둠.
 //
 // A의 연결은 한 바퀴의 바이트를 채울 만큼(8개) 둔다. 몫은 같다. 쉬는 B의 몫만큼 비워 두면 A는 절반을 받는다.
+// 한 런타임 안에서 B의 받기를 걸었다(몫을 나눔) 끊었다(나누지 않음) 하며 이웃한 창을 번갈아 재고, 이웃한 한
+// 쌍마다 비율(나눌 때 / 나누지 않을 때)을 낸 뒤 그 중앙값을 본다. 쌍의 순서는 ABBA로 번갈아(나눔,
+// 나누지 않음, 나누지 않음, 나눔, …) 다른 프로세스의 부하가 시간에 따라 바뀌는 추세가 한쪽에 쏠리지 않게 한다.
 #[test]
 fn a_group_alone_with_data_receives_as_much_as_without_the_other_group() {
-    // 두 그룹 모두 받기가 걸려 있다(몫을 나눈다). B의 상대는 아무것도 보내지 않는다.
+    // 이웃한 창의 쌍 수. ABBA가 같은 수만큼 들게 짝수다.
+    const PAIRS: usize = 6;
+    // B의 받기를 끊는 요청의 토큰.
+    const CANCEL: u64 = 1 << 20;
     let mut fixture = start(Some([DEFAULT_SHARE; 2]), [true; 2]);
     fixture.pour(0, 8);
-    fixture.idle(1);
-    let alone = fixture.received_during(WINDOW, false)[0];
+    // B의 상대는 아무것도 보내지 않는다. 받기가 걸려 있으면 두 그룹이 몫을 나눈다.
+    let (client, token, sock) = fixture.accept(1);
+    fixture.silent.push(client);
+    // 받기가 시작될 때까지 기다린다(첫 창이 시작 바퀴를 재지 않게).
+    fixture.received_during(Duration::ZERO, false);
+    let measure = |fixture: &Fixture| {
+        let before = fixture.received()[0];
+        thread::sleep(WINDOW);
+        fixture.received()[0] - before
+    };
+    // B의 받기를 끊는다(흐름 있는 그룹이 A 하나라 나누지 않는다).
+    let cancel = |fixture: &mut Fixture| {
+        fixture.call(move |_split, cx| cx.cancel_recv(sock, CANCEL));
+        for _ in 0..2 {
+            match fixture.next() {
+                Seen::Ended(at, Err(_)) if at == token => {}
+                Seen::Done(CANCEL, Ok(())) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+    };
+    // (나눌 때, 나누지 않을 때)의 쌍. 짝수 번째 쌍은 B의 받기가 걸린 채 시작하고, 홀수 번째는 끊긴 채 시작한다.
+    let mut pairs = Vec::new();
+    for pair in 0..PAIRS {
+        if pair % 2 == 0 {
+            let alone = measure(&fixture);
+            cancel(&mut fixture);
+            pairs.push((alone, measure(&fixture)));
+        } else {
+            let only = measure(&fixture);
+            fixture.call(move |_split, cx| cx.recv(sock, token));
+            pairs.push((measure(&fixture), only));
+        }
+    }
     fixture.stop();
-
-    // 같은 연결이되 B 그룹에 연결이 없다(나누지 않는다).
-    let mut fixture = start(Some([DEFAULT_SHARE; 2]), [true; 2]);
-    fixture.pour(0, 8);
-    let only = fixture.received_during(WINDOW, false)[0];
-    fixture.stop();
-
-    let part = alone as f64 / only as f64;
+    let mut parts: Vec<f64> = pairs
+        .iter()
+        .map(|&(alone, only)| alone as f64 / only as f64)
+        .collect();
+    parts.sort_unstable_by(f64::total_cmp);
+    let part = (parts[PAIRS / 2 - 1] + parts[PAIRS / 2]) / 2.0;
     assert!(
         part >= 0.7,
-        "with an idle group A got {part:.2} of its bytes"
+        "with an idle group A got {part:.2} of its bytes (pairs (alone, only) {pairs:?}, parts {parts:.2?})"
     );
 }
 
@@ -490,7 +520,7 @@ fn median(mut delays: Vec<Duration>) -> Duration {
     delays[delays.len() / 2]
 }
 
-// 몫이 같은 두 그룹에 쉬지 않고 쓰는 연결을 한 바퀴의 바이트(`R`, 버퍼 8개)를 채울 만큼보다 많이(그룹마다
+// 몫이 같은 두 그룹에 쉬지 않고 쓰는 연결을 한 바퀴의 바이트(`R`, 한 번 읽기 8개)를 채울 만큼보다 많이(그룹마다
 // 16개) 두어, 스레드가 쉬지 않고 몫을 나누며 받게 한다.
 fn saturated() -> Fixture {
     let mut fixture = start(Some([DEFAULT_SHARE; 2]), [true; 2]);

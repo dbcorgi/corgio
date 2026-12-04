@@ -96,12 +96,16 @@ fn without_resume_nothing_more_arrives_and_with_it_everything_does() {
 
 // 이 테스트가 잡는 결함: `ENOBUFS`로 끝난 받기를 연결 오류로 다룸, 버퍼가 돌아온 뒤 다시 걸지 않음. 핸들러가
 // 스레드의 버퍼를 모두 쥔 채 상대가 보낸다.
+//
+// poll 전용: `alloc`으로 버퍼를 다 꺼내 받기를 굶긴다. io_uring 길은 그룹 묶음에 넣어 둔 버퍼를 `alloc`이 꺼내지
+// 못하고, 핸들러가 받은 버퍼를 돌려주면 그것이 다시 묶음으로 가므로 받기가 굶지 않는다(공용 풀 바닥은
+// `uring::run`의 A-9가 본다).
 #[test]
 fn running_out_of_buffers_then_resuming_keeps_every_byte() {
     let pki = Pki::new();
     let data = payload(LEN);
     for versions in versions() {
-        let server = Server::start(Some((pki.server_config(versions), Policy::COLLECT)));
+        let server = Server::start_poll(Some((pki.server_config(versions), Policy::COLLECT)));
         let mut client = client(server.addr(), pki.client_config(versions));
         finish_handshake(&mut client).unwrap();
         let id = server.first_conn();

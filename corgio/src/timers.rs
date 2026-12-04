@@ -23,6 +23,20 @@ const _: () = assert!(usize::BITS == 64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TimerId(usize);
 
+#[cfg(test)]
+thread_local! {
+    /// 이 스레드의 런타임 코드가 [`now`]로 시계를 읽은 횟수. 타이머가 없는 바퀴가 시계를 읽지 않는지 테스트가
+    /// 본다.
+    pub(crate) static CLOCK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// 지금 시각. 런타임 코드는 시계를 이 함수로만 읽는다. 시험 빌드에서는 읽은 횟수를 [`CLOCK_READS`]에 센다.
+pub(crate) fn now() -> Instant {
+    #[cfg(test)]
+    CLOCK_READS.with(|reads| reads.set(reads.get() + 1));
+    Instant::now()
+}
+
 impl TimerId {
     fn new(slot: usize, generation: u32) -> TimerId {
         TimerId((generation as usize) << 32 | slot)
@@ -42,8 +56,8 @@ impl TimerId {
 pub(crate) enum Owner {
     /// 핸들러가 건 타이머. 걸 때 받은 값과 함께 [`Handler::timer`](crate::Handler::timer)로 간다.
     Handler(usize),
-    /// poll 길이 수락에 실패한 뒤 건 재시도 타이머. 울리면 이 스레드의 이 자리(그 스레드가 가진 리슨 소켓
-    /// 목록의 위치)의 리슨 소켓이 다시 수락한다.
+    /// 수락에 실패한 뒤 건 재시도 타이머. 울리면 이 스레드의 이 자리(그 스레드가 가진 리슨 소켓 목록의
+    /// 위치)의 리슨 소켓이 다시 수락한다(io_uring 길은 multishot accept를 다시 건다).
     ListenRetry(usize),
 }
 

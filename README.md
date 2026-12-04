@@ -18,11 +18,11 @@ A connection handed to a thread never leaves that thread. Between threads there 
 
 | | |
 |---|---|
-| **Execution model** | The thread count is fixed at startup, and each thread has its own mio Poll |
+| **Execution model** | The thread count is fixed at startup, and each thread has its own mio Poll, or its own io_uring ring with the `uring` feature on Linux |
 | **Programming model** | The handler puts requests into its `Context`; the runtime does the I/O and calls the user's `Handler` with each completion on the thread that owns the socket |
 | **Contents** | A single crate, `corgio`, with connection accept and thread placement, runtime-owned buffers, timers, byte shares between groups within a thread, messages between threads, and CPU pinning with automatic NUMA placement. TLS (`corgio::tls`) is an optional feature (see "Features" below) |
-| **Dependencies** | mio, plus `libc` (Linux) and `windows-sys` (Windows) called directly for CPU pinning (both the same versions mio uses). The TLS features (`aws-lc-rs`, `ring`) add [rustls](https://github.com/rustls/rustls) |
-| **Safety** | `unsafe` appears only in the two OS-call modules for CPU pinning and reading the CPU layout (`affinity`, `topology`). `corgio::tls` uses `#![forbid(unsafe_code)]` |
+| **Dependencies** | mio, plus `libc` (Linux) and `windows-sys` (Windows) called directly for CPU pinning (both the same versions mio uses). The TLS features (`aws-lc-rs`, `ring`) add [rustls](https://github.com/rustls/rustls). The `uring` feature adds [io-uring](https://github.com/tokio-rs/io-uring) and socket2 on Linux only |
+| **Safety** | `unsafe` appears only in the two OS-call modules for CPU pinning and reading the CPU layout (`affinity`, `topology`), and in the `uring` module of the `uring` feature (the buffer ring's memory, ring submissions, file descriptors from the kernel, the eventfd). `corgio::tls` uses `#![forbid(unsafe_code)]` |
 | **Status** | 0.1.0, not yet published. The public API may change |
 
 ## Design
@@ -31,7 +31,7 @@ In a server that receives requests, forwards them to a backend, and returns the 
 
 So in corgio the thread that receives a request processes it to the end. Two tools let the connections within a thread share its time fairly.
 
-- **Per-round limits**: In one round of the event loop the runtime reads at most one buffer (64 KiB) per socket and delivers at most 256 completions, so a busy connection cannot hold the thread.
+- **Per-round limits**: In one round of the event loop the runtime reads each socket once (one buffer, or `read_size` worth of buffers after a read that filled its buffers) and delivers at most 256 completions, so a busy connection cannot hold the thread. On the io_uring path a socket can receive several buffers of its group's ring in one round.
 - **Groups and shares**: Sockets are put into groups, and each group gets a share. When several groups have receives pending, the bytes received in a round are split in proportion to their shares.
 
 ### Use cases
@@ -104,7 +104,7 @@ flowchart TB
 
 - Threads share no state. Poll, sockets, buffers, timers, groups, and connection state all belong to one thread. So handlers and their state need not be `Send`, and there is nothing to lock. With `Balance::FewestSources`, the threads share only one atomic per thread that counts its sockets.
 - The only path between threads is a message queue. It is used only when thread 0 hands an accepted connection to another thread, and when a handler sends a message (a detached socket included) to another thread. The sender pushes onto the message queue and wakes the receiving thread.
-- A thread with nothing to do sleeps. It waits in Poll until the next event or the nearest timer deadline, and does not wake periodically.
+- A thread with nothing to do sleeps. It waits in Poll until the next event or the nearest timer deadline, and does not wake periodically. The one exception is returning buffer memory: while more than 4 MiB of buffers have memory attached, the thread wakes once every 10 seconds to look for unused memory, and every 10 ms while it has some to return.
 
 ### Module layout
 
@@ -120,6 +120,8 @@ flowchart TB
     PR["poll::run"]
     PS["poll::socks"]
     PW["poll::wait"]
+    UR["uring::run<br/>[uring]"]
+    US["uring::socks<br/>[uring]"]
     L["listen"]
     HD["handler"]
     HA["handle"]
@@ -128,6 +130,12 @@ flowchart TB
     FL["flows"]
     SH["shares"]
     B --> R --> PR
+    R --> UR
+    UR --> PW
+    UR --> HD
+    HD --> US
+    US --> BF
+    US --> FL
     PR --> PW
     PR --> L
     PR --> HD
@@ -142,12 +150,14 @@ flowchart TB
     TS["tls::TlsStream<br/>[aws-lc-rs or ring]"]
   end
   M["mio<br/>[external library]"]
+  IU["io-uring<br/>[external library]"]
   RT["rustls<br/>[external library]"]
   U -->|"implements"| HD
   U -->|"uses"| TS
   TS -->|"requests through"| HD
   PS --> M
   PW --> M
+  US --> IU
   TS --> RT
 ```
 
@@ -158,18 +168,19 @@ flowchart TB
 | `poll::run` | The event loop of one thread, repeating the "Event loop cycle" below |
 | `poll::socks` | The socket table: each socket's pending requests, the reading done for them, and the queue of completions to deliver |
 | `poll::wait` | Each thread's Poll, waker, and message queue, and how long to wait in Poll |
+| `uring` (feature `uring`, Linux) | The io_uring path: `probe` (choosing the path with a test ring), `ring` (one `io_uring_enter` per round), `pool` (the shared buffer pool), `rings` (a registered receive ring per group, refilled each round with only what it uses), `socks` (the socket table and the request table), `listen` (an SO_REUSEPORT listening socket and multishot accept per thread), `run` (the event loop) |
 | `listen` | Hands connections accepted by the listening sockets to threads, round-robin or to the thread with the fewest sockets. If an accept fails for lack of file descriptors, it retries 0.5 seconds later |
 | `handler` | The `Handler` trait users implement, the `Context` lent to each call, and `Completion` |
 | `handle` | Used outside the runtime threads to send messages or stop the runtime |
 | `timers` | Per-thread timers: set, cancel, and move deadlines |
-| `buf` | The runtime-owned buffers (`Buf`, 2048 of 64 KiB per thread) and their state |
+| `buf` | The runtime-owned buffers (`Buf`, by default 8192 of 16 KiB per thread), the buffer settings, and the buffer state |
 | `flows` | Counts the groups that have receives pending and splits a round's bytes between them |
 | `shares` | Gives the next read to the group with the smallest bytes received divided by share |
 | `tls` | Handles TLS on top of a runtime-owned socket. Uses only `corgio`'s public API and rustls |
 
 ### Event loop cycle
 
-A thread repeats the order below forever. Each round reads at most one buffer per socket and delivers at most 256 completions, so timers, messages, and the stop flag are not delayed even when some connections have a lot to receive.
+A thread repeats the order below forever. Each round reads each socket once and delivers at most 256 completions, so timers, messages, and the stop flag are not delayed even when some connections have a lot to receive. (On the io_uring path a socket can receive several buffers of its group's ring in one round.)
 
 ```mermaid
 flowchart LR
@@ -202,12 +213,14 @@ sequenceDiagram
   E->>H: completed(Recv: buffer from the backend socket)
   H->>E: send(client socket, the same buffer)
   E->>C: write the response
-  Note over E,H: A receive reads at most one buffer per socket in a round,<br/>so a long response comes as several Recv completions
+  Note over E,H: A receive reads each socket once in a round, one Recv completion per buffer,<br/>so a long response comes as several Recv completions
 ```
 
 ## Performance
 
 Measured on Linux with an example that passes bytes unchanged between clients and Redis (`examples/redis_relay.rs`). The comparison is a forwarding program with the same structure (one thread per core) built on tokio. All values in this section were measured with the readiness-based implementation that came before the completion model; to be re-measured.
+
+The io_uring path is measured in step 7.
 
 | Load (16-byte GET) | corgio — CPU per command | tokio — CPU per command | Throughput | Latency p99 |
 |---|---|---|---|---|
@@ -260,7 +273,7 @@ On a two-socket AWS c7i.48xlarge (192 vCPU, one NUMA node per socket), we also m
 | **Operating systems** | Linux (epoll), macOS (kqueue), Windows (IOCP) |
 | **Architectures** | Only targets with 64-bit pointers are supported. Other targets do not compile |
 | **Rust** | 1.88 or later. CI compiles with this version on all three OSes |
-| **io_uring** | Not used yet. Linux uses epoll. `Io::Uring` returns `Unsupported` |
+| **io_uring** | With the `uring` feature, on Linux 6.1 or later whose kernel has the fix for a bug that loses multishot receive wakeups and leaves connections stuck: 6.1.175, 6.6.140, 6.12.86, 6.18.20, 6.19.10 or later in those series, or 7.0 or later. `Io::Auto` (the default) uses io_uring when the kernel version passes and a test ring works, and prints `corgio: io: io_uring`; when the kernel is older, seccomp blocks it (as Docker's default profile does) or the kernel lacks something, it falls back to the poll path and prints `corgio: io: poll (io_uring unavailable: <stage>: <reason>)`. `Io::Uring` fails to start instead of falling back. Without the feature, or on other OSes, `Io::Uring` returns `Unsupported` |
 | **mio** | The public API has no mio types. The runtime owns the sockets and the handler holds only their numbers (`corgio::Sock`). So corgio's public API stays the same even when mio's major version changes |
 | **CI** | Format check, static analysis (clippy), tests on Linux, macOS, and Windows, and TLS tests with two crypto providers (aws-lc-rs, ring) |
 
@@ -288,11 +301,12 @@ There is a single crate, `corgio`, and no features are enabled by default. Witho
 
 | Feature | Enables |
 |---|---|
-| `aws-lc-rs` | `corgio::tls`, with aws-lc-rs as the crypto backend. |
-| `ring` | Same as `aws-lc-rs`, with ring as the backend. |
+| `aws-lc-rs` | `corgio::tls`, with aws-lc-rs as the crypto backend. As in rustls's defaults, TLS 1.3 prefers the post-quantum hybrid key exchange `X25519MLKEM768`. |
+| `ring` | Same as `aws-lc-rs`, with ring as the backend. ring has no ML-KEM, so key exchange is not post-quantum. |
 | `tls12` | Allows TLS 1.2 (TLS 1.3 only when off). Does not enable the TLS module by itself. |
 | `logging` | rustls logging through the `log` crate. Does not enable the TLS module by itself. |
 | `tls` | `corgio::tls` without a backend. The backend features enable it, so it is usually not listed. |
+| `uring` | The io_uring path (`Io::Uring`, and `Io::Auto` picks it when available). Linux 6.1.175, 6.6.140, 6.12.86, 6.18.20, 6.19.10 or later in those series, or 7.0 or later. On other OSes it compiles and pulls in nothing. |
 
 Enable only one of the two backend features. The reason is in "rustls and crypto backends" below.
 
@@ -302,7 +316,7 @@ Implement `Handler` and start it with `Builder`. There is one handler per thread
 
 - Every request carries a user token (`0..=MAX_TOKEN`), which comes back unchanged with its completion.
 - Every request ends with exactly one last completion: `Recv` with `more` false, `Sent`, or `Done`. Completions are delivered after the request method returns, never inside it.
-- Received and sent bytes travel in runtime buffers (`Buf`, 2048 of 64 KiB per thread). Give a received buffer back with `release` when done with it; a buffer being sent can be released after its `Sent` arrives.
+- Received and sent bytes travel in runtime buffers (`Buf`, by default 8192 of 16 KiB per thread; set with `Builder::buffer_size` and `Builder::buffer_memory`). Give a received buffer back with `release` when done with it; a buffer being sent can be released after its `Sent` arrives.
 - A request on a closed or detached `Sock` does not panic; it ends with `NotFound`.
 
 Here is a server that counts and discards the bytes it receives. All Rust code in this document is compiled and run by `cargo test` as doctests.
@@ -387,6 +401,36 @@ With the default (`Balance::RoundRobin`), connections accepted by the listening 
 - **Accuracy**: Approximate. With several listening sockets, threads accepting at the same time can pick the same thread.
 - **`RoundRobin`**: Counts nothing.
 
+## Buffers
+
+Each thread has its own pool of runtime buffers. Three `Builder` settings shape it; `start` checks them together and returns `InvalidInput`, with the rule in the message, if one is broken.
+
+| Setting | Default | Allowed | Why |
+|---|---|---|---|
+| `buffer_size(bytes)` | 16 KiB | a power of two from 16 KiB to 512 KiB | 512 KiB is what one dividing round reads; a larger buffer leaves nothing to divide |
+| `read_size(bytes)` | 64 KiB or `buffer_size`, whichever is larger | a multiple of `buffer_size`, at most 512 KiB | same as above |
+| `buffer_memory(bytes)` | 128 MiB | `buffer_memory / buffer_size` buffers, from 64 to 65536 | a buffer number is 16 bits |
+
+- A buffer takes memory when it is first used. On Linux and macOS `buffer_memory` reserves that much address space per thread up front (memory is attached on use); if it cannot be reserved, `start` returns the OS error. On Windows each buffer is allocated when it is first used.
+- Unused buffer memory goes back to the OS: each thread keeps its peak use over the last 10 seconds plus 10% (at least 4 MiB) and returns the rest of its free buffers, oldest first. How it is returned on each OS is in the crate documentation ("길에 따라 달라지는 것", item 6).
+- On the io_uring path with Linux 6.12 or later, receive buffer rings are registered with `IOU_PBUF_RING_INC`, so the kernel packs consecutive receives into one buffer: each `Recv` completion carries a piece of a buffer that cannot be filled further, and the buffer returns to the pool after all its pieces are released and the kernel is done with it. Group limits and `held` count buffers, not pieces.
+- On the poll path a socket whose last read filled its buffers reads `read_size / buffer_size` buffers with one `readv` next time, and each buffer arrives as its own `Recv` completion. On the io_uring path `read_size` has no per-socket effect.
+
+### Group buffer limit
+
+A group can hold at most `buffers × share / (sum of the shares of the groups with receives pending)` receive buffers at once (at least 1). With one such group the limit is every buffer. A receive of a group at its limit waits quietly and continues when one of the group's buffers comes back or the limit rises (another group stops receiving); only an empty shared pool ends a receive with `ENOBUFS`. `cx.buffer_stats(group)` reports `held`, `limit` and `deferred` (receives that waited for buffers); `cx.buffer_stats_total()` does the same for the thread.
+
+**Do not hold received buffers while waiting for the rest of a message.** Copy a large message into application memory and release each `Buf` right away. A group whose handler keeps its buffers stops receiving at its limit, and stays stopped until it releases them; a growing `deferred` shows this state. HAProxy warns of the same risk for its buffer limit (`tune.buffers.limit`: "in certain situations of sustained shortage, some tasks may freeze until their timeout expires").
+
+The more groups receive at once, the smaller each group's limit. With the default 8192 buffers (128 MiB ÷ 16 KiB) and equal shares:
+
+| Groups receiving | Limit per group |
+|---|---|
+| 10 | 819 buffers (about 12.8 MiB) |
+| 100 | 81 buffers (about 1.3 MiB) |
+
+If that is too small for your messages, raise `buffer_memory`. On the io_uring path every group with a receive pending also keeps one standby buffer in its ring, so the number of groups receiving at once cannot exceed the buffer count.
+
 ## Timers
 
 Timers are per thread and fire only on the thread that set them. A timer fires once and is done.
@@ -397,7 +441,7 @@ Timers are per thread and fire only on the thread that set them. A timer fires o
 
 A timer never fires before its deadline and fires at most once. Cancelling or moving a timer by the ID of one that has already fired or been cancelled returns `false` and does nothing. The thread checks for due timers on every round of the event loop, so timers are not delayed even on a busy thread.
 
-A thread with nothing to do sleeps until the nearest deadline, or indefinitely if there are no timers. However, it never sleeps longer than 1,000,000 seconds (about 11.6 days) at a time. So a thread with only timers further out than that wakes once per that interval and goes back to sleep.
+A thread with nothing to do sleeps until the nearest deadline, or indefinitely if there are no timers. However, it never sleeps longer than 1,000,000 seconds (about 11.6 days) at a time. So a thread with only timers further out than that wakes once per that interval and goes back to sleep. Returning buffer memory is the other exception: while more than 4 MiB of buffers have memory attached, the thread wakes once every 10 seconds, and every 10 ms while it has memory to return.
 
 If the duration given to `set_timer_after` is too large to add to the current time (such as `Duration::MAX`), it does not panic; instead it sets a timer that never fires. That ID is still valid, so it can be cancelled or given a deadline with `reset_timer`.
 
@@ -455,7 +499,7 @@ fn main() -> std::io::Result<()> {
 
 ## Groups and shares
 
-Without groups, a thread reads one buffer per socket with a receive pending in each round. A side with 100 busy connections receives 100 times as much as a side with 1, and when many connections move large data, other connections' short requests wait behind them. Groups prevent this skew. User code decides how to group connections (by peer, user, request type, and so on).
+Without groups, a thread reads each socket with a receive pending once in each round. A side with 100 busy connections receives 100 times as much as a side with 1, and when many connections move large data, other connections' short requests wait behind them. Groups prevent this skew. User code decides how to group connections (by peer, user, request type, and so on).
 
 - `cx.create_group(share)`: Creates a group on this thread and returns a `Group`. The share is an integer from 1 to `MAX_SHARE` (10000) and is used only as a ratio to other groups.
 - `cx.set_group(sock, group)`: Moves a socket into that group. Call it before putting a receive on the socket; it returns `ResourceBusy` while a receive is pending. A socket enters the default group (`Group::default()`, initial share `DEFAULT_SHARE` = 100) when it joins the thread's table.
@@ -466,9 +510,11 @@ Groups are per thread. Their IDs are valid only on the thread that created them,
 
 What is divided is the bytes received.
 
-- Bytes are divided only when two or more groups have a socket with a receive pending. With one such group or none, the thread ignores shares and reads one buffer per socket with a receive pending in each round. It counts groups with receives pending, not groups created.
-- When dividing, a round reads up to 512 KiB (it may exceed that by one last receive), and the groups that have something to read split those bytes in proportion to their shares. If only one group has something to read, it receives them all. A group that was idle cannot save up its share.
-- A socket reads at most one buffer (64 KiB) in a round. So shares take effect when the sockets with something to read exceed what fills a round (8 of them), and a group with fewer busy sockets than that may receive less than its share.
+- Bytes are divided only when two or more groups have a socket with a receive pending. With one such group or none, the thread ignores shares and reads each socket with a receive pending once in each round. It counts groups with receives pending, not groups created.
+- When dividing, a round reads up to 512 KiB (the last read may exceed that by less than one buffer), and the groups that have something to read split those bytes in proportion to their shares. If only one group has something to read, it receives them all. A group that was idle cannot save up its share.
+- A socket reads once in a round, at most `read_size` (64 KiB by default). So shares take effect when the sockets with something to read exceed what fills a round (8 of them by default), and a group with fewer busy sockets than that may receive less than its share.
+- On the io_uring path each group has a receive ring, and what is divided is the buffers put into the rings: a round puts up to `512 KiB / buffer_size` buffers (32 by default) into the rings in proportion to the shares and charges each buffer at its full size. A group ring with a receive pending that used nothing last round also gets one standby buffer outside that budget, so a short request of an idle group does not wait for the budget; a ring the budget ran out on does not count as idle. The buffers left in a ring go back to the shared pool once no receive is pending on that ring.
+- On the io_uring path a thread can create 65535 groups (the default group aside). Each group with a receive pending holds one standby buffer, so the number of groups with receives pending at once cannot exceed the thread's buffer count.
 - Time spent in handler calls is not measured. So a group whose bytes are expensive to handle (TLS, parsing) uses more CPU than its share.
 - Sends, timers, messages, and accepts are delivered regardless of shares.
 
@@ -602,6 +648,7 @@ cargo run --release -p corgio-examples --example redis_relay -- \
 - `-backend-tls -backend-ca FILE [-backend-name NAME]`: Connects to the target over TLS. `-backend-ca` (PEM of trusted CAs) is required, and `-backend-name` is the name to verify in the certificate (default: the host of `TARGET`).
 - `-cpus LIST` / `-auto fill|interleave`: Pins thread i to the ith CPU of `LIST`, or to CPUs chosen from the machine's NUMA layout (`Placement::Auto`).
 - `-balance fewest`: Hands connections to the thread with the fewest sockets (both client side and target side). The default is round-robin.
+- `-io auto|uring|poll`: The runtime's I/O path (`corgio::Io`). Default `auto`. The io_uring path needs `--features uring` (for example `cargo run --release -p corgio-examples --features uring --example redis_relay -- ... -io uring`). The startup line prints the path chosen as `io=`.
 
 With TLS enabled, `-connect-timeout-ms` covers not only the TCP connection to the target but also until the TLS handshakes on both sides complete. Connections not fully established within it are closed.
 

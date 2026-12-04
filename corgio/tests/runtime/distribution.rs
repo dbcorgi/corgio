@@ -2,7 +2,7 @@
 //! 테스트(`tests/distribution.rs`)에서 옮겼다.
 
 use crate::common::connect;
-use corgio::{Buf, Builder, Completion, Context, Handler, Sock};
+use corgio::{Buf, Builder, Completion, Context, Handler, Io, Sock};
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
@@ -63,6 +63,8 @@ fn connections_are_assigned_round_robin() {
     let counters = Arc::clone(&accepted);
     let any = "127.0.0.1:0".parse().unwrap();
     let runtime = Builder::new()
+        // 돌아가며 맡기기(`Balance::RoundRobin`)는 poll 길의 약속이다. io_uring 길은 커널이 SO_REUSEPORT로 나눈다.
+        .io(Io::Poll)
         .threads(THREADS)
         .listen(any)
         .listen(any)
@@ -103,6 +105,8 @@ fn burst_larger_than_one_accept_turn_is_fully_accepted() {
     let accepted: Arc<[AtomicUsize]> = (0..THREADS).map(|_| AtomicUsize::new(0)).collect();
     let counters = Arc::clone(&accepted);
     let runtime = Builder::new()
+        // 돌아가며 맡기기(`Balance::RoundRobin`)는 poll 길의 약속이다. io_uring 길은 커널이 SO_REUSEPORT로 나눈다.
+        .io(Io::Poll)
         .threads(THREADS)
         .listen("127.0.0.1:0".parse().unwrap())
         .start(move |_cx| Tag {

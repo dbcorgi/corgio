@@ -8,11 +8,33 @@
 // 않고 보고, 타이머가 제때 울리는지는 `tests/runtime/timer.rs`가 Windows에서도 본다.
 #![cfg(unix)]
 
-use corgio::{Builder, Completion, Context, Handler, Sock, TimerId};
+use corgio::{Builder, Completion, Context, Handler, Io, Runtime, Sock, TimerId};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+/// 테스트가 고른 길로 설정한 [`Builder`](`CORGIO_TEST_IO`: `poll`, `uring`, `auto`, 없으면 `auto`).
+/// `tests/runtime/common`의 같은 이름 함수와 같다.
+fn builder() -> Builder {
+    let io = match std::env::var("CORGIO_TEST_IO").as_deref() {
+        Err(_) | Ok("auto") => Io::Auto,
+        Ok("poll") => Io::Poll,
+        Ok("uring") => Io::Uring,
+        Ok(other) => panic!("CORGIO_TEST_IO must be poll, uring or auto, not {other:?}"),
+    };
+    Builder::new().io(io)
+}
+
+/// 런타임이 테스트가 요구한 길로 도는지 단언한다.
+fn check_io<M>(runtime: &Runtime<M>) {
+    if std::env::var("CORGIO_TEST_REQUIRE_URING").as_deref() == Ok("1") {
+        assert_eq!(runtime.io(), Io::Uring, "CORGIO_TEST_REQUIRE_URING=1");
+    }
+    if std::env::var("CORGIO_TEST_IO").as_deref() == Ok("poll") {
+        assert_eq!(runtime.io(), Io::Poll, "CORGIO_TEST_IO=poll");
+    }
+}
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 // 타이머의 지연과, 그보다 훨씬 짧은 신호 간격.
@@ -53,7 +75,7 @@ impl Handler for Alarm {
 fn timer_fires_on_time_while_signals_keep_interrupting_poll() {
     let (fired, fires) = mpsc::channel();
     let (thread_id, thread_ids) = mpsc::channel();
-    let runtime = Builder::new()
+    let runtime = builder()
         .threads(1)
         .start(move |_cx| {
             // SAFETY: pthread_self는 인자가 없고 실패하지 않는다. 부른 스레드 자신의 식별자를 돌려준다.
@@ -63,6 +85,7 @@ fn timer_fires_on_time_while_signals_keep_interrupting_poll() {
             }
         })
         .unwrap();
+    check_io(&runtime);
     let event_loop = thread_ids.recv_timeout(TIMEOUT).unwrap();
 
     let handler = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;

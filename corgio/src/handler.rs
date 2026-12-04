@@ -1,6 +1,6 @@
 //! [`Handler`]와, 핸들러가 요청을 넣는 [`Context`], 요청의 결과 [`Completion`].
 
-use crate::buf::{Buf, Buffers};
+use crate::buf::{Buf, BufferStats, Buffers};
 use crate::handle::Handle;
 use crate::poll::socks::Socks;
 use crate::shares::Group;
@@ -113,6 +113,20 @@ pub trait Handler {
 pub(crate) enum Backend<'a> {
     /// epoll·kqueue·IOCP 위에서 런타임이 읽고 쓰는 길.
     Poll(&'a mut Socks),
+    /// io_uring 길: 요청을 링에 넣고 완료 큐에서 결과를 거둔다.
+    #[cfg(all(target_os = "linux", feature = "uring"))]
+    Uring(&'a mut crate::uring::socks::Socks),
+}
+
+// 길의 소켓 표에서 같은 이름의 메서드를 부른다. 두 길의 소켓 표는 요청 메서드의 이름과 모양이 같다.
+macro_rules! on_backend {
+    ($backend:expr, $socks:ident => $body:expr) => {
+        match $backend {
+            Backend::Poll($socks) => $body,
+            #[cfg(all(target_os = "linux", feature = "uring"))]
+            Backend::Uring($socks) => $body,
+        }
+    };
 }
 
 /// 핸들러가 런타임에 요청을 넣는 곳. 핸들러의 메서드마다 그 스레드의 것이 넘어온다.
@@ -137,18 +151,51 @@ pub(crate) enum Backend<'a> {
 /// 2. **흐름.** 받기([`recv`](Context::recv), [`recv_once`](Context::recv_once))가 걸린 소켓은 그 받기가 끝날
 ///    때까지(EOF, 오류, 버퍼 부족, 한 번 받기의 끝, 취소, 닫기) 그 그룹의 흐름 하나다. 흐름이 하나라도 있는
 ///    그룹을 「흐름 있는 그룹」이라 한다. 기본 그룹도 같다. 만든 그룹 수는 상관없다.
-/// 3. **읽는 방식.** 흐름 있는 그룹이 하나 이하이면 몫을 보지 않고, 루프 한 바퀴에 받기가 걸린 소켓마다 버퍼
-///    하나씩 읽는다. 둘 이상이면 한 바퀴에 읽는 바이트를 512 KiB 남짓(마지막 받기 하나만큼 넘을 수 있다)까지
-///    두고, 그 바이트를 그룹의 몫대로 나눠 읽는다. 소켓 하나는 한 바퀴에 많아야 버퍼 하나를 읽는다. 이번
-///    바퀴에 읽지 못한 소켓은 다음 바퀴에 먼저 읽는다. 어느 방식이든 핸들러가 받는 완료의 모양은 같고, 방식이
-///    바뀐다고 걸린 연속 받기가 끝나지 않는다.
+/// 3. **읽는 방식.** 흐름 있는 그룹이 하나 이하이면 몫을 보지 않고, 루프 한 바퀴에 받기가 걸린 소켓마다 한 번씩
+///    읽는다. 둘 이상이면 한 바퀴에 읽는 바이트를 512 KiB 남짓(마지막 읽기 하나가 버퍼 하나 미만만큼 넘을 수
+///    있다)까지 두고, 그 바이트를 그룹의 몫대로 나눠 읽는다. 소켓 하나는 한 바퀴에 한 번 읽는다. 한 번 읽기는 버퍼
+///    하나이고, 직전 읽기가 버퍼를 꽉 채웠으면 버퍼 `read_size / buffer_size`개다
+///    ([`Builder::read_size`](crate::Builder::read_size)). 이번
+///    바퀴에 읽지 못한 소켓은 다음 바퀴에 먼저 읽는다. 어느 방식이든 핸들러가 받는 완료의 모양은 같고(받은 버퍼마다
+///    완료 하나), 방식이 바뀐다고 걸린 연속 받기가 끝나지 않는다.
+///
+///    io_uring 길은 그룹마다 받기 묶음이 있고, 소켓의 받기는 늘 그 묶음에서 버퍼를 받는다(커널의 multishot
+///    받기). 받는 양은 바퀴 끝에 묶음에 채우는 버퍼 수로 정해진다. 흐름 있는 그룹이 하나 이하이면 지난 바퀴에
+///    쓴 만큼(묶음이 비면 두 배로, 256개까지) 채우므로 한 바퀴에 소켓 하나에서 버퍼가 여러 개 올 수 있다.
+///    둘 이상이면 바퀴당 버퍼 `512 KiB ÷ buffer_size`개(기본 32개)를 몫대로 나눠 채운다. 받기가 걸렸고 지난 바퀴에
+///    쓴 것이 없는 그룹 묶음에는 이 예산 밖으로 대기용 버퍼 1개를 둔다. 묶음이 비어 받기가 멈춰도 핸들러에는
+///    보이지 않고, 채운 뒤 이어 받는다. 방식이 바뀌어도 걸린 받기는 그대로다. 묶음에 넣어 둔 버퍼는 그 묶음으로
+///    걸린 받기가 모두 끝나면 공용 풀로 돌아온다.
 /// 4. **나누는 것.** 받은 바이트다. 몫을 나누는 동안 읽을 것이 있는 그룹이 여럿이면 받는 바이트가 몫에
 ///    비례하고, 하나뿐이면 그 그룹이 다 받는다. 쉬던 그룹은 몫을 모아 두지 못한다.
-///    다만 한 바퀴에 소켓 하나는 버퍼 하나(64 KiB)까지만 읽는다. 그래서 몫은 읽을 소켓이 한 바퀴의 상한을
-///    채울 만큼(512 KiB ÷ 64 KiB = 8개) 넘을 때 작동하고, 바쁜 소켓이 그 그룹 몫의 바이트를 채울 만큼 없는
-///    그룹은 몫보다 덜 받을 수 있다.
+///    다만 한 바퀴에 소켓 하나는 한 번(많아야 `read_size`, 기본 64 KiB)만 읽는다. 그래서 몫은 읽을 소켓이 한
+///    바퀴의 상한을 채울 만큼(기본 512 KiB ÷ 64 KiB = 8개) 넘을 때 작동하고, 바쁜 소켓이 그 그룹 몫의 바이트를
+///    채울 만큼 없는 그룹은 몫보다 덜 받을 수 있다.
+///
+///    io_uring 길은 받은 바이트가 아니라 그 그룹 묶음에 채운 버퍼 수(하나에 `buffer_size`)를 매긴다. 버퍼 하나에
+///    그보다 적게 담길 수 있어 바이트는 상한만 지켜진다.
 /// 5. **나누지 않는 것.** 핸들러 호출에 걸린 시간은 재지 않는다. 바이트 하나에 드는 일이 무거운 그룹(TLS를
 ///    쓴다)은 몫보다 CPU를 더 쓴다. 보내기, 타이머, 메시지, 수락은 몫과 상관없이 전해진다.
+/// 6. **그룹 버퍼 한도.** 그룹이 받기로 함께 쥘 수 있는 버퍼 수는 `버퍼 수 × 몫 ÷ 흐름 있는 그룹의 몫 합`(1 이상)
+///    이다(io_uring 길은 그룹 묶음에 넣어 둔 버퍼도 센다). 흐름 있는 그룹이 하나면 모든 버퍼다. 한도에 이른 그룹의
+///    받기는 끝나지 않고 조용히 기다리다가, 그 그룹의 버퍼가 돌아오거나 한도가 올라가면(다른 그룹의 받기가 모두
+///    끝나거나 그룹이 없어짐) 이어 받는다. 공용 풀 자체가 바닥났을 때만 `Recv(Err(ENOBUFS), false)`로 끝난다.
+///    [`buffer_stats`](Context::buffer_stats)가 그룹의 `held`·`limit`·`deferred`를 준다.
+///
+///    **받은 [`Buf`]를 쥔 채 메시지의 나머지를 기다리지 않는다.** 큰 메시지는 앱 메모리로 옮기고 `Buf`를 바로
+///    돌려준다. 버퍼를 쥔 채 기다리면 그 그룹의 받기는 한도에서 멈추고, 돌려줄 때까지 멈춰 있다. `deferred`가
+///    늘면 이 상태다. HAProxy도 같은 장치(`tune.buffers.limit`)에 대해 「오래 모자라면 task가 timeout까지 멈출 수
+///    있다」고 경고한다.
+///
+///    받는 그룹이 많을수록 그룹 하나의 한도는 작다. 기본 버퍼 8192개(128 MiB ÷ 16 KiB)를 같은 몫의 그룹이 나누면:
+///
+///    | 받는 그룹 수 | 그룹당 한도 |
+///    |---|---|
+///    | 10 | 819개(약 12.8 MiB) |
+///    | 100 | 81개(약 1.3 MiB) |
+///
+///    모자라면 [`Builder::buffer_memory`](crate::Builder::buffer_memory)를 올린다. io_uring 길은 받기가 걸린 그룹마다
+///    대기용 버퍼 하나를 묶음에 넣어 두므로, 동시에 받는 그룹 수는 버퍼 수를 넘을 수 없다.
 pub struct Context<'a, M> {
     pub(crate) backend: Backend<'a>,
     pub(crate) buffers: &'a Buffers,
@@ -161,14 +208,13 @@ pub struct Context<'a, M> {
 }
 
 impl<M> Context<'_, M> {
+    /// poll 길의 소켓 표. poll 길의 루프만 부른다.
     pub(crate) fn socks(&mut self) -> &mut Socks {
-        let Backend::Poll(socks) = &mut self.backend;
-        socks
-    }
-
-    fn socks_ref(&self) -> &Socks {
-        let Backend::Poll(socks) = &self.backend;
-        socks
+        match &mut self.backend {
+            Backend::Poll(socks) => socks,
+            #[cfg(all(target_os = "linux", feature = "uring"))]
+            Backend::Uring(_) => unreachable!("the poll socket table on the io_uring path"),
+        }
     }
 
     fn add_source(&self) {
@@ -185,7 +231,13 @@ impl<M> Context<'_, M> {
 
     /// 받은 연결을 이 스레드의 소켓 표에 넣는다(`TCP_NODELAY`, 등록). 넣으면 소켓 수에 더한다.
     pub(crate) fn adopt(&mut self, stream: mio::net::TcpStream) -> io::Result<Sock> {
-        let sock = self.socks().adopt(stream)?;
+        let sock = match &mut self.backend {
+            Backend::Poll(socks) => socks.adopt(stream)?,
+            #[cfg(all(target_os = "linux", feature = "uring"))]
+            Backend::Uring(_) => {
+                unreachable!("the io_uring path never hands a connection to another thread")
+            }
+        };
         self.add_source();
         Ok(sock)
     }
@@ -200,7 +252,7 @@ impl<M> Context<'_, M> {
     /// `Done(Ok)`로 안다.
     pub fn connect(&mut self, addr: SocketAddr, token: u64) -> Sock {
         check_token(token);
-        let (sock, created) = self.socks().connect(addr, token);
+        let (sock, created) = on_backend!(&mut self.backend, socks => socks.connect(addr, token));
         if created {
             self.add_source();
         }
@@ -208,19 +260,22 @@ impl<M> Context<'_, M> {
     }
 
     /// 연속 받기를 건다. 받을 때마다 `Recv(Ok(Some(buf)), true)`가 오고, `more`가 거짓인 완료(EOF는
-    /// `Recv(Ok(None), false)`, 오류, 취소)가 오면 끝난다. 런타임은 루프 한 바퀴에 소켓 하나에서 버퍼 하나만
-    /// 읽는다.
+    /// `Recv(Ok(None), false)`, 오류, 취소)가 오면 끝난다. 런타임은 루프 한 바퀴에 소켓 하나를 한 번 읽는다(버퍼
+    /// 하나, 직전 읽기가 꽉 찼으면 `read_size`만큼 버퍼 여러 개, 받은 버퍼마다 완료 하나). io_uring 길에서는 그
+    /// 그룹 묶음에 채운 만큼 한 바퀴에 버퍼가 여러 개 올 수 있다([`Context`]의 「그룹과 몫」 3번).
     ///
-    /// 읽을 때 남은 버퍼가 없으면 `Recv(Err(ENOBUFS), false)`로 끝난다. 런타임은 소켓에 읽을 것이 남았다는
-    /// 표시를 그대로 두므로, 버퍼가 돌아온 뒤 다시 걸면 새 데이터가 오지 않아도 곧바로 받는다. 버퍼가 없는 채로
-    /// 곧바로 다시 걸면 바퀴마다 `ENOBUFS`로 헛돈다.
+    /// 읽을 때 공용 풀에 남은 버퍼가 없으면 `Recv(Err(ENOBUFS), false)`로 끝난다. 런타임은 소켓에 읽을 것이
+    /// 남았다는 표시를 그대로 두므로, 버퍼가 돌아온 뒤 다시 걸면 새 데이터가 오지 않아도 곧바로 받는다. 버퍼가
+    /// 없는 채로 곧바로 다시 걸면 바퀴마다 `ENOBUFS`로 헛돈다. io_uring 길에서 그룹 묶음만 빈 것은 받기를 끝내지
+    /// 않는다(런타임이 채운 뒤 이어 받는다).
     ///
     /// # Panics
     ///
-    /// 그 소켓에 받기가 이미 걸려 있으면 패닉한다.
+    /// 그 소켓에 받기가 이미 걸려 있으면 패닉한다([`cancel_recv`](Context::cancel_recv)한 받기는 걸려 있지 않은
+    /// 것으로 본다).
     pub fn recv(&mut self, sock: Sock, token: u64) {
         check_token(token);
-        self.socks().recv(sock, token, false);
+        on_backend!(&mut self.backend, socks => socks.recv(sock, token, false));
     }
 
     /// 한 번 받기를 건다. 버퍼 하나를 받으면 `Recv(Ok(Some(buf)), false)`로 끝난다. 그 밖에는
@@ -231,14 +286,24 @@ impl<M> Context<'_, M> {
     /// 그 소켓에 받기가 이미 걸려 있으면 패닉한다.
     pub fn recv_once(&mut self, sock: Sock, token: u64) {
         check_token(token);
-        self.socks().recv(sock, token, true);
+        on_backend!(&mut self.backend, socks => socks.recv(sock, token, true));
     }
 
     /// 그 소켓에 걸린 받기를 취소한다. 걸린 받기는 `Recv(Err(ECANCELED), false)`로 끝나고, 이 요청은
     /// `Done(Ok(()))`로 끝난다. 걸린 받기가 없으면 이 요청이 `Done(Err(NotFound))`로 끝난다.
+    ///
+    /// 이 요청 바로 뒤에 같은 소켓에 받기를 다시 걸 수 있다(두 길 모두). io_uring 길에서는 취소가 커널에 닿기
+    /// 전에 이미 받은 데이터가 `cancel_recv` 뒤에도 옛 받기의 `Recv(Ok(Some(buf)), true)`로 올 수 있고(poll
+    /// 길에서는 없다), 그 뒤에 `ECANCELED`와 `Done`이 온다. 다시 건 받기는 그 뒤에 받기 시작하므로 바이트의
+    /// 차례는 지켜진다.
+    ///
+    /// 취소와 같은 때 소켓 오류(상대의 리셋 등)가 나면 옛 받기가 `ECANCELED`가 아니라 그 오류로 끝날 수 있다(두
+    /// 길 모두). 소켓 오류는 한 번 읽으면 지워지므로, 다시 건 받기는 그 오류를 다시 보지 못하고 EOF를 볼 수 있다.
+    /// poll 길에서는 그때 이 요청이 `Done(Err(NotFound))`로 끝나고(받기가 오류로 이미 끝났다), io_uring 길에서는
+    /// `Done(Ok(()))`로 끝난다.
     pub fn cancel_recv(&mut self, sock: Sock, token: u64) {
         check_token(token);
-        self.socks().cancel_recv(sock, token);
+        on_backend!(&mut self.backend, socks => socks.cancel_recv(sock, token));
     }
 
     /// `buf`의 쓰는 범위를 보낸다. 보낸 수가 [`Completion::Sent`]로 온다(덜 보낼 수 있다). 그 완료가 올
@@ -251,7 +316,7 @@ impl<M> Context<'_, M> {
     /// 보내기는 하나다. 같은 버퍼가 이미 보내는 중이어도 패닉한다.
     pub fn send(&mut self, sock: Sock, buf: &Buf, token: u64) {
         check_token(token);
-        self.socks().send(sock, buf, token);
+        on_backend!(&mut self.backend, socks => socks.send(sock, buf, token));
     }
 
     /// 보내기를 끝낸다(`shutdown(Write)`, FIN). 결과가 [`Completion::Done`]으로 온다.
@@ -261,14 +326,18 @@ impl<M> Context<'_, M> {
     /// 그 소켓에 보내기가 걸려 있으면 패닉한다.
     pub fn shutdown_write(&mut self, sock: Sock, token: u64) {
         check_token(token);
-        self.socks().shutdown_write(sock, token);
+        on_backend!(&mut self.backend, socks => socks.shutdown_write(sock, token));
     }
 
     /// 소켓을 닫는다. 걸린 요청을 모두 `ECANCELED`로 끝내고, 등록을 해제하고, 소켓을 닫은 뒤 `Done(Ok(()))`가
     /// 온다. 완료는 이 순서로 온다. 번호는 이 자리에서 죽는다. 죽은 번호면 `Done(Err(NotFound))`다.
+    ///
+    /// io_uring 길에서는 걸린 요청에 취소를 넣고 소켓을 닫는 요청을 링에 넣는다. 취소가 닿기 전에 끝난 보내기,
+    /// 맺기, 쓰기 닫기는 그 결과로 끝나고, 받기는 그 사이에 받은 데이터를 버리고 `ECANCELED`(그 전에 EOF나 오류로
+    /// 끝났으면 그 결과)로 끝난다. 완료는 poll 길과 같은 차례로 오고, `Done`은 닫기의 결과다.
     pub fn close(&mut self, sock: Sock, token: u64) {
         check_token(token);
-        if self.socks().close(sock, token) {
+        if on_backend!(&mut self.backend, socks => socks.close(sock, token)) {
             self.remove_source();
         }
     }
@@ -276,7 +345,7 @@ impl<M> Context<'_, M> {
     /// 다음 바퀴를 기다리지 않게 하고, 다음 바퀴에 [`Handler::after_completions`]를 꼭 부르게 한다. 할 일을
     /// 나눠 할 때 쓴다. 버퍼가 없을 때 다시 해 보려고 쓰면 헛돈다. 버퍼는 다음 완료를 받은 뒤에 다시 해 본다.
     pub fn request_turn(&mut self) {
-        self.socks().request_turn();
+        on_backend!(&mut self.backend, socks => socks.request_turn());
     }
 
     /// 보낼 바이트를 담을 빈 버퍼를 꺼낸다. 남은 버퍼가 없으면 `None`이다([`Buffers::alloc`]).
@@ -304,9 +373,26 @@ impl<M> Context<'_, M> {
         self.buffers.release(buf);
     }
 
-    /// 남은 버퍼 수.
+    /// 공용 풀의 빈 버퍼 수([`Buffers::free`]). io_uring 길은 그룹 묶음에 넣어 둔 버퍼를 빼고 센다.
     pub fn free_buffers(&self) -> usize {
         self.buffers.free()
+    }
+
+    /// 그룹의 받기 버퍼 지표: 그 그룹이 받기로 쥔 버퍼 수(`held`), 그 한도(`limit`), 버퍼 때문에 미뤄진 받기 수
+    /// (`deferred`). 「그룹과 몫」의 6번.
+    ///
+    /// 흐름 없는 그룹의 `limit`는 그 그룹이 지금 받기를 걸면 받을 한도다.
+    ///
+    /// # Errors
+    ///
+    /// 죽은 그룹 번호면 [`NotFound`](io::ErrorKind::NotFound)다.
+    pub fn buffer_stats(&self, group: Group) -> io::Result<BufferStats> {
+        on_backend!(&self.backend, socks => socks.buffer_stats(group))
+    }
+
+    /// 스레드 전체의 받기 버퍼 지표. `limit`는 스레드의 버퍼 수이고, `deferred`는 없어진 그룹의 것도 센다.
+    pub fn buffer_stats_total(&self) -> BufferStats {
+        on_backend!(&self.backend, socks => socks.buffer_stats_total())
     }
 
     /// 이 스레드의 버퍼를 콜백 밖에서 다루는 손잡이.
@@ -316,12 +402,12 @@ impl<M> Context<'_, M> {
 
     /// 상대의 주소. 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)다.
     pub fn peer_addr(&self, sock: Sock) -> io::Result<SocketAddr> {
-        self.socks_ref().peer_addr(sock)
+        on_backend!(&self.backend, socks => socks.peer_addr(sock))
     }
 
     /// 이쪽의 주소. 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound)다.
     pub fn local_addr(&self, sock: Sock) -> io::Result<SocketAddr> {
-        self.socks_ref().local_addr(sock)
+        on_backend!(&self.backend, socks => socks.local_addr(sock))
     }
 
     /// 소켓을 이 스레드의 표에서 떼어 표준 라이브러리의 연결로 돌려준다. 등록을 해제하고 번호는 죽는다.
@@ -332,8 +418,10 @@ impl<M> Context<'_, M> {
     /// 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound), 걸린 요청(받기, 보내기, 맺는 중인 연결)이 있으면
     /// [`ResourceBusy`](io::ErrorKind::ResourceBusy)이고, 아무것도 바꾸지 않는다. 등록 해제가 실패하면 소켓은
     /// 닫히고 번호는 죽으며 그 오류를 돌려준다.
+    /// io_uring 길은 받기를 취소했거나 쓰기를 닫은 직후에도 그 마지막 완료가 올 때까지 `ResourceBusy`다(poll 길은
+    /// 그 자리에서 끝난다).
     pub fn detach(&mut self, sock: Sock) -> io::Result<std::net::TcpStream> {
-        let (detached, removed) = self.socks().detach(sock);
+        let (detached, removed) = on_backend!(&mut self.backend, socks => socks.detach(sock));
         if removed {
             self.remove_source();
         }
@@ -346,20 +434,24 @@ impl<M> Context<'_, M> {
     ///
     /// 논블로킹으로 바꾸지 못했거나 등록하지 못하면 그 오류를 돌려준다. 그때 소켓은 닫힌다.
     pub fn attach(&mut self, stream: std::net::TcpStream) -> io::Result<Sock> {
-        let sock = self.socks().attach(stream)?;
+        let sock = on_backend!(&mut self.backend, socks => socks.attach(stream))?;
         self.add_source();
         Ok(sock)
     }
 
     /// 몫이 `share`인 그룹을 이 스레드에 만든다. 몫은 1부터 [`MAX_SHARE`](crate::MAX_SHARE)까지다. 그룹
     /// 번호는 그것을 만든 스레드에서만 뜻이 있다. 나누는 것은 받은 바이트다([`Context`]의 「그룹과 몫」).
-    /// 한 바퀴에 소켓 하나는 버퍼 하나까지만 읽으므로, 바쁜 소켓이 적은 그룹은 몫보다 덜 받을 수 있다.
+    /// 한 바퀴에 소켓 하나는 한 번만 읽으므로, 바쁜 소켓이 적은 그룹은 몫보다 덜 받을 수 있다.
     ///
     /// # Errors
     ///
     /// 몫이 범위 밖이면 [`InvalidInput`](io::ErrorKind::InvalidInput)이고 그룹을 만들지 않는다.
+    /// io_uring 길에서는 스레드에서 만든 그룹이 이미 65535개면(기본 그룹 따로)
+    /// [`OutOfMemory`](io::ErrorKind::OutOfMemory)(문구 `too many groups on this thread`)이고, 그룹의 받기 묶음을
+    /// 등록하지 못하면 그 오류다. 받기가 걸린 그룹마다 대기용 버퍼를 1개 쥐므로 동시에 받기가 걸린 그룹 수는
+    /// 스레드의 버퍼 수를 넘을 수 없다.
     pub fn create_group(&mut self, share: u32) -> io::Result<Group> {
-        self.socks().create_group(share)
+        on_backend!(&mut self.backend, socks => socks.create_group(share))
     }
 
     /// 그룹의 몫을 바꾼다. 이 뒤에 매기는 바이트부터 새 몫으로 나눈다. 기본 그룹([`Group::default`])도 바꿀
@@ -370,7 +462,7 @@ impl<M> Context<'_, M> {
     /// 죽은 번호면 [`NotFound`](io::ErrorKind::NotFound), 몫이 범위 밖이면
     /// [`InvalidInput`](io::ErrorKind::InvalidInput)이고 아무것도 바꾸지 않는다.
     pub fn set_share(&mut self, group: Group, share: u32) -> io::Result<()> {
-        self.socks().set_share(group, share)
+        on_backend!(&mut self.backend, socks => socks.set_share(group, share))
     }
 
     /// 그룹을 없앤다. 이 뒤 `group`은 죽은 번호다.
@@ -383,7 +475,7 @@ impl<M> Context<'_, M> {
     /// [`close`](Context::close)나 [`detach`](Context::detach)로 자리를 떠나거나
     /// [`set_group`](Context::set_group)으로 옮겨야 그룹을 떠난다.
     pub fn remove_group(&mut self, group: Group) -> io::Result<()> {
-        self.socks().remove_group(group)
+        on_backend!(&mut self.backend, socks => socks.remove_group(group))
     }
 
     /// 소켓을 `group`으로 옮긴다. 같은 그룹이면 아무 일도 하지 않는다. 소켓은 처음에 기본 그룹에 들어 있다.
@@ -397,7 +489,7 @@ impl<M> Context<'_, M> {
     /// 그룹마다의 흐름 수가 어긋나고, 옛 그룹의 큐에 남은 소켓은 그 그룹을 없앨 때 버려지기 때문이다.
     /// 받기가 걸린 소켓을 죽은 그룹으로 옮기려 하면 `ResourceBusy`다.
     pub fn set_group(&mut self, sock: Sock, group: Group) -> io::Result<()> {
-        self.socks().set_group(sock, group)
+        on_backend!(&mut self.backend, socks => socks.set_group(sock, group))
     }
 
     /// `deadline`에 한 번 울릴 타이머를 이 스레드에 건다. 울리면 [`Handler::timer`]가 돌려받은 번호와
@@ -420,7 +512,10 @@ impl<M> Context<'_, M> {
     ///   약속하지 않는다.
     ///
     /// 타이머가 걸려 있지 않은 스레드는 일이 없으면 기한 없이 잔다. 걸려 있으면 가장 가까운 기한까지만
-    /// 자고, 주기적으로 깨지는 않는다.
+    /// 자고, 주기적으로 깨지는 않는다. 다만 실제 메모리가 붙은 버퍼가 4 MiB를 넘는 동안에는 10초마다 한 번 깨어
+    /// 쓰지 않는 메모리를 살피고, 돌려줄 것이 있는 동안에는 10 ms마다 깬다([`Builder::buffer_memory`]).
+    ///
+    /// [`Builder::buffer_memory`]: crate::Builder::buffer_memory
     pub fn set_timer(&mut self, deadline: Instant, data: usize) -> TimerId {
         self.timers.set(Some(deadline), Owner::Handler(data))
     }
@@ -470,6 +565,16 @@ impl<M> Context<'_, M> {
     /// 스레드에 메시지를 보내고 런타임을 멈추는 손잡이.
     pub fn handle(&self) -> &Handle<M> {
         self.handle
+    }
+
+    /// 이 스레드가 `io_uring_enter`를 부른 횟수. poll 길은 0이다. 테스트가 루프가 헛돌지 않는지 보는 데 쓴다.
+    #[doc(hidden)]
+    pub fn enters(&self) -> u64 {
+        match &self.backend {
+            Backend::Poll(_) => 0,
+            #[cfg(all(target_os = "linux", feature = "uring"))]
+            Backend::Uring(socks) => socks.enters(),
+        }
     }
 
     // 핸들러가 건, 아직 울리지 않은 타이머인지 본다. 런타임이 안에서 쓰는 타이머는 핸들러가 만지지 못한다.

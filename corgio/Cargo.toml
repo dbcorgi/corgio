@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
-description = "Thread-per-core event-loop runtime on mio: every thread owns its poller and its connections, with optional TLS streams"
+description = "Thread-per-core event-loop runtime on mio or io_uring: every thread owns its poller and its connections, with optional TLS streams"
 repository = "https://github.com/dbcorgi/corgio"
 readme = "../README.md"
-keywords = ["event-loop", "thread-per-core", "mio", "runtime", "tls"]
+keywords = ["event-loop", "thread-per-core", "io_uring", "runtime", "tls"]
 categories = ["asynchronous", "network-programming", "cryptography"]
 
 # 기본으로 켜진 기능은 없다. 코어만 쓰면 C 컴파일러가 필요 없다.
@@ -16,11 +16,15 @@ default = []
 # corgio::tls: TLS 스트림. 보통은 아래 암호화 백엔드 기능이 함께 켠다.
 tls = ["dep:rustls"]
 # 암호화 백엔드. 둘 가운데 하나만 켠다(둘 다 켜면 rustls의 기본 백엔드가 정해지지 않는다).
-aws-lc-rs = ["tls", "rustls/aws-lc-rs"]
+# aws-lc-rs는 rustls 기본값처럼 양자내성 키 교환(X25519MLKEM768)을 먼저 고른다.
+aws-lc-rs = ["tls", "rustls/aws-lc-rs", "rustls/prefer-post-quantum"]
 ring = ["tls", "rustls/ring"]
 # rustls의 TLS 1.2와 로그. tls 모듈을 켜지 않고, 켜져 있을 때만 rustls에 더한다.
 tls12 = ["rustls?/tls12"]
 logging = ["rustls?/logging"]
+# io_uring 길(Linux 6.1 이상). 아래 Linux 전용 의존성 둘을 켠다. 다른 OS에서 켜면 아무것도 끌려오지 않고, poll
+# 길만 있는 빌드와 같다.
+uring = ["dep:io-uring", "dep:socket2"]
 
 [dependencies]
 mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net"] }
@@ -30,6 +34,14 @@ rustls = { version = "0.23.46", default-features = false, features = ["std"], op
 # 쓴다. 둘 다 mio가 이미 쓰는 것과 같은 버전이라 의존성 그래프에 새로 드는 크레이트는 없다. windows-sys의
 # Win32_Foundation은 GetCurrentThread가 돌려주는 HANDLE 타입과 ERROR_INSUFFICIENT_BUFFER 때문에 둔다.
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+# uring 기능의 io_uring 길. io-uring은 링과 요청을, socket2는 SO_REUSEPORT 리슨 소켓과 connect 소켓 만들기를
+# 맡는다. socket2는 아래 dev-dependency와 같은 판이라 잠금 파일에 새로 드는 크레이트가 아니다.
+io-uring = { version = "0.7.17", optional = true }
+socket2 = { version = "0.6", features = ["all"], optional = true }
+
+# macOS의 버퍼 메모리(src/mem.rs: mmap, madvise). Linux와 같은 판이고 mio가 이미 쓰므로 새로 드는 크레이트가 아니다.
+[target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

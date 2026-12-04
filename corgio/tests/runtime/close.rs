@@ -3,13 +3,11 @@
 //! 받아 둔 소켓을 그 바퀴에 닫으면 그 소켓은 더 읽히지 않는다.
 
 use crate::common::*;
-use corgio::{Builder, Completion, Context, Handler, Sock};
+use corgio::{Completion, Context, Handler, Sock};
 use std::io::{ErrorKind, Read, Write};
 use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Duration;
-
-const CHUNK: usize = 64 * 1024;
 
 #[test]
 fn a_write_to_a_closed_sock_does_not_reach_the_connection_that_reuses_its_fd() {
@@ -50,11 +48,20 @@ fn close_cancels_pending_requests_and_a_closed_sock_answers_not_found() {
     // 클라이언트는 읽지 않는다. 쓰기가 막힐 때까지 보낸다.
     let (_client, sock) = server.accept();
     server.post(0, move |_t, cx| cx.recv(sock, 10));
-    let chunk = vec![7; CHUNK];
     let mut sent = 0;
     loop {
-        let bytes = chunk.clone();
-        server.post(0, move |t, cx| send_bytes(t, cx, sock, &bytes, 20));
+        // 버퍼 하나를 빈 곳 끝까지 채워 보낸다. 버퍼 크기 설정과 상관없이 버퍼 하나가 가득 찬다.
+        server.post(0, move |t, cx| {
+            let mut buf = cx.alloc().expect("a free buffer");
+            let len = {
+                let mut spare = cx.spare(&mut buf);
+                spare.fill(7);
+                spare.len()
+            };
+            buf.fill(len);
+            cx.send(sock, &buf, 20);
+            t.sending.push((20, buf));
+        });
         match server.quiet(Duration::from_millis(300)) {
             Some(Seen::Sent(20, Ok(n))) => sent += n,
             None => break,
@@ -190,10 +197,14 @@ impl Handler for CloseOnAccept {
 // 옛 준비 방식 테스트(`tests/stale_id.rs`의 `event_already_fetched_for_a_closed_id_is_dropped`)에서 옮겼다.
 // 한 바퀴의 Poll이 두 연결의 읽기 이벤트를 함께 받고, 같은 바퀴에서 받기를 읽기 전에 한쪽을 닫는다. 닫힌 쪽의
 // 받기는 취소로만 끝나고, 이미 받아 둔 이벤트로 읽히지 않는다.
+//
+// poll 전용: 「한 바퀴에서 수락이 읽기보다 먼저」라는 poll 루프의 순서에 기댄다. io_uring 길은 커널이 완료를
+// 낸 순서대로 전하므로, 닫기 전에 이미 받은 데이터가 수락보다 먼저 전해질 수 있다.
 #[test]
 fn event_already_fetched_for_a_closed_sock_is_dropped() {
     let (seen, seen_rx) = mpsc::channel();
-    let runtime = Builder::new()
+    let runtime = corgio::Builder::new()
+        .io(corgio::Io::Poll)
         .threads(1)
         .listen("127.0.0.1:0".parse().unwrap())
         .start(move |_cx| CloseOnAccept {

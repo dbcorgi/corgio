@@ -1,6 +1,7 @@
 //! poll 길의 기다리기: 스레드 하나의 자리(Poll, waker, 메시지 큐)와 Poll에서 기다릴 시간.
 
 use crate::handle::{Mail, Remote, Wake};
+use crate::timers;
 use mio::{Events, Poll, Token, Waker};
 use std::io::{self, ErrorKind};
 use std::sync::mpsc::{self, Receiver};
@@ -41,7 +42,7 @@ pub(crate) fn poll_timeout(busy: bool, next_deadline: Option<Instant>) -> Option
     if busy {
         return Some(Duration::ZERO);
     }
-    next_deadline.map(|deadline| wait_until(deadline, Instant::now()))
+    next_deadline.map(|deadline| wait_until(deadline, timers::now()))
 }
 
 /// 지금이 `now`일 때 `deadline`까지 Poll에서 기다릴 시간.

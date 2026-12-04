@@ -840,10 +840,13 @@ mod tests {
         }
     }
 
-    fn start(config: Arc<ServerConfig>, chunk: usize, ack: bool) -> Runtime<Job> {
+    // `buffer`는 런타임 버퍼 하나의 바이트다.
+    fn start(config: Arc<ServerConfig>, chunk: usize, ack: bool, buffer: usize) -> Runtime<Job> {
         Builder::new()
             .threads(1)
             .listen("127.0.0.1:0".parse().unwrap())
+            .buffer_size(buffer)
+            .read_size(buffer)
             .start(move |_cx| Probe {
                 config: Arc::clone(&config),
                 chunk,
@@ -927,12 +930,13 @@ mod tests {
     // 상대가 평문 200 KiB를 한 번에 보내고 핸들러는 차례마다 1 KiB만 읽으므로 평문 줄이 차서 암호문을 쥔다.
     // `read`가 `WouldBlock`이면 답을 보내고 그 `Sent`가 온 뒤에 `resume`하므로, 평문이 비었고 암호문을 쥔 채로
     // `on_sent`가 받기를 걸지 정하는 때가 생긴다.
+    // 버퍼 하나의 암호문이 rustls의 평문 줄(16 KiB)보다 커야 줄이 차므로 버퍼를 64 KiB로 띄운다.
     #[test]
     fn a_held_buffer_blocks_the_next_receive() {
         const LEN: usize = 200 * 1024;
         for versions in versions() {
             let (server, client_config) = configs(versions);
-            let runtime = start(server, 1024, true);
+            let runtime = start(server, 1024, true, 64 * 1024);
             let addr = runtime.local_addrs()[0];
             let (finished, finish) = mpsc::channel::<()>();
             let peer = thread::spawn(move || {
@@ -972,7 +976,7 @@ mod tests {
     fn bytes_after_close_notify_end_the_read_once() {
         for versions in versions() {
             let (server, client_config) = configs(versions);
-            let runtime = start(server, 64 * 1024, false);
+            let runtime = start(server, 64 * 1024, false, crate::buf::DEFAULT_BUFFER_SIZE);
             let addr = runtime.local_addrs()[0];
             let (go, ready) = mpsc::channel::<()>();
             let (plain_tx, plain_rx) = mpsc::channel();

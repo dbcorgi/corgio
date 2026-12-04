@@ -16,7 +16,7 @@
 // 코드라 Linux와 macOS의 이 테스트가 보고, Windows에서 어느 오류가 쉬는 쪽인지는 `src/listen.rs`의 테스트가 본다.
 #![cfg(unix)]
 
-use corgio::{Buf, Builder, Completion, Context, Handler, Sock};
+use corgio::{Buf, Builder, Completion, Context, Handler, Io, Sock};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::net::{SocketAddr, TcpStream};
@@ -25,6 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
+
 // 대기열에 쌓아 둘 연결 수. macOS에서는 수락에 실패할 때마다 하나씩 줄어드므로 넉넉히 둔다.
 const CLIENTS: usize = 16;
 
@@ -123,7 +124,11 @@ fn outcome(mut client: TcpStream) -> Outcome {
 fn accepting_resumes_after_running_out_of_file_descriptors() {
     let (errors, error_reports) = mpsc::channel();
     let (replies, reply_reports) = mpsc::channel();
+    // poll 전용: io_uring의 accept는 파일 디스크립터 한도(RLIMIT_NOFILE)를 요청을 걸 때 읽어 둔다(커널
+    // `io_accept_prep`의 `accept->nofile`). 런타임이 multishot accept를 건 뒤에 한도를 낮추는 이 테스트에서는
+    // 수락이 옛 한도로 계속 되므로 EMFILE이 나지 않는다.
     let runtime = Builder::new()
+        .io(Io::Poll)
         .threads(1)
         .listen("127.0.0.1:0".parse().unwrap())
         .start(move |_cx| Greeter {

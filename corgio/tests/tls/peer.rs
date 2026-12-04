@@ -5,14 +5,15 @@
 #![allow(dead_code)]
 
 use crate::common::{
-    is_no_buffers, server_name, BlockingClient, Versions, CLOSE, NAME, SOCKET_BUFFER, TIMEOUT,
+    builder, check_io, is_no_buffers, server_name, BlockingClient, Versions, CLOSE, NAME,
+    SOCKET_BUFFER, TIMEOUT,
 };
 use corgio::tls::rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName,
 };
 use corgio::tls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use corgio::tls::{Progress, TlsStream};
-use corgio::{Builder, Completion, Context, Handler, Runtime, Sock, TimerId};
+use corgio::{Completion, Context, Handler, Runtime, Sock, TimerId};
 use rcgen::{BasicConstraints, CertificateParams, CustomExtension, DnType, IsCa, Issuer, KeyPair};
 use socket2::SockRef;
 use std::collections::HashMap;
@@ -413,7 +414,7 @@ pub struct PeerRuntime(Option<Runtime<PeerJob>>);
 impl PeerRuntime {
     /// 받은 연결을 `server`대로 다루는 런타임을 띄운다.
     pub fn start(server: Option<(Arc<ServerConfig>, Mode)>) -> PeerRuntime {
-        let runtime = Builder::new()
+        let runtime = builder()
             .threads(1)
             .listen("127.0.0.1:0".parse().unwrap())
             .start(move |_cx| Peer {
@@ -425,6 +426,7 @@ impl PeerRuntime {
                 handshake_timeout: None,
             })
             .unwrap();
+        check_io(&runtime);
         PeerRuntime(Some(runtime))
     }
 
