@@ -1104,14 +1104,15 @@ mod group_tests {
     // Defect this test catches: changing a share does not change the split. Moved from `tests/runtime/groups.rs`
     // (review ⑤, P2).
     //
-    // Gives two groups with the same share 16 nonstop-writing connections each, and measures one window before
-    // and one after raising group A's share ninefold. A round in which slow writers did not fill the round limit
-    // (`R`) reads everything there is regardless of share, so only the bytes each group received in rounds that
-    // reached the limit (`FULL_ROUNDS`) are compared. If there are too few such rounds, it fails with "not
-    // saturated".
+    // Gives two groups with the same share 32 nonstop-writing connections each, and measures one window before
+    // and one after raising group A's share ninefold. 32 connections fill nine tenths of a round even when a read
+    // returns only one buffer (16 KiB), as it can when the kernel's receive buffer is small. A round in which
+    // slow writers did not fill the round limit (`R`) reads everything there is regardless of share, so only the
+    // bytes each group received in rounds that reached the limit (`FULL_ROUNDS`) are compared. If there are too
+    // few such rounds, it fails with "not saturated".
     #[test]
     fn changed_share_changes_the_division() {
-        const EACH: usize = 16;
+        const EACH: usize = 32;
         const MIN_FULL_ROUNDS: usize = 20;
         const WINDOW: Duration = Duration::from_millis(600);
         let server = Server::start();

@@ -247,20 +247,22 @@ fn ratio([a, b]: [u64; 2]) -> f64 {
 
 // The defect this test catches: shares are not used to divide received bytes.
 //
-// A socket is read only once per round (`read_size`, 64 KiB by default), so shares divide only when the sockets
-// to read exceed a round's bytes (`R`, 8 reads). So each group gets 8 connections.
+// A socket is read only once per round, and a read returns between one buffer (16 KiB) and `read_size` (64 KiB)
+// depending on how much the kernel's receive buffer holds (about 32 KiB a read on Linux 7.0, whose receive
+// buffers start small). Shares divide only when each group's sockets can fill its share of a round's bytes (`R`,
+// 512 KiB): three quarters of it here. So each group gets 32 connections, enough even at 16 KiB a read.
 #[test]
 fn shares_one_to_three_divide_the_bytes_one_to_three() {
     let mut fixture = start(Some([100, 300]), [true; 2]);
-    fixture.pour(0, 8);
-    fixture.pour(1, 8);
+    fixture.pour(0, 32);
+    fixture.pour(1, 32);
     let got = fixture.received_during(WINDOW, true);
     fixture.stop();
     let shared = ratio(got);
 
     let mut fixture = start(Some([100, 100]), [true; 2]);
-    fixture.pour(0, 8);
-    fixture.pour(1, 8);
+    fixture.pour(0, 32);
+    fixture.pour(1, 32);
     let got = fixture.received_during(WINDOW, true);
     fixture.stop();
     let even = ratio(got);
@@ -271,20 +273,21 @@ fn shares_one_to_three_divide_the_bytes_one_to_three() {
 
 // The defect this test catches: shares are not divided; sockets rather than groups are read in turn.
 //
-// B has enough connections to fill its share in a round (half of `R`, 4 reads). A group with fewer connections
-// gets only one read per socket per round.
+// B has enough connections to fill its share in a round (half of `R`) even when a read returns only one buffer
+// (16 KiB): 16 connections. A group with fewer connections gets only one read per socket per round. A has three
+// times as many.
 #[test]
 fn equal_shares_divide_the_bytes_by_group_not_by_connection() {
     let mut fixture = start(Some([DEFAULT_SHARE; 2]), [true; 2]);
-    fixture.pour(0, 16);
-    fixture.pour(1, 4);
+    fixture.pour(0, 48);
+    fixture.pour(1, 16);
     let got = fixture.received_during(WINDOW, true);
     fixture.stop();
     let grouped = ratio(got);
 
     let mut fixture = start(None, [true; 2]);
-    fixture.pour(0, 16);
-    fixture.pour(1, 4);
+    fixture.pour(0, 48);
+    fixture.pour(1, 16);
     let got = fixture.received_during(WINDOW, true);
     fixture.stop();
     let ungrouped = ratio(got);
@@ -293,9 +296,9 @@ fn equal_shares_divide_the_bytes_by_group_not_by_connection() {
         (0.5..2.0).contains(&grouped),
         "groups gave B/A = {grouped:.2}"
     );
-    // Without groups each connection gets one read, so it is close to the ratio of connection counts (4 / 16).
+    // Without groups each connection gets one read, so it is close to the ratio of connection counts (16 / 48).
     assert!(
-        (0.15..0.35).contains(&ungrouped),
+        (0.2..0.5).contains(&ungrouped),
         "no groups gave B/A = {ungrouped:.2}"
     );
 }
@@ -530,7 +533,7 @@ fn median(mut delays: Vec<Duration>) -> Duration {
 // bytes (`R`, 8 reads) (16 per group), so the thread keeps receiving and dividing by share without pause.
 fn saturated() -> Fixture {
     let mut fixture = start(Some([DEFAULT_SHARE; 2]), [true; 2]);
-    fixture.pour(0, 16);
+    fixture.pour(0, 24);
     fixture.pour(1, 16);
     fixture.received_during(Duration::from_millis(50), true);
     fixture
