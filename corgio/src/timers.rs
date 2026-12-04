@@ -34,7 +34,7 @@ thread_local! {
 }
 
 /// The current time. Runtime code reads the clock only through this function. In a test build the reads are
-/// counted in [`CLOCK_READS`].
+/// counted in `CLOCK_READS`.
 pub(crate) fn now() -> Instant {
     #[cfg(test)]
     CLOCK_READS.with(|reads| reads.set(reads.get() + 1));

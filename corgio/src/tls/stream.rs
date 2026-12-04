@@ -90,7 +90,7 @@ enum Sending {
 /// [`Progress::needs_buffers`].
 ///
 /// The ciphertext the session queues for sending has a limit ([`set_buffer_limit`](TlsStream::set_buffer_limit),
-/// initially [`DEFAULT_BUFFER_LIMIT`](crate::tls::DEFAULT_BUFFER_LIMIT)). When it is at the limit because the
+/// initially [`DEFAULT_BUFFER_LIMIT`]). When it is at the limit because the
 /// peer does not read, [`write`](TlsStream::write) returns [`WouldBlock`](ErrorKind::WouldBlock).
 ///
 /// # Errors
@@ -531,7 +531,7 @@ impl TlsStream {
     }
 
     /// Sets the limit, in bytes, on how much ciphertext to send the session queues. Initially
-    /// [`DEFAULT_BUFFER_LIMIT`](crate::tls::DEFAULT_BUFFER_LIMIT). rustls counts the limit in plaintext bytes,
+    /// [`DEFAULT_BUFFER_LIMIT`]. rustls counts the limit in plaintext bytes,
     /// and handshake messages and alerts are queued regardless of the limit.
     ///
     /// # Panics

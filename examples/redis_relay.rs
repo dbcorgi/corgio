@@ -437,13 +437,10 @@ impl Relay {
         completion: Completion,
     ) {
         let thread = cx.thread();
-        let Some(conn) = find(&mut self.slots, slot, generation) else {
-            // If the connection slot is empty, only returns this completion's buffer (this does not happen).
-            if let Completion::Recv(Ok(Some(buf)), _) = completion {
-                cx.release(buf);
-            }
-            return;
-        };
+        // A connection counts every request it starts, and `settle` frees the slot only after the last of them
+        // completed. So a completion always finds its connection.
+        let conn = find(&mut self.slots, slot, generation)
+            .expect("a completion arrived for a freed connection slot");
         // A completion with a TLS side's receive token belongs to that side's stream. The stream counts that
         // request.
         if kind == RECV && conn.tls[s].is_some() {
@@ -1185,6 +1182,11 @@ fn pinned(cpus: &[Option<usize>]) -> String {
         .join(",")
 }
 
+// A buffer setting as the startup line shows it: the bytes given, or `default` when the runtime's default applies.
+fn bytes_or_default(bytes: Option<usize>) -> String {
+    bytes.map_or("default".to_string(), |bytes| bytes.to_string())
+}
+
 // An InvalidData error with the file name attached.
 fn invalid(path: &str, error: impl std::fmt::Display) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, format!("{path}: {error}"))
@@ -1322,7 +1324,7 @@ fn main() -> io::Result<()> {
         eprintln!(
             "redis_relay threads={} listen={addr} target={} share={} \
              connect_timeout={:?} idle_timeout={:?} client_tls={} backend_tls={} io={:?} cpus={} \
-             balance={:?}",
+             balance={:?} buffer_size={} buffer_memory={}",
             args.threads,
             target.addr,
             target.share,
@@ -1333,6 +1335,8 @@ fn main() -> io::Result<()> {
             runtime.io(),
             pinned(runtime.cpus()),
             args.balance,
+            bytes_or_default(args.buffer_size),
+            bytes_or_default(args.buffer_memory),
         );
     }
     if args.stats {

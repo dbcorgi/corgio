@@ -31,7 +31,7 @@ impl StartError {
     /// - [`InvalidInput`](io::ErrorKind::InvalidInput): The configuration accepts 0-RTT data
     ///   (`ServerConfig::max_early_data_size` is not 0).
     /// - [`InvalidData`](io::ErrorKind::InvalidData): If `rustls` could not create a session from the
-    ///   configuration or could not read `prefix` as TLS, it wraps a [`rustls::Error`](crate::tls::rustls::Error);
+    ///   configuration or could not read `prefix` as TLS, it wraps a [`rustls::Error`];
     ///   if the session did not take `prefix` to the end, it wraps a message stating the reason.
     pub fn error(&self) -> &io::Error {
         &self.error
