@@ -303,6 +303,29 @@ fn equal_shares_divide_the_bytes_by_group_not_by_connection() {
     );
 }
 
+// The defect this test catches: reading more in a round than the runtime delivers in a round.
+//
+// 80 connections pour without groups, and the handler returns every buffer right away. If the completions the
+// runtime has read but not yet delivered pile up, they hold the whole pool and receives end with `ENOBUFS`
+// although the handler holds nothing. No receive may end.
+#[test]
+fn many_pouring_connections_keep_their_receives() {
+    let mut fixture = start(None, [true; 2]);
+    fixture.pour(0, 64);
+    fixture.pour(1, 16);
+    fixture.received_during(Duration::from_secs(3), true);
+    let ended: Vec<String> = fixture
+        .seen
+        .try_iter()
+        .filter_map(|seen| match seen {
+            Seen::Ended(token, result) => Some(format!("{token}: {result:?}")),
+            _ => None,
+        })
+        .collect();
+    fixture.stop();
+    assert!(ended.is_empty(), "receives ended: {ended:?}");
+}
+
 // The defect this test catches: leaving an idle group's share of a round's bytes unused.
 //
 // A gets enough connections to fill a round's bytes (8). The shares are equal. If idle B's share were left

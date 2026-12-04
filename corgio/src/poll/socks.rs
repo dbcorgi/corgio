@@ -41,6 +41,7 @@ use crate::buf::{Buf, BufferStats, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE};
 use crate::flows::Flows;
 use crate::handler::Completion;
 use crate::poll::pool::Pool;
+use crate::poll::run::COMPLETION_BATCH;
 use crate::shares::Group;
 use crate::slab::Slab;
 use crate::sock::{canceled, no_buffers, not_found, Sock};
@@ -535,6 +536,10 @@ impl Socks {
     /// ([`share_round`](Socks::share_round)). A socket whose receive continues and that is still worth trying to
     /// read is put back in the next round's queue.
     ///
+    /// Reading stops once a round's worth of completions ([`COMPLETION_BATCH`]) waits to be delivered: the
+    /// sockets not read stay at the front of the queue for the next round. Otherwise reads would outrun
+    /// delivery, and the completions waiting for delivery would hold every buffer of the pool.
+    ///
     /// If splitting stops while sockets remain in the group queues, they are all taken out without charging and
     /// put in front of the read queue. Armed receives are left as they are.
     pub(crate) fn read_round(&mut self) {
@@ -552,7 +557,12 @@ impl Socks {
         // `queue_read` pushes to `self.reads` during the loop, so the queue is taken out for a while. An empty
         // `Vec` does not allocate.
         let mut reading = std::mem::take(&mut self.reading);
-        for &sock in &reading {
+        for (at, &sock) in reading.iter().enumerate() {
+            if self.finished.len() >= COMPLETION_BATCH {
+                // The rest keep their `queued` flag and go before the sockets read in this round.
+                self.reads.splice(0..0, reading[at..].iter().copied());
+                break;
+            }
             let Some(entry) = self.table.get_mut(sock.key()) else {
                 continue;
             };
