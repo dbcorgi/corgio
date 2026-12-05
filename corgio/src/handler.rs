@@ -21,8 +21,10 @@ pub enum Completion {
     /// the received bytes; return it with [`Context::release`] when done with it. `Ok(None)` means the peer
     /// finished sending (EOF). If the second value (`more`) is false, that receive request has ended.
     Recv(io::Result<Option<Buf>>, bool),
-    /// The result of a send ([`Context::send`]). It is the number of bytes sent, which can be less than the
-    /// buffer's used range. Once this completion arrives, the buffer can be returned or sent again.
+    /// The result of a send ([`Context::send`], [`Context::send_vectored`]). It is the number of bytes sent,
+    /// counted across the send's buffers in order, which can be less than their used ranges together; the
+    /// handler sends the rest ([`Context::send_vectored`] shows how to find it). Once this completion arrives,
+    /// the send's buffers can be returned or sent again.
     Sent(io::Result<usize>),
     /// The result of the other requests ([`Context::connect`], [`Context::cancel_recv`],
     /// [`Context::shutdown_write`], [`Context::close`]).
@@ -121,8 +123,9 @@ pub trait Handler {
 
 /// Where the handler makes requests to the runtime. Each handler method receives its thread's context.
 ///
-/// The request methods (`connect`, `recv`, `recv_once`, `cancel_recv`, `send`, `shutdown_write`, `close`) all
-/// take a user token and hand it back to [`Handler::completed`] with that request's completion.
+/// The request methods (`connect`, `recv`, `recv_once`, `cancel_recv`, `send`, `send_vectored`,
+/// `shutdown_write`, `close`) all take a user token and hand it back to [`Handler::completed`] with that
+/// request's completion.
 ///
 /// # Panics
 ///
@@ -251,10 +254,11 @@ impl<M> Context<'_, M> {
         self.socks.cancel_recv(sock, token);
     }
 
-    /// Sends the used range of `buf`. The number sent arrives as [`Completion::Sent`] (it can send less). Until
-    /// that completion arrives the buffer is "sending" and cannot be returned. If the socket has room to write,
-    /// it writes on the spot; otherwise it writes when room opens up. For a dead number it is
-    /// `Sent(Err(NotFound))` and the buffer does not become sending.
+    /// Sends the used range of `buf`. The number sent arrives as [`Completion::Sent`] (it can send less; the rest
+    /// starts `n` bytes into the buffer, [`Buf::advance`]). Until that completion arrives the buffer is "sending"
+    /// and cannot be returned. If the socket has room to write, it writes on the spot; otherwise it writes when
+    /// room opens up. For a dead number it is `Sent(Err(NotFound))` and the buffer does not become sending.
+    /// [`send_vectored`](Context::send_vectored) is the same request with several buffers.
     ///
     /// # Panics
     ///
@@ -263,6 +267,50 @@ impl<M> Context<'_, M> {
     pub fn send(&mut self, sock: Sock, buf: &Buf, token: u64) {
         check_token(token);
         self.socks.send(sock, buf, token);
+    }
+
+    /// Sends the bytes of `bufs`, in order, with one request.
+    ///
+    /// It is [`send`](Context::send) with several buffers: the socket has one send in progress, every buffer in
+    /// `bufs` is "sending" until the request's one [`Completion::Sent`] arrives, it writes on the spot if the
+    /// socket has room and otherwise when room opens up, and for a dead number it is `Sent(Err(NotFound))` and no
+    /// buffer becomes sending. Buffers whose used range is empty are skipped.
+    ///
+    /// `Sent(Ok(n))` counts the bytes written across the buffers in order, and `n` can be less than their total.
+    /// What is left is the tail of the buffer the count ends in, then the buffers after it. This finds it, returns
+    /// the buffers sent whole, and sends the rest:
+    ///
+    /// ```
+    /// use corgio::{Buf, Context, Sock};
+    ///
+    /// // `bufs` are the buffers of the send, `n` the count from its `Sent(Ok(n))`.
+    /// fn sent<M>(cx: &mut Context<'_, M>, sock: Sock, bufs: &mut Vec<Buf>, mut n: usize, token: u64) {
+    ///     let mut whole = 0;
+    ///     for buf in bufs.iter_mut() {
+    ///         if n < buf.len() {
+    ///             buf.advance(n);
+    ///             break;
+    ///         }
+    ///         n -= buf.len();
+    ///         whole += 1;
+    ///     }
+    ///     for buf in bufs.drain(..whole) {
+    ///         cx.release(buf);
+    ///     }
+    ///     if !bufs.is_empty() {
+    ///         cx.send_vectored(sock, bufs, token);
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bufs` is empty or holds more than [`MAX_SEND_BUFS`](crate::MAX_SEND_BUFS) buffers, if a send is
+    /// already armed on the socket (before the previous send's `Sent` has arrived), or if a buffer in `bufs` is
+    /// already sending.
+    pub fn send_vectored(&mut self, sock: Sock, bufs: &[Buf], token: u64) {
+        check_token(token);
+        self.socks.send_vectored(sock, bufs, token);
     }
 
     /// Ends sending (`shutdown(Write)`, FIN). The result arrives as [`Completion::Done`].

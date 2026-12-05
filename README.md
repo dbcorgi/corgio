@@ -316,6 +316,7 @@ Implement `Handler` and start it with `Builder`. There is one handler per thread
 - Every request carries a user token (`0..=MAX_TOKEN`), which comes back unchanged with its completion.
 - Every request ends with exactly one last completion: `Recv` with `more` false, `Sent`, or `Done`. Completions are delivered after the request method returns, never inside it.
 - Received and sent bytes travel in runtime buffers (`Buf`, by default 8192 of 16 KiB per thread; set with `Builder::buffer_size` and `Builder::buffer_memory`). Give a received buffer back with `release` when done with it; a buffer being sent can be released after its `Sent` arrives.
+- `Context::send_vectored` sends several buffers in order with one request (at most `MAX_SEND_BUFS`, the most buffers one read can deliver); like `Context::send` it is the socket's one send, and its one `Sent` counts the bytes written across the buffers.
 - A request on a closed or detached `Sock` does not panic; it ends with `NotFound`.
 
 Here is a server that counts and discards the bytes it receives. All Rust code in this document is compiled and run by `cargo test` as doctests.

@@ -1,8 +1,11 @@
-//! Rules for buffers and sending: a buffer that is sending cannot be returned, each socket has one send, and two
-//! different buffers can be borrowed at the same time. A handler panic surfaces through `join`.
+//! Rules for buffers and sending: a buffer that is sending cannot be returned, each socket has one send, a send
+//! of several buffers (`send_vectored`) writes them as one stream and reports a partial write as a count across
+//! them, and two different buffers can be borrowed at the same time. A handler panic surfaces through `join`.
 
 use crate::common::*;
+use corgio::{Buf, Context, Sock, MAX_SEND_BUFS};
 use std::any::Any;
+use std::io::Read;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::thread;
@@ -87,6 +90,178 @@ fn a_send_before_the_previous_sent_is_delivered_panics() {
     });
     let text = join_panic(server);
     assert!(text.contains("a send is already pending"), "{text}");
+}
+
+// Puts each of `bytes` into a new buffer and keeps the buffers in `t.held`.
+fn hold_bytes(t: &mut Tester, cx: &mut Context<'_, Job>, bytes: &[&[u8]]) {
+    for bytes in bytes {
+        let mut buf = cx.alloc().expect("a free buffer");
+        cx.spare(&mut buf)[..bytes.len()].copy_from_slice(bytes);
+        buf.fill(bytes.len());
+        t.held.push(buf);
+    }
+}
+
+// After `Sent(Ok(n))` for a send of `bufs`: returns the buffers sent whole and leaves what is left to send in
+// `bufs` (the tail of the buffer the count ends in, then the buffers after it).
+fn consume(cx: &mut Context<'_, Job>, bufs: &mut Vec<Buf>, mut n: usize) {
+    let mut whole = 0;
+    for buf in bufs.iter_mut() {
+        if n < buf.len() {
+            buf.advance(n);
+            break;
+        }
+        n -= buf.len();
+        whole += 1;
+    }
+    for buf in bufs.drain(..whole) {
+        cx.release(buf);
+    }
+}
+
+#[test]
+fn send_vectored_writes_its_buffers_as_one_stream_in_order() {
+    let server = Server::start(1);
+    let (mut client, sock) = server.accept();
+    server.post(0, move |t, cx| {
+        hold_bytes(t, cx, &[b"hello", b"", b", vectored world"]);
+        cx.send_vectored(sock, &t.held, 1);
+    });
+    assert!(matches!(server.next(), Seen::Sent(1, Ok(21))));
+    let mut got = [0; 21];
+    client.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"hello, vectored world");
+    // Once `Sent` has arrived, every buffer of the send can be returned.
+    server.call(0, |t, cx| {
+        for buf in t.held.drain(..) {
+            cx.release(buf);
+        }
+    });
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+/// Defect caught: a partial write of a send of several buffers is counted wrongly or leaves the parts at the
+/// wrong place, so the rest the handler sends from the count loses, repeats, or reorders bytes.
+#[test]
+fn send_vectored_reports_a_partial_write_and_the_rest_follows_from_the_count() {
+    let server = Server::start(1);
+    let (mut client, sock) = server.accept();
+    // Shrinks the send buffer of the runtime's socket so that the socket takes less than one send. It detaches
+    // the socket, shrinks the buffer, and attaches it again.
+    let sock: Sock = server.call(0, move |_t, cx| {
+        let stream = cx.detach(sock).unwrap();
+        socket2::SockRef::from(&stream)
+            .set_send_buffer_size(4096)
+            .unwrap();
+        cx.attach(stream).unwrap()
+    });
+    // The client does not read yet. `MAX_SEND_BUFS` buffers of the default size, each filled to its end.
+    let expected = server.call(0, move |t, cx| {
+        let mut expected = Vec::new();
+        for _ in 0..MAX_SEND_BUFS {
+            let mut buf = cx.alloc().expect("a free buffer");
+            let len = {
+                let mut spare = cx.spare(&mut buf);
+                for byte in spare.iter_mut() {
+                    *byte = (expected.len() % 251) as u8;
+                    expected.push(*byte);
+                }
+                spare.len()
+            };
+            buf.fill(len);
+            t.held.push(buf);
+        }
+        cx.send_vectored(sock, &t.held, 1);
+        expected
+    });
+    let total = expected.len();
+    let mut n = match server.next() {
+        Seen::Sent(1, Ok(n)) => n,
+        other => panic!("{other:?}"),
+    };
+    assert!(n < total, "the socket took all {total} bytes at once");
+
+    // The client reads everything while the handler sends what is left, found from each count.
+    let reader = thread::spawn(move || {
+        let mut got = vec![0; total];
+        client.read_exact(&mut got).unwrap();
+        got
+    });
+    loop {
+        let left = server.call(0, move |t, cx| {
+            consume(cx, &mut t.held, n);
+            if !t.held.is_empty() {
+                cx.send_vectored(sock, &t.held, 1);
+            }
+            !t.held.is_empty()
+        });
+        if !left {
+            break;
+        }
+        n = match server.next() {
+            Seen::Sent(1, Ok(n)) => n,
+            other => panic!("{other:?}"),
+        };
+    }
+    assert!(reader.join().unwrap() == expected, "the bytes differ");
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+#[test]
+fn send_vectored_with_no_buffers_panics() {
+    let server = Server::start(1);
+    let (_client, sock) = server.accept();
+    server.post(0, move |_t, cx| cx.send_vectored(sock, &[], 1));
+    let text = join_panic(server);
+    assert!(text.contains("at least one buffer"), "{text}");
+}
+
+#[test]
+fn send_vectored_with_more_than_max_send_bufs_panics() {
+    let server = Server::start(1);
+    let (_client, sock) = server.accept();
+    server.post(0, move |t, cx| {
+        for _ in 0..=MAX_SEND_BUFS {
+            hold_bytes(t, cx, &[b"x"]);
+        }
+        cx.send_vectored(sock, &t.held, 1);
+    });
+    let text = join_panic(server);
+    assert!(
+        text.contains(&format!("at most {MAX_SEND_BUFS} buffers")),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_send_while_a_send_vectored_is_pending_panics() {
+    let server = Server::start(1);
+    let (_client, sock) = server.accept();
+    server.post(0, move |t, cx| {
+        hold_bytes(t, cx, &[b"one", b"two"]);
+        cx.send_vectored(sock, &t.held, 1);
+        send_bytes(t, cx, sock, b"three", 2);
+    });
+    let text = join_panic(server);
+    assert!(text.contains("a send is already pending"), "{text}");
+}
+
+#[test]
+fn releasing_a_buffer_of_a_send_vectored_before_sent_panics() {
+    let server = Server::start(1);
+    let (_client, sock) = server.accept();
+    server.post(0, move |t, cx| {
+        hold_bytes(t, cx, &[b"one", b"two"]);
+        cx.send_vectored(sock, &t.held, 1);
+        // The send may have finished on the spot, but `Sent` has not arrived yet. The second buffer is sending
+        // too.
+        let second = t.held.pop().unwrap();
+        cx.release(second);
+    });
+    let text = join_panic(server);
+    assert!(text.contains("released while being sent"), "{text}");
 }
 
 #[test]

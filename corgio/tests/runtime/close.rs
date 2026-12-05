@@ -140,6 +140,27 @@ fn every_request_on_a_dead_sock_ends_with_not_found() {
     }
 }
 
+#[test]
+fn send_vectored_on_a_dead_sock_ends_with_not_found() {
+    let server = Server::start(1);
+    let (_client, sock) = server.accept();
+    server.post(0, move |_t, cx| cx.close(sock, 1));
+    expect_done(server.next(), 1).unwrap();
+
+    server.post(0, move |_t, cx| {
+        let bufs = [cx.alloc().unwrap(), cx.alloc().unwrap()];
+        cx.send_vectored(sock, &bufs, 2);
+        // A send on a dead number does not mark the buffers as sending. They can be released right away.
+        for buf in bufs {
+            cx.release(buf);
+        }
+    });
+    match server.next() {
+        Seen::Sent(2, Err(error)) => assert_eq!(error.kind(), ErrorKind::NotFound),
+        other => panic!("{other:?}"),
+    }
+}
+
 // The close token of the socket being closed.
 const VICTIM_CLOSED: u64 = 100;
 

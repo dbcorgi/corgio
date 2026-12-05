@@ -9,7 +9,8 @@ use std::io;
 use std::net::SocketAddr;
 
 /// The requests a handler makes on its thread's sockets. `connect`, `recv`, `cancel_recv`, `send`,
-/// `shutdown_write` and `close` end with a completion delivered later; the other methods answer on return.
+/// `send_vectored`, `shutdown_write` and `close` end with a completion delivered later; the other methods answer
+/// on return.
 pub(crate) trait Engine {
     /// Starts a connection. Also returns `true` if the socket was put in the table. If it fails on the spot, the
     /// result is a dead number and `Done(Err)`.
@@ -34,6 +35,13 @@ pub(crate) trait Engine {
     /// dead number it is `Sent(Err(NotFound))` and the buffer does not become sending. Panics if a send is already
     /// pending on the socket.
     fn send(&mut self, sock: Sock, buf: &Buf, token: u64);
+
+    /// Sends the used ranges of `bufs`, in order, as one send: `send` with several buffers. The result arrives as
+    /// one `Sent` with the bytes written counted across the buffers in order, and until then every buffer is
+    /// sending. Empty buffers are skipped. For a dead number it is `Sent(Err(NotFound))` and no buffer becomes
+    /// sending. Panics if `bufs` is empty or holds more than `MAX_SEND_BUFS` buffers, or if a send is already
+    /// pending on the socket.
+    fn send_vectored(&mut self, sock: Sock, bufs: &[Buf], token: u64);
 
     /// Shuts down the sending side of the socket. The result arrives as `Done`; for a dead number it is
     /// `Done(Err(NotFound))`. Panics if a send is pending on the socket.

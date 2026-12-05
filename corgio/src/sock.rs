@@ -6,6 +6,10 @@ use std::io;
 /// The largest user token value (48 bits). A request method panics if given a larger token.
 pub const MAX_TOKEN: u64 = (1 << 48) - 1;
 
+/// The most buffers one [`Context::send_vectored`](crate::Context::send_vectored) takes: the most buffers one
+/// read can deliver (the largest `read_size` divided by the smallest `buffer_size`).
+pub const MAX_SEND_BUFS: usize = crate::poll::socks::MAX_READ_BUFS;
+
 /// A number that refers to one TCP socket the runtime owns.
 ///
 /// [`Handler::accepted`](crate::Handler::accepted), [`Context::connect`](crate::Context::connect), and

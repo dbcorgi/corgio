@@ -172,7 +172,7 @@ pub use builder::{Balance, Builder, Numa, Placement};
 pub use handle::{Handle, SendError};
 pub use handler::{Completion, Context, Handler};
 pub use runtime::Runtime;
-pub use sock::{Sock, MAX_TOKEN};
+pub use sock::{Sock, MAX_SEND_BUFS, MAX_TOKEN};
 pub use timers::TimerId;
 
 // Compiles and runs the README examples as doctests so they do not drift from the code.

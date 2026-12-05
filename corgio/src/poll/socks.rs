@@ -27,6 +27,9 @@
 //! One read is one buffer, read with `read`. But if the socket's previous read filled the buffer it took, the
 //! next read fills `Sizes::read_bufs` buffers (`read_size / buffer_size`) with one `readv`
 //! ([`Socks::read_one`]). A receive completion is produced for each received buffer, in order.
+//!
+//! A send writes the parts of its request (one per buffer) in order: with `writev` while more than one part is
+//! left, and with `write` when one is left ([`Socks::write`]).
 
 use crate::buf::{Buf, BufferStats, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE};
 use crate::engine::{BufferStore, Engine};
@@ -34,26 +37,27 @@ use crate::handler::Completion;
 use crate::poll::pool::Pool;
 use crate::poll::run::COMPLETION_BATCH;
 use crate::slab::Slab;
-use crate::sock::{canceled, no_buffers, not_found, Sock};
+use crate::sock::{canceled, no_buffers, not_found, Sock, MAX_SEND_BUFS};
 use mio::event::Event;
 use mio::net::TcpStream;
 use mio::{Interest, Registry};
-use std::cell::RefMut;
+use std::cell::{Ref, RefMut};
 use std::collections::VecDeque;
-use std::io::{self, ErrorKind, IoSliceMut, Read, Write};
+use std::io::{self, ErrorKind, IoSlice, IoSliceMut, Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::rc::Rc;
 
 // The maximum number of buffers one read fills: the upper bound of bytes read at once divided by the lower
 // bound of the buffer size (`buf::Sizes`).
-const MAX_READ_BUFS: usize = MAX_BUFFER_SIZE / MIN_BUFFER_SIZE;
+pub(crate) const MAX_READ_BUFS: usize = MAX_BUFFER_SIZE / MIN_BUFFER_SIZE;
 
 /// One completion to deliver to the handler.
 pub(crate) struct Finished {
     pub(crate) token: u64,
     pub(crate) completion: Completion,
-    /// For a send completion, the socket and the buffer. "Sending" is turned off right before delivery.
-    pub(crate) sent: Option<(Sock, u16)>,
+    /// For a send completion, the socket and the parts of the send (the socket's vector, moved here). "Sending"
+    /// is turned off for each part's buffer right before delivery, and the vector goes back to the socket.
+    pub(crate) sent: Option<(Sock, Vec<Part>)>,
 }
 
 struct Recv {
@@ -62,16 +66,46 @@ struct Recv {
     once: bool,
 }
 
-struct Sending {
-    token: u64,
+/// One buffer of a send and the range of it left to send. The range is the `Buf` range at the time of the
+/// request, and `start` advances with each write.
+pub(crate) struct Part {
     bid: u16,
-    // The range to send. It is the `Buf` range at the time of the request, and `start` advances with each write.
     start: u32,
     end: u32,
-    // The start of the original range. Used to count the bytes sent.
-    first: u32,
+}
+
+/// The send of a socket. The entry keeps it between sends. The vector of parts moves into the completion when
+/// the result is queued and comes back, cleared, when that completion is delivered, so it keeps its capacity
+/// from one send on the socket to the next.
+#[derive(Default)]
+struct Sending {
+    token: u64,
+    // The buffers of the request, in order.
+    parts: Vec<Part>,
+    // The first part not written whole. Empty parts are passed over.
+    at: usize,
+    // The bytes written so far, counted across the parts in order.
+    written: usize,
+    // A send is pending: from the request until its completion is delivered.
+    pending: bool,
     // The result has been put in the completion queue. Until delivered, the send counts as pending.
     finished: bool,
+}
+
+impl Sending {
+    // Counts `n` written bytes, and moves `at` past the parts written whole and past empty parts.
+    fn advance(&mut self, mut n: usize) {
+        self.written += n;
+        while let Some(part) = self.parts.get_mut(self.at) {
+            let len = (part.end - part.start) as usize;
+            if n < len {
+                part.start += n as u32;
+                return;
+            }
+            n -= len;
+            self.at += 1;
+        }
+    }
 }
 
 struct Entry {
@@ -86,7 +120,7 @@ struct Entry {
     // The token of a connect waiting to be established.
     connect: Option<u64>,
     recv: Option<Recv>,
-    send: Option<Sending>,
+    send: Sending,
 }
 
 impl Entry {
@@ -151,14 +185,18 @@ impl Socks {
         push(&mut self.finished, token, completion);
     }
 
-    /// Takes out one completion to deliver. For a send completion, turns off "sending" and clears the socket's
-    /// send.
+    /// Takes out one completion to deliver. For a send completion, turns off "sending" for each buffer of the
+    /// send, ends the socket's send, and gives the cleared vector of parts back to the socket.
     pub(crate) fn pop(&mut self) -> Option<Finished> {
-        let finished = self.finished.pop_front()?;
-        if let Some((sock, bid)) = finished.sent {
-            self.pool.end_send(bid);
+        let mut finished = self.finished.pop_front()?;
+        if let Some((sock, mut parts)) = finished.sent.take() {
+            for part in &parts {
+                self.pool.end_send(part.bid);
+            }
             if let Some(entry) = self.table.get_mut(sock.key()) {
-                entry.send = None;
+                parts.clear();
+                entry.send.parts = parts;
+                entry.send.pending = false;
             }
         }
         Some(finished)
@@ -176,7 +214,7 @@ impl Socks {
             full: false,
             connect,
             recv: None,
-            send: None,
+            send: Sending::default(),
         });
         let sock = Sock::from_key(key);
         let entry = self.table.get_mut(key).expect("just inserted");
@@ -240,7 +278,7 @@ impl Socks {
             }
         }
         let entry = self.table.get(sock.key()).expect("live socket");
-        if entry.writable && entry.send.as_ref().is_some_and(|send| !send.finished) {
+        if entry.writable && entry.send.pending && !entry.send.finished {
             self.write(sock);
         }
         self.queue_read(sock);
@@ -253,19 +291,39 @@ impl Socks {
         }
     }
 
-    // Writes the pending send until it blocks. If even one byte was written or an error occurred, queues the
-    // result.
+    // Writes the pending send until it blocks: with `write_vectored` while more than one part is left, and with
+    // `write` when one is left. If even one byte was written or an error occurred, queues the result, with the
+    // parts moved into it.
     fn write(&mut self, sock: Sock) {
         let entry = self.table.get_mut(sock.key()).expect("live socket");
-        let send = entry.send.as_mut().expect("pending send");
-        let storage = self.pool.whole(send.bid);
+        let send = &mut entry.send;
         let result = loop {
-            if send.start == send.end {
-                break Some(Ok(()));
-            }
-            match (&entry.stream).write(&storage[send.start as usize..send.end as usize]) {
+            let wrote = match &send.parts[send.at..] {
+                [] => break Some(Ok(())),
+                [part] => {
+                    let storage = self.pool.whole(part.bid);
+                    (&entry.stream).write(&storage[part.start as usize..part.end as usize])
+                }
+                left => {
+                    // Each buffer is borrowed separately. The borrow lives only during the write. Empty parts
+                    // are left out.
+                    let mut storage: [Option<Ref<'_, [u8]>>; MAX_SEND_BUFS] =
+                        std::array::from_fn(|_| None);
+                    let mut slices: [IoSlice<'_>; MAX_SEND_BUFS] =
+                        std::array::from_fn(|_| IoSlice::new(&[]));
+                    let mut count = 0;
+                    let parts = left.iter().filter(|part| part.start < part.end);
+                    for ((held, slice), part) in storage.iter_mut().zip(&mut slices).zip(parts) {
+                        let whole = held.insert(self.pool.whole(part.bid));
+                        *slice = IoSlice::new(&whole[part.start as usize..part.end as usize]);
+                        count += 1;
+                    }
+                    (&entry.stream).write_vectored(&slices[..count])
+                }
+            };
+            match wrote {
                 Ok(0) => break Some(Err(ErrorKind::WriteZero.into())),
-                Ok(n) => send.start += n as u32,
+                Ok(n) => send.advance(n),
                 Err(error) if error.kind() == ErrorKind::WouldBlock => {
                     entry.writable = false;
                     break None;
@@ -274,8 +332,7 @@ impl Socks {
                 Err(error) => break Some(Err(error)),
             }
         };
-        drop(storage);
-        let written = (send.start - send.first) as usize;
+        let written = send.written;
         let result = match result {
             // Blocked, but if something was written before, reports that much. Otherwise waits for a write event.
             None if written == 0 => return,
@@ -284,12 +341,38 @@ impl Socks {
             Some(Err(error)) => Err(error),
         };
         send.finished = true;
-        let (token, bid) = (send.token, send.bid);
         self.finished.push_back(Finished {
-            token,
+            token: send.token,
             completion: Completion::Sent(result),
-            sent: Some((sock, bid)),
+            sent: Some((sock, std::mem::take(&mut send.parts))),
         });
+    }
+
+    // Starts a send of `bufs`, in order: each buffer becomes sending and becomes a part of the socket's send.
+    fn start_send(&mut self, sock: Sock, bufs: &[Buf], token: u64) {
+        let Some(entry) = self.table.get_mut(sock.key()) else {
+            return self.push(token, Completion::Sent(Err(not_found())));
+        };
+        let send = &mut entry.send;
+        assert!(!send.pending, "a send is already pending on this socket");
+        for buf in bufs {
+            self.pool.start_send(buf.bid);
+            send.parts.push(Part {
+                bid: buf.bid,
+                start: buf.start,
+                end: buf.end,
+            });
+        }
+        send.token = token;
+        send.at = 0;
+        send.written = 0;
+        send.pending = true;
+        send.finished = false;
+        // Passes over empty parts at the front.
+        send.advance(0);
+        if entry.writable {
+            self.write(sock);
+        }
     }
 
     /// This round's receiving. Each socket in the read queue is read once (one buffer, or `read_size` worth if
@@ -471,7 +554,7 @@ impl Engine for Socks {
         let Some(entry) = self.table.get(sock.key()) else {
             return (Err(not_found()), false);
         };
-        if entry.recv.is_some() || entry.send.is_some() || entry.connect.is_some() {
+        if entry.recv.is_some() || entry.send.pending || entry.connect.is_some() {
             let busy = io::Error::new(ErrorKind::ResourceBusy, "socket has a pending request");
             return (Err(busy), false);
         }
@@ -515,25 +598,17 @@ impl Engine for Socks {
     }
 
     fn send(&mut self, sock: Sock, buf: &Buf, token: u64) {
-        let Some(entry) = self.table.get_mut(sock.key()) else {
-            return self.push(token, Completion::Sent(Err(not_found())));
-        };
+        self.start_send(sock, std::slice::from_ref(buf), token);
+    }
+
+    fn send_vectored(&mut self, sock: Sock, bufs: &[Buf], token: u64) {
+        assert!(!bufs.is_empty(), "send_vectored needs at least one buffer");
         assert!(
-            entry.send.is_none(),
-            "a send is already pending on this socket"
+            bufs.len() <= MAX_SEND_BUFS,
+            "send_vectored takes at most {MAX_SEND_BUFS} buffers, got {}",
+            bufs.len()
         );
-        self.pool.start_send(buf.bid);
-        entry.send = Some(Sending {
-            token,
-            bid: buf.bid,
-            start: buf.start,
-            end: buf.end,
-            first: buf.start,
-            finished: false,
-        });
-        if entry.writable {
-            self.write(sock);
-        }
+        self.start_send(sock, bufs, token);
     }
 
     fn shutdown_write(&mut self, sock: Sock, token: u64) {
@@ -541,7 +616,7 @@ impl Engine for Socks {
             return self.push(token, Completion::Done(Err(not_found())));
         };
         assert!(
-            entry.send.is_none(),
+            !entry.send.pending,
             "shutdown_write while a send is pending on this socket"
         );
         let result = entry.stream.shutdown(Shutdown::Write);
@@ -556,15 +631,14 @@ impl Engine for Socks {
         if let Some(recv) = entry.recv.take() {
             self.push(recv.token, Completion::Recv(Err(canceled()), false));
         }
-        if let Some(send) = entry.send.take() {
-            // For a send whose result is already queued, that completion is the last completion.
-            if !send.finished {
-                self.finished.push_back(Finished {
-                    token: send.token,
-                    completion: Completion::Sent(Err(canceled())),
-                    sent: Some((sock, send.bid)),
-                });
-            }
+        // For a send whose result is already queued, that completion is the last completion.
+        let send = &mut entry.send;
+        if send.pending && !send.finished {
+            self.finished.push_back(Finished {
+                token: send.token,
+                completion: Completion::Sent(Err(canceled())),
+                sent: Some((sock, std::mem::take(&mut send.parts))),
+            });
         }
         if let Some(connect) = entry.connect.take() {
             self.push(connect, Completion::Done(Err(canceled())));
