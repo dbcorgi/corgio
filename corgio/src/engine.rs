@@ -59,7 +59,7 @@ pub(crate) trait Engine {
     /// The local address. `NotFound` for a dead number.
     fn local_addr(&self, sock: Sock) -> io::Result<SocketAddr>;
 
-    /// The receive buffer metrics of the whole thread.
+    /// The buffer metrics of the whole thread.
     fn buffer_stats(&self) -> BufferStats;
 }
 

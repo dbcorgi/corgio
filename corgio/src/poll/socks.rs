@@ -671,10 +671,12 @@ impl Engine for Socks {
 
     fn buffer_stats(&self) -> BufferStats {
         let (held, deferred) = self.pool.recv_bufs().totals();
+        let limit = self.pool.sizes().count;
         BufferStats {
             held,
-            limit: self.pool.sizes().count,
+            limit,
             deferred,
+            in_use: limit - self.pool.free(),
         }
     }
 }

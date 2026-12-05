@@ -291,9 +291,16 @@ impl<M> Runtime<M> {
     }
 
     /// Tells every thread to stop. Same as [`Handle::stop`]. To wait for them to finish, call
-    /// [`join`](Runtime::join) next.
+    /// [`join`](Runtime::join) next. To stop without cutting connections, call
+    /// [`stop_listening`](Runtime::stop_listening) first and let the handlers finish their connections.
     pub fn stop(&self) {
         self.handle.stop();
+    }
+
+    /// Tells every thread to close the listening sockets it owns. Same as [`Handle::stop_listening`], which
+    /// describes what happens to connections and the order for stopping without cutting them.
+    pub fn stop_listening(&self) {
+        self.handle.stop_listening();
     }
 
     /// Waits until every thread finishes. It returns only after someone calls [`stop`](Runtime::stop) or a

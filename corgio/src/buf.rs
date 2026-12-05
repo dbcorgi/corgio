@@ -93,7 +93,7 @@ impl Default for Sizes {
 /// A receive completion hands it over holding the received bytes ([`Completion::Recv`]), or [`Context::alloc`]
 /// gives it as an empty buffer. When done with it, return it with [`Context::release`]. It is returned only by
 /// value, so it cannot be returned twice. Dropping it without returning it leaves the thread with that many fewer
-/// buffers.
+/// buffers; such a buffer stays counted in [`BufferStats::in_use`].
 ///
 /// It cannot be cloned or sent outside its thread (`!Send`, `!Sync`). A buffer number means something only in
 /// that thread's buffer pool.
@@ -220,8 +220,8 @@ impl BufState {
     }
 }
 
-/// Receive buffer metrics of the whole thread: the receive buffer count, its limit, and the deferred receive
-/// count. Given by [`Context::buffer_stats`](crate::Context::buffer_stats).
+/// Buffer metrics of the whole thread: the receive buffer count, its limit, the deferred receive count, and the
+/// count of buffers in use. Given by [`Context::buffer_stats`](crate::Context::buffer_stats).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferStats {
@@ -233,6 +233,11 @@ pub struct BufferStats {
     /// The number of times a receive was deferred for lack of buffers: the shared pool ran out and the receive
     /// ended with `ENOBUFS`.
     pub deferred: u64,
+    /// The number of the thread's buffers that are not free right now, whoever has them: handed out by a
+    /// receive, taken with [`Context::alloc`](crate::Context::alloc), or being sent. It is the thread's buffer
+    /// count minus the free count. A value that does not come back down when the thread is idle counts buffers
+    /// the handler still holds or dropped without [`Context::release`](crate::Context::release).
+    pub in_use: usize,
 }
 
 /// The receive buffer accounting of the thread: which buffers were handed over by receives, how many of them are

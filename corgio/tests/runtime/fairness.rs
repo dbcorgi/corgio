@@ -316,7 +316,7 @@ fn timer_and_message_are_not_held_up_by_saturated_connections() {
     fixture.stop();
 }
 
-// The defect this test catches: the stop flag is seen late while connections are saturated.
+// The defect this test catches: the run state is seen late while connections are saturated.
 #[test]
 fn stop_is_not_held_up_by_saturated_connections() {
     const LATE: Duration = Duration::from_millis(150);

@@ -224,6 +224,12 @@ impl Listener {
         registry.register(&mut self.inner, token, Interest::READABLE)
     }
 
+    /// Deregisters the listening socket. A failure is ignored: dropping the listener closes the socket, and
+    /// closing it removes the registration too.
+    pub(crate) fn deregister(&mut self, registry: &Registry) {
+        let _ = registry.deregister(&mut self.inner);
+    }
+
     /// Accepts one connection and picks the thread to take it. It picks in turn by the sequence number of the
     /// connections the runtime accepted (`assign`), or, when socket counts are tracked (`count_sources`), scans
     /// from the thread of that sequence number and picks the thread with the smallest count (`fewest`). If the

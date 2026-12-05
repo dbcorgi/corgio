@@ -1,11 +1,12 @@
 //! Rules for buffers and sending: a buffer that is sending cannot be returned, each socket has one send, a send
 //! of several buffers (`send_vectored`) writes them as one stream and reports a partial write as a count across
 //! them, and two different buffers can be borrowed at the same time. A handler panic surfaces through `join`.
+//! `BufferStats::in_use` counts every buffer that is not free.
 
 use crate::common::*;
 use corgio::{Buf, Context, Sock, MAX_SEND_BUFS};
 use std::any::Any;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc;
 use std::thread;
@@ -335,4 +336,39 @@ fn releasing_a_borrowed_buffer_panics() {
     });
     let text = join_panic(server);
     assert!(text.contains("released while borrowed"), "{text}");
+}
+
+/// Defect caught: `in_use` misses buffers taken with `alloc`, buffers handed out by a receive, or buffers dropped
+/// without `release`.
+#[test]
+fn in_use_counts_every_buffer_that_is_not_free() {
+    let server = Server::start(1);
+    let in_use = |server: &Server| server.call(0, |_t, cx| cx.buffer_stats().in_use);
+    assert_eq!(in_use(&server), 0);
+
+    server.call(0, |t, cx| t.held.push(cx.alloc().unwrap()));
+    assert_eq!(in_use(&server), 1);
+    server.call(0, |t, cx| cx.release(t.held.pop().unwrap()));
+    assert_eq!(in_use(&server), 0);
+
+    // The handler keeps the received buffers of token 1 in `held`.
+    let (mut client, sock) = server.accept();
+    server.call(0, move |t, cx| {
+        t.keep = Some(1);
+        cx.recv_once(sock, 1);
+    });
+    client.write_all(b"x").unwrap();
+    assert!(matches!(server.next(), Seen::Recv(1, Ok(Some(_)), _)));
+    assert_eq!(in_use(&server), 1);
+    server.call(0, |t, cx| cx.release(t.held.pop().unwrap()));
+    assert_eq!(in_use(&server), 0);
+
+    // Dropped without `release`.
+    server.call(0, |_t, cx| {
+        let _ = cx.alloc().unwrap();
+    });
+    assert_eq!(in_use(&server), 1);
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
 }

@@ -1,27 +1,28 @@
 //! The event loop. Each thread uses its own Poll alone.
 //!
 //! One round goes like this: get a batch of events from Poll (without waiting if completions to deliver, sockets
-//! to read, a requested turn, messages, or connections to accept remain), check for stop, fire due timers, mark
-//! sockets from the events to move pending requests forward, accept on the listening sockets, take messages up to
-//! the limit, read each socket with a receive armed once, deliver completions up to the limit, and then call
-//! `after_completions` if anything was delivered to the handler in that round.
+//! to read, a requested turn, messages, or connections to accept remain), check the run state (end on stop; close
+//! the listening sockets once on a request to stop listening), fire due timers, mark sockets from the events to
+//! move pending requests forward, accept on the listening sockets, take messages up to the limit, read each socket
+//! with a receive armed once, deliver completions up to the limit, and then call `after_completions` if anything
+//! was delivered to the handler in that round.
 //!
-//! Waiting and the message limit come from `wait` (`wait::wait`, `wait::poll_timeout`, `INBOX_BATCH`). The stop
-//! flag is checked only right after returning from Poll.
+//! Waiting and the message limit come from `wait` (`wait::wait`, `wait::poll_timeout`, `INBOX_BATCH`). The run
+//! state is loaded once per round, only right after returning from Poll.
 //!
 //! When the buffer pool wants the clock to release unused memory (`Pool::release_deadline`), the clock is read
 //! at the same place as when there are timers, and the wait is shortened to that time. Otherwise the clock is
 //! not read.
 
 use crate::buf::{Buffers, Sizes};
-use crate::handle::{Handle, Mail};
+use crate::handle::{Handle, Mail, NOT_LISTENING, STOPPED};
 use crate::handler::{Context, Handler};
 use crate::poll::listen::{self, Accept, Listener, ACCEPT_BATCH, ACCEPT_RETRY_DELAY};
 use crate::poll::pool::Pool;
 use crate::poll::socks::Socks;
 use crate::poll::wait::{self, Seat, INBOX_BATCH, WAKER};
 use crate::release;
-use crate::timers::{Owner, Timers};
+use crate::timers::{Owner, TimerId, Timers};
 use mio::net::TcpStream;
 use mio::{Events, Token};
 use std::io;
@@ -56,8 +57,8 @@ fn listener_at(token: Token) -> Option<usize> {
 
 struct Listening {
     listener: Listener,
-    // Accepting failed, and it waits for the retry timer.
-    paused: bool,
+    // Accepting failed, and it waits for this retry timer.
+    retry: Option<TimerId>,
     // Connections to accept may remain.
     again: bool,
 }
@@ -145,7 +146,7 @@ impl<M> Prepared<M> {
             .into_iter()
             .map(|listener| Listening {
                 listener,
-                paused: false,
+                retry: None,
                 again: false,
             })
             .collect();
@@ -161,16 +162,21 @@ impl<M> Prepared<M> {
         // Whether the message queue may still hold messages not yet taken out.
         let mut mail_pending = false;
         loop {
-            let busy =
-                socks.busy() || mail_pending || listening.iter().any(|at| at.again && !at.paused);
+            let busy = socks.busy()
+                || mail_pending
+                || listening.iter().any(|at| at.again && at.retry.is_none());
             let release_at = pool.release_deadline();
             let timeout =
                 wait::poll_timeout(busy, release::earliest(timers.next_deadline(), release_at));
             wait::wait(&mut poll, &mut events, timeout)?;
             #[cfg(test)]
             POLL_WAKEUPS.with(|wakeups| wakeups.set(wakeups.get() + 1));
-            if handle.is_stopped() {
+            let state = handle.state();
+            if state == STOPPED {
                 return Ok(());
+            }
+            if state == NOT_LISTENING && !listening.is_empty() {
+                close_listening(&mut listening, &mut timers, poll.registry());
             }
             // A turn requested in the last round comes as this round's after_completions.
             let mut delivered = socks.take_turn();
@@ -200,7 +206,7 @@ impl<M> Prepared<M> {
                             delivered = true;
                         }
                         Owner::ListenRetry(at) => {
-                            listening[at].paused = false;
+                            listening[at].retry = None;
                             listening[at].again = true;
                         }
                     }
@@ -212,14 +218,17 @@ impl<M> Prepared<M> {
                 if token == WAKER {
                     mail_pending = true;
                 } else if let Some(at) = listener_at(token) {
-                    listening[at].again = true;
+                    // An event Poll returned this round for a listening socket closed above finds no entry.
+                    if let Some(listening) = listening.get_mut(at) {
+                        listening.again = true;
+                    }
                 } else {
                     cx.socks.event(event);
                 }
             }
 
             for (at, listening) in listening.iter_mut().enumerate() {
-                if listening.again && !listening.paused {
+                if listening.again && listening.retry.is_none() {
                     delivered |= accept(&mut handler, &mut cx, at, listening);
                 }
             }
@@ -244,6 +253,17 @@ impl<M> Prepared<M> {
                 handler.after_completions(&mut cx);
             }
         }
+    }
+}
+
+/// Closes this thread's listening sockets: cancels the retry timers set for them, deregisters them, and drops
+/// them. The list is left empty.
+fn close_listening(listening: &mut Vec<Listening>, timers: &mut Timers, registry: &mio::Registry) {
+    for mut listening in listening.drain(..) {
+        if let Some(retry) = listening.retry {
+            timers.cancel(retry);
+        }
+        listening.listener.deregister(registry);
     }
 }
 
@@ -277,8 +297,7 @@ fn accept<H: Handler>(
             Accept::Skipped => {}
             Accept::Failed(error) => {
                 let retry_at = Instant::now() + ACCEPT_RETRY_DELAY;
-                cx.timers.set(Some(retry_at), Owner::ListenRetry(at));
-                listening.paused = true;
+                listening.retry = Some(cx.timers.set(Some(retry_at), Owner::ListenRetry(at)));
                 handler.accept_error(cx, index, error);
                 return true;
             }
@@ -607,6 +626,39 @@ mod tests {
         fires.recv_timeout(TIMEOUT).unwrap();
         let woke = ask() - before;
         assert!(woke <= 4, "woke {woke} times");
+
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+
+    // A sleeping thread with a listening socket wakes exactly once for `stop_listening` with no client connecting,
+    // and after closing the listening socket it sleeps again without waking.
+    #[test]
+    fn stop_listening_wakes_a_sleeping_thread_once() {
+        let (wakeups, wakeup_counts) = mpsc::channel();
+        let (fired, _fires) = mpsc::channel();
+        let runtime = Builder::new()
+            .threads(1)
+            .listen("127.0.0.1:0".parse().unwrap())
+            .start(move |_cx| Sleeper {
+                wakeups: wakeups.clone(),
+                fired: fired.clone(),
+            })
+            .unwrap();
+        // Gives the thread time to fall asleep first; the query itself wakes it once.
+        let ask = || {
+            thread::sleep(Duration::from_millis(50));
+            runtime.handle().send(0, Ask::Wakeups).unwrap();
+            wakeup_counts.recv_timeout(TIMEOUT).unwrap()
+        };
+
+        let before = ask();
+        runtime.stop_listening();
+        // One wakeup for the request and one for the query.
+        assert_eq!(ask(), before + 2);
+        thread::sleep(Duration::from_millis(300));
+        // Only the query wakes it.
+        assert_eq!(ask(), before + 3);
 
         runtime.stop();
         runtime.join().unwrap();

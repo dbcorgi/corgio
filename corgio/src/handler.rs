@@ -142,7 +142,7 @@ pub trait Handler {
 ///    Sends, timers, messages, and accepts are not held back by receiving.
 /// 2. **Out of buffers.** Receives and [`alloc`](Context::alloc) take buffers from the thread's shared pool. A
 ///    receive ends with `Recv(Err(ENOBUFS), false)` when the shared pool runs out.
-///    [`buffer_stats`](Context::buffer_stats) gives the thread's `held`, `limit`, and `deferred`.
+///    [`buffer_stats`](Context::buffer_stats) gives the thread's `held`, `limit`, `deferred`, and `in_use`.
 ///
 ///    **Do not hold a received [`Buf`] while waiting for the rest of a message.** Copy large messages into
 ///    application memory and return the `Buf` right away. If you wait while holding buffers, the pool runs out
@@ -370,9 +370,9 @@ impl<M> Context<'_, M> {
         self.buffers.free()
     }
 
-    /// The receive buffer metrics of the whole thread: the number of buffers held for receiving (`held`), the
-    /// thread's buffer count (`limit`), and the number of receives that ended with `ENOBUFS` (`deferred`).
-    /// [`Context`], "Receiving", item 2.
+    /// The buffer metrics of the whole thread: the number of buffers held for receiving (`held`), the thread's
+    /// buffer count (`limit`), the number of receives that ended with `ENOBUFS` (`deferred`), and the number of
+    /// buffers not free (`in_use`). [`Context`], "Receiving", item 2.
     pub fn buffer_stats(&self) -> BufferStats {
         self.socks.buffer_stats()
     }

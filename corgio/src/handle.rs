@@ -1,12 +1,19 @@
-//! The way into a thread from outside it: one message queue and waker per thread, and the stop flag.
+//! The way into a thread from outside it: one message queue and waker per thread, and the run state.
 
 use mio::net::TcpStream;
 use mio::Waker;
 use std::error::Error;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
+
+/// The run state ([`Handle::state`]): the threads run and accept connections.
+pub(crate) const RUNNING: u8 = 0;
+/// The run state: the threads run but close their listening sockets ([`Handle::stop_listening`]).
+pub(crate) const NOT_LISTENING: u8 = 1;
+/// The run state: the threads end ([`Handle::stop`]).
+pub(crate) const STOPPED: u8 = 2;
 
 /// What goes into a message queue.
 pub(crate) enum Mail<M> {
@@ -26,7 +33,8 @@ pub(crate) struct Remote<M> {
 
 struct Shared<M> {
     remotes: Box<[Remote<M>]>,
-    stopped: AtomicBool,
+    // RUNNING, NOT_LISTENING or STOPPED. It only moves forward in that order.
+    state: AtomicU8,
     // The sequence number of connections the runtime accepted.
     accepted: AtomicUsize,
     // Per thread, the number of registered sockets plus the number of accepted connections picked for that thread
@@ -49,7 +57,7 @@ impl<M> Handle<M> {
         Handle {
             shared: Arc::new(Shared {
                 remotes: remotes.into_boxed_slice(),
-                stopped: AtomicBool::new(false),
+                state: AtomicU8::new(RUNNING),
                 accepted: AtomicUsize::new(0),
                 sources,
             }),
@@ -85,7 +93,7 @@ impl<M> Handle<M> {
 
     /// Tells every thread to stop. It may be called more than once.
     ///
-    /// A thread checks the stop flag only right after returning from Poll. So each thread ends at a different
+    /// A thread checks for stop only right after returning from Poll. So each thread ends at a different
     /// time.
     ///
     /// - A thread sleeping in Poll wakes up and ends without calling the handler again.
@@ -101,19 +109,64 @@ impl<M> Handle<M> {
     /// When a thread ends, its handler is dropped. To wait for the threads to end, use
     /// [`Runtime::join`](crate::Runtime::join).
     ///
+    /// The runtime does not wait for connections to finish before the threads end. To stop without cutting
+    /// connections, call [`stop_listening`](Handle::stop_listening) first, let the handlers finish their
+    /// connections, and call this last.
+    ///
     /// # Panics
     ///
     /// Panics if a thread cannot be woken (which happens only when the OS resource the waker uses is broken).
     pub fn stop(&self) {
-        if !self.shared.stopped.swap(true, Ordering::Release) {
+        if self.shared.state.swap(STOPPED, Ordering::Release) != STOPPED {
             for thread in 0..self.threads() {
                 self.wake(thread);
             }
         }
     }
 
+    /// Tells every thread to close the listening sockets it owns. From then on the OS refuses new connections to
+    /// those addresses. It cannot be undone, and [`Runtime::local_addrs`](crate::Runtime::local_addrs) keeps
+    /// returning the addresses. Calling it again, or after [`stop`](Handle::stop), does nothing.
+    ///
+    /// A thread checks for this request only right after returning from Poll, so each thread closes its listening
+    /// sockets at a different time, and accepts may still happen until then.
+    ///
+    /// - Connections the runtime already accepted are not touched. That includes a connection one thread
+    ///   accepted and is handing to another thread as a message: it is delivered as usual. Messages from
+    ///   different senders are not ordered with each other ([`send`](Handle::send)), so
+    ///   [`Handler::accepted`](crate::Handler::accepted) can still be called after this call returns, and even
+    ///   after the thread received a message the application sent after this call. A handler that is finishing
+    ///   its connections closes such a connection right away.
+    /// - Connections the kernel had completed but the runtime had not accepted yet are closed together with the
+    ///   listening socket, so those clients see their connection fail or be reset.
+    ///
+    /// To stop without cutting connections: call this, tell every thread to finish its connections (with a
+    /// message), wait for the threads' answers, and then call [`stop`](Handle::stop). The runtime itself does not
+    /// wait for anything at `stop`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a thread cannot be woken (which happens only when the OS resource the waker uses is broken).
+    pub fn stop_listening(&self) {
+        if self
+            .shared
+            .state
+            .compare_exchange(RUNNING, NOT_LISTENING, Ordering::Release, Ordering::Relaxed)
+            .is_ok()
+        {
+            for thread in 0..self.threads() {
+                self.wake(thread);
+            }
+        }
+    }
+
+    /// The run state: [`RUNNING`], [`NOT_LISTENING`] or [`STOPPED`].
+    pub(crate) fn state(&self) -> u8 {
+        self.shared.state.load(Ordering::Acquire)
+    }
+
     pub(crate) fn is_stopped(&self) -> bool {
-        self.shared.stopped.load(Ordering::Acquire)
+        self.state() == STOPPED
     }
 
     /// Puts in a message and wakes that thread. If that thread has already ended, returns the message.
@@ -203,5 +256,19 @@ mod tests {
     #[test]
     fn handle_is_send_and_sync() {
         assert_send_sync::<Handle<std::net::TcpStream>>();
+    }
+
+    // The run state only moves forward: asking to stop listening again keeps it, and asking after stop does not
+    // bring a stopped runtime back. A handle with no threads has nothing to wake, so only the state is seen.
+    #[test]
+    fn run_state_only_moves_forward() {
+        let handle = Handle::<()>::new(Vec::new());
+        assert_eq!(handle.state(), RUNNING);
+        handle.stop_listening();
+        handle.stop_listening();
+        assert_eq!(handle.state(), NOT_LISTENING);
+        handle.stop();
+        handle.stop_listening();
+        assert_eq!(handle.state(), STOPPED);
     }
 }

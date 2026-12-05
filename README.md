@@ -101,7 +101,7 @@ flowchart TB
   HN ==> UP
 ```
 
-- Threads share almost no state. Poll, sockets, buffers, timers, and connection state all belong to one thread. So handlers and their state need not be `Send`, and there is nothing to lock. Besides the message queues, the threads share only the stop flag, the counter that numbers accepted connections, and, with `Balance::FewestSources`, one atomic per thread that counts its sockets.
+- Threads share almost no state. Poll, sockets, buffers, timers, and connection state all belong to one thread. So handlers and their state need not be `Send`, and there is nothing to lock. Besides the message queues, the threads share only the run state (running, not listening, stopped), the counter that numbers accepted connections, and, with `Balance::FewestSources`, one atomic per thread that counts its sockets.
 - The only path between threads is a message queue. It is used only when the thread that owns a listening socket hands an accepted connection to another thread, and when a handler sends a message (a detached socket included) to another thread. The sender pushes onto the message queue and wakes the receiving thread.
 - A thread with nothing to do sleeps. It waits in Poll until the next event or the nearest timer deadline, and does not wake periodically. The one exception is returning buffer memory: while more than 4 MiB of buffers have memory attached, the thread wakes once every 10 seconds to look for unused memory, and every 10 ms while it has some to return.
 
@@ -190,7 +190,7 @@ flowchart TB
 
 ### Event loop cycle
 
-A thread repeats the order below forever. Each round reads each socket once and delivers at most 256 completions, so timers, messages, and the stop flag are not delayed even when some connections have a lot to receive.
+A thread repeats the order below forever. Each round reads each socket once and delivers at most 256 completions, so timers, messages, and the run state are not delayed even when some connections have a lot to receive.
 
 ```mermaid
 flowchart LR
@@ -401,6 +401,21 @@ With the default (`Balance::RoundRobin`), connections accepted by the listening 
 - **Accuracy**: Approximate. With several listening sockets, threads accepting at the same time can pick the same thread.
 - **`RoundRobin`**: Counts nothing.
 
+### Stopping
+
+`stop` (on `Runtime` or `Handle`) tells every thread to end: each thread finishes the round it is in, drops its handler, and closes every socket it owns. The runtime waits for nothing at `stop`: connections in the middle of a request are cut.
+
+`stop_listening` makes every thread close its listening sockets, so the OS refuses new connections to those addresses. It cannot be undone, and calling it again or after `stop` does nothing. Connections the runtime already accepted keep working. Connections the kernel had completed but the runtime had not accepted yet are closed together with the listening socket, so those clients see their connection fail or be reset.
+
+To stop without cutting connections:
+
+1. Call `stop_listening`.
+2. Send every thread a message telling it to finish its connections.
+3. Wait for every thread's answer that its connections are finished.
+4. Call `stop`, then `join`.
+
+`Handler::accepted` can still be called after `stop_listening` returns, and even after a thread received the message of step 2: a connection another thread accepted before it closed its listening socket (each thread closes it at its next return from Poll, so a thread may still accept after the call) travels to its thread as a message, and messages from different senders are not ordered with each other. A handler that is finishing its connections closes such a connection right away.
+
 ## Buffers
 
 Each thread has its own pool of runtime buffers. Three `Builder` settings shape it; `start` checks them together and returns `InvalidInput`, with the rule in the message, if one is broken.
@@ -488,7 +503,7 @@ fn main() -> std::io::Result<()> {
 ## Receiving
 
 - The runtime reads each socket with a receive pending once in each round: one buffer, or `read_size / buffer_size` buffers after a read that filled its buffers.
-- Receives and `cx.alloc()` take buffers from the same pool. Only an empty pool ends a receive, with `ENOBUFS`. `cx.buffer_stats()` reports the thread's `held`, `limit` and `deferred` (receives that ended with `ENOBUFS`).
+- Receives and `cx.alloc()` take buffers from the same pool. Only an empty pool ends a receive, with `ENOBUFS`. `cx.buffer_stats()` reports the thread's `held`, `limit`, `deferred` (receives that ended with `ENOBUFS`) and `in_use` (buffers not free, whoever has them; a value that does not come back down when the thread is idle counts buffers the handler still holds or dropped without `release`).
 
 **Do not hold received buffers while waiting for the rest of a message.** Copy a large message into application memory and release each `Buf` right away. A handler that keeps its buffers empties the pool, and its receives end with `ENOBUFS`; a growing `deferred` shows this state. If the pool is too small for your messages, raise `buffer_memory`.
 
