@@ -7,7 +7,7 @@
 //!
 //! Like [`Sock`](crate::Sock), a number carries a slot number and a generation. The number of a timer that fired
 //! or was cancelled is dead, and even when the same slot is reused, the generation differs so the old number
-//! does not match.
+//! does not match. A slot whose generation is at its maximum is not used again.
 
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -73,6 +73,8 @@ struct Slot {
     owner: Owner,
 }
 
+/// The timers of one thread. One slot is given up after 2^32 uses: when its generation would wrap, the slot
+/// stays empty for good, so an old number never matches a live timer.
 #[derive(Default)]
 pub(crate) struct Timers {
     slots: Vec<Slot>,
@@ -191,12 +193,15 @@ impl Timers {
         None
     }
 
-    // Frees the slot and bumps the generation so this number never matches again.
+    // Frees the slot and bumps the generation so this number never matches again. If the generation is at its
+    // maximum, the slot is not put back on the free list, so it stays empty and this number matches nothing.
     fn release(&mut self, id: TimerId) {
         let slot = &mut self.slots[id.slot()];
         slot.state = State::Vacant;
-        slot.generation = slot.generation.wrapping_add(1);
-        self.free.push(id.slot());
+        if let Some(generation) = slot.generation.checked_add(1) {
+            slot.generation = generation;
+            self.free.push(id.slot());
+        }
     }
 }
 
@@ -286,6 +291,25 @@ mod tests {
         assert!(!timers.cancel(id));
         assert!(!timers.reset(id, start));
         assert_eq!(fire(&mut timers, start + Duration::from_secs(1)), []);
+    }
+
+    #[test]
+    fn slot_at_the_last_generation_is_retired() {
+        let start = Instant::now();
+        let mut timers = Timers::default();
+        // Without a deadline the timer is not in the queue, whose entries carry the number.
+        let first = timers.set(None, Owner::Handler(0));
+        timers.slots[first.slot()].generation = u32::MAX;
+        let old = TimerId::new(first.slot(), u32::MAX);
+        assert!(timers.cancel(old));
+        let new = timers.set(Some(start), Owner::Handler(1));
+
+        assert_ne!(new.slot(), old.slot());
+        assert_eq!(timers.owner(old), None);
+        assert!(!timers.cancel(old));
+        assert!(!timers.reset(old, start));
+        assert_eq!(timers.owner(new), Some(Owner::Handler(1)));
+        assert_eq!(fire(&mut timers, start), [new]);
     }
 
     #[test]

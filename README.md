@@ -21,8 +21,8 @@ The runtime never moves a connection off the thread it was handed to. Between th
 | **Execution model** | The thread count is fixed at startup, and each thread has its own mio Poll |
 | **Programming model** | The handler puts requests into its `Context`; the runtime does the I/O and calls the user's `Handler` with each completion on the thread that owns the socket |
 | **Contents** | A single crate, `corgio`, with connection accept and thread placement, runtime-owned buffers, timers, messages between threads, and CPU pinning with automatic NUMA placement. TLS (`corgio::tls`) is an optional feature (see "Features" below) |
-| **Dependencies** | mio, plus `libc` (Linux, macOS) and `windows-sys` (Windows) called directly for CPU pinning and, on Linux and macOS, buffer memory (both the same versions mio uses). The TLS features (`aws-lc-rs`, `ring`) add [rustls](https://github.com/rustls/rustls) |
-| **Safety** | `unsafe` appears only in the two OS-call modules for CPU pinning and reading the CPU layout (`affinity`, `topology`), and in the Linux and macOS buffer memory (`mem`: mmap, `madvise`). `corgio::tls` uses `#![forbid(unsafe_code)]` |
+| **Dependencies** | mio, plus `libc` (Linux, macOS) and `windows-sys` (Windows) called directly for CPU pinning and, on Linux and macOS, buffer memory and `TCP_NODELAY` of listening sockets (both the same versions mio uses). The TLS features (`aws-lc-rs`, `ring`) add [rustls](https://github.com/rustls/rustls) |
+| **Safety** | `unsafe` appears only in the two OS-call modules for CPU pinning and reading the CPU layout (`affinity`, `topology`), in the Linux and macOS buffer memory (`mem`: mmap, `madvise`), and in turning on `TCP_NODELAY` for listening sockets on Linux and macOS (`setsockopt`). `corgio::tls` uses `#![forbid(unsafe_code)]` |
 | **Status** | 0.1.0, not yet published. The public API may change |
 
 ## Design

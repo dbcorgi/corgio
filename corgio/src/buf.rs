@@ -29,8 +29,8 @@ pub(crate) const MAX_BUFFER_SIZE: usize = 512 * 1024;
 const MIN_BUFFER_COUNT: usize = 64;
 const MAX_BUFFER_COUNT: usize = 1 << 16;
 
-/// The buffer size and count per thread, and the bytes read at once. They are validated and set when the runtime
-/// starts ([`Sizes::new`]) and do not change while the thread runs.
+/// The buffer size and count per thread, and the number of buffers read at once after a full read. They are
+/// validated and set when the runtime starts ([`Sizes::new`]) and do not change while the thread runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Sizes {
     /// The bytes of one buffer. One receive completion carries at most this much.
@@ -40,8 +40,8 @@ pub(crate) struct Sizes {
     ///
     /// [`Context::alloc`]: crate::Context::alloc
     pub(crate) count: usize,
-    /// The bytes read at once after a full read (`read / buffer` buffers).
-    pub(crate) read: usize,
+    /// The number of buffers one read fills after a full read (`read_size / buffer_size`).
+    pub(crate) read_bufs: usize,
 }
 
 impl Sizes {
@@ -67,7 +67,7 @@ impl Sizes {
         Ok(Sizes {
             buffer,
             count,
-            read,
+            read_bufs: read / buffer,
         })
     }
 

@@ -139,8 +139,8 @@
 //!   Linux and Windows. On macOS the threads run unpinned. How CPUs are numbered also differs by OS
 //!   ([`Placement`]). [`Placement::Auto`] reads the CPU layout from sysfs (`/sys/devices/system`) on Linux and
 //!   with `GetLogicalProcessorInformationEx` on Windows. In this crate `unsafe` code appears only in the OS calls
-//!   for pinning and reading the CPU layout, and the Linux and macOS buffer memory (`src/mem.rs`: mmap,
-//!   `madvise`).
+//!   for pinning and reading the CPU layout, the Linux and macOS buffer memory (`src/mem.rs`: mmap,
+//!   `madvise`), and turning on `TCP_NODELAY` for listening sockets on Linux and macOS (`setsockopt`).
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]

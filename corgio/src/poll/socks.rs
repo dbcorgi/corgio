@@ -24,9 +24,9 @@
 //!
 //! Each socket in the read queue is read once per round ([`Socks::read_round`]).
 //!
-//! One read is one buffer. But if the socket's previous read filled the buffer it took, the next read fills
-//! `Sizes::read / Sizes::buffer` buffers with one `readv` ([`Socks::read_one`]). A receive completion is
-//! produced for each received buffer, in order.
+//! One read is one buffer, read with `read`. But if the socket's previous read filled the buffer it took, the
+//! next read fills `Sizes::read_bufs` buffers (`read_size / buffer_size`) with one `readv`
+//! ([`Socks::read_one`]). A receive completion is produced for each received buffer, in order.
 
 use crate::buf::{Buf, BufferStats, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE};
 use crate::engine::{BufferStore, Engine};
@@ -89,6 +89,25 @@ struct Entry {
     send: Option<Sending>,
 }
 
+impl Entry {
+    // If a receive is armed and the socket is worth trying to read, puts it in the read queue `reads`.
+    fn queue_read(&mut self, sock: Sock, reads: &mut Vec<Sock>) {
+        if self.recv.is_some() && self.readable && !self.queued {
+            self.queued = true;
+            reads.push(sock);
+        }
+    }
+}
+
+// Puts a completion without a send in the queue `finished`.
+fn push(finished: &mut VecDeque<Finished>, token: u64, completion: Completion) {
+    finished.push_back(Finished {
+        token,
+        completion,
+        sent: None,
+    });
+}
+
 pub(crate) struct Socks {
     registry: Registry,
     table: Slab<Entry>,
@@ -129,11 +148,7 @@ impl Socks {
     }
 
     fn push(&mut self, token: u64, completion: Completion) {
-        self.finished.push_back(Finished {
-            token,
-            completion,
-            sent: None,
-        });
+        push(&mut self.finished, token, completion);
     }
 
     /// Takes out one completion to deliver. For a send completion, turns off "sending" and clears the socket's
@@ -177,8 +192,11 @@ impl Socks {
         Ok(sock)
     }
 
-    /// Adds an accepted connection. It has never been blocked, so reading and writing count as worth trying.
+    /// Adds an accepted connection. It has never been blocked, so reading and writing count as worth trying. On
+    /// Linux and macOS it already has `TCP_NODELAY` from its listening socket (`listen::Listener::bind`);
+    /// elsewhere it is turned on here.
     pub(crate) fn adopt(&mut self, stream: TcpStream) -> io::Result<Sock> {
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         stream.set_nodelay(true)?;
         self.insert(stream, true, None)
     }
@@ -230,12 +248,8 @@ impl Socks {
 
     // If a receive is armed and the socket is worth trying to read, puts it in this round's read queue.
     fn queue_read(&mut self, sock: Sock) {
-        let Some(entry) = self.table.get_mut(sock.key()) else {
-            return;
-        };
-        if entry.recv.is_some() && entry.readable && !entry.queued {
-            entry.queued = true;
-            self.reads.push(sock);
+        if let Some(entry) = self.table.get_mut(sock.key()) {
+            entry.queue_read(sock, &mut self.reads);
         }
     }
 
@@ -303,46 +317,50 @@ impl Socks {
             if entry.recv.is_none() || !entry.readable {
                 continue;
             }
-            self.read_one(sock);
-            self.queue_read(sock);
+            Self::read_one(entry, &self.pool, &mut self.finished);
+            entry.queue_read(sock, &mut self.reads);
         }
         reading.clear();
         self.reading = reading;
     }
 
-    /// Reads the socket once.
+    /// Reads the socket of `entry` once, and puts the completions in `finished`.
     ///
-    /// The number of buffers to fill is `Sizes::read / Sizes::buffer` if the previous read was full, and one
-    /// otherwise (also for one-shot receive). That number is reduced to the number of free buffers in the shared
-    /// pool (if the pool is empty, it tries to take one and ends with `ENOBUFS`). A receive completion is queued
-    /// for each received buffer in order, up to the last buffer if it is not full. Unused buffers are returned to
-    /// the pool.
-    fn read_one(&mut self, sock: Sock) {
-        let sizes = self.pool.sizes();
-        let entry = self.table.get(sock.key()).expect("live socket");
+    /// The number of buffers to fill is `Sizes::read_bufs` if the previous read was full, and one otherwise
+    /// (also for one-shot receive). That number is reduced to the number of free buffers in the shared pool (if
+    /// the pool is empty, it tries to take one and ends with `ENOBUFS`). One buffer is read with `read`, several
+    /// with `read_vectored`. The result is turned into completions by [`Socks::received`].
+    fn read_one(entry: &mut Entry, pool: &Pool, finished: &mut VecDeque<Finished>) {
+        let sizes = pool.sizes();
         let once = entry.recv.as_ref().expect("pending receive").once;
         let want = if entry.full && !once {
-            sizes.read / sizes.buffer
+            sizes.read_bufs.min(pool.free()).max(1)
         } else {
             1
         };
-        let want = want.min(self.pool.free()).max(1);
-        let mut bids = [0u16; MAX_READ_BUFS];
-        let Some(first) = self.pool.take() else {
+        let Some(first) = pool.take() else {
             // The "worth trying to read" flag stays as it is. When re-armed after buffers come back, it reads
             // right away.
-            self.pool.recv_bufs().defer();
-            let entry = self.table.get_mut(sock.key()).expect("live socket");
+            pool.recv_bufs().defer();
             let recv = entry.recv.take().expect("pending receive");
-            self.push(recv.token, Completion::Recv(Err(no_buffers()), false));
+            push(
+                finished,
+                recv.token,
+                Completion::Recv(Err(no_buffers()), false),
+            );
             return;
         };
+        if want == 1 {
+            // The borrow of the buffer lives only during the read.
+            let read = (&entry.stream).read(&mut pool.whole_mut(first));
+            return Self::received(entry, pool, finished, &[first], sizes.buffer, read);
+        }
+        let mut bids = [0u16; MAX_READ_BUFS];
         bids[0] = first;
         for bid in &mut bids[1..want] {
-            *bid = self.pool.take().expect("counted free buffer");
+            *bid = pool.take().expect("counted free buffer");
         }
         let bids = &bids[..want];
-        let entry = self.table.get_mut(sock.key()).expect("live socket");
         let read = {
             // Each buffer is borrowed separately. The borrow lives only during the read.
             let mut storage: [Option<RefMut<'_, [u8]>>; MAX_READ_BUFS] =
@@ -350,25 +368,40 @@ impl Socks {
             let mut slices: [IoSliceMut<'_>; MAX_READ_BUFS] =
                 std::array::from_fn(|_| IoSliceMut::new(&mut []));
             for ((held, slice), &bid) in storage.iter_mut().zip(&mut slices).zip(bids) {
-                *slice = IoSliceMut::new(held.insert(self.pool.whole_mut(bid)));
+                *slice = IoSliceMut::new(held.insert(pool.whole_mut(bid)));
             }
             (&entry.stream).read_vectored(&mut slices[..want])
         };
-        let total = want * sizes.buffer;
+        Self::received(entry, pool, finished, bids, sizes.buffer, read);
+    }
+
+    /// Turns the result `read` of one read into the buffers `bids` (each `buffer` bytes) into completions in
+    /// `finished`, and updates the socket's flags. A receive completion is queued for each received buffer in
+    /// order, up to the last buffer if it is not full. Unused buffers are returned to the pool.
+    fn received(
+        entry: &mut Entry,
+        pool: &Pool,
+        finished: &mut VecDeque<Finished>,
+        bids: &[u16],
+        buffer: usize,
+        read: io::Result<usize>,
+    ) {
+        let want = bids.len();
+        let total = want * buffer;
         #[cfg(test)]
         super::run::READS.with(|reads| {
             reads
                 .borrow_mut()
                 .push((want, *read.as_ref().unwrap_or(&0)))
         });
-        let completion = match read {
+        match read {
             Ok(0) => {
                 entry.full = false;
                 for &bid in bids {
-                    self.pool.give(bid);
+                    pool.give(bid);
                 }
                 let recv = entry.recv.take().expect("pending receive");
-                Some((recv.token, Completion::Recv(Ok(None), false)))
+                push(finished, recv.token, Completion::Recv(Ok(None), false));
             }
             Ok(n) => {
                 // A short read means the socket is empty. But if the peer has finished sending, the next read
@@ -385,38 +418,31 @@ impl Socks {
                     entry.recv.take();
                 }
                 for (at, &bid) in bids.iter().enumerate() {
-                    let start = at * sizes.buffer;
+                    let start = at * buffer;
                     if start < n {
-                        let len = (n - start).min(sizes.buffer);
-                        let buf = Buf::new(bid, len, sizes.buffer);
-                        self.pool.recv_bufs().received(bid);
-                        self.push(token, Completion::Recv(Ok(Some(buf)), more));
+                        let len = (n - start).min(buffer);
+                        let buf = Buf::new(bid, len, buffer);
+                        pool.recv_bufs().received(bid);
+                        push(finished, token, Completion::Recv(Ok(Some(buf)), more));
                     } else {
-                        self.pool.give(bid);
+                        pool.give(bid);
                     }
                 }
-                None
             }
             Err(error) => {
                 entry.full = false;
                 for &bid in bids {
-                    self.pool.give(bid);
+                    pool.give(bid);
                 }
                 match error.kind() {
-                    ErrorKind::WouldBlock => {
-                        entry.readable = false;
-                        None
-                    }
-                    ErrorKind::Interrupted => None,
+                    ErrorKind::WouldBlock => entry.readable = false,
+                    ErrorKind::Interrupted => {}
                     _ => {
                         let recv = entry.recv.take().expect("pending receive");
-                        Some((recv.token, Completion::Recv(Err(error), false)))
+                        push(finished, recv.token, Completion::Recv(Err(error), false));
                     }
                 }
             }
-        };
-        if let Some((token, completion)) = completion {
-            self.push(token, completion);
         }
     }
 }
@@ -543,7 +569,12 @@ impl Engine for Socks {
         if let Some(connect) = entry.connect.take() {
             self.push(connect, Completion::Done(Err(canceled())));
         }
-        // Even if deregistering fails, the socket is closed below, so the registration goes away too.
+        // On Unix the socket is not deregistered before it is closed below. Closing the descriptor removes it
+        // from epoll and kqueue, and on mio's poll(2) and event port backends dropping the stream deregisters
+        // it. An event already fetched for it is rejected by the generation of its key
+        // (`close::event_already_fetched_for_a_closed_sock_is_dropped` in `tests/runtime`). Elsewhere it is
+        // deregistered first; even if that fails, closing the socket removes the registration too.
+        #[cfg(not(unix))]
         let _ = self.registry.deregister(&mut entry.stream);
         drop(entry);
         self.push(token, Completion::Done(Ok(())));

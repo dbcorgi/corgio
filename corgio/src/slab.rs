@@ -2,7 +2,7 @@
 //!
 //! A number carries a slot number and a generation. Taking a value out raises that slot's generation, so when
 //! the number of a value already taken out arrives late (the number of a closed socket), the generation does
-//! not match and nothing is found.
+//! not match and nothing is found. A slot whose generation is at its maximum is not used again.
 
 // number = generation (upper 32 bits) | slot number (lower 32 bits).
 const _: () = assert!(usize::BITS == 64);
@@ -40,6 +40,8 @@ struct Slot<T> {
     value: Option<T>,
 }
 
+/// Slots looked up by [`Key`]. One slot is given up after 2^32 uses: when its generation would wrap, the slot
+/// stays empty for good, so an old number never matches a live value.
 pub(crate) struct Slab<T> {
     slots: Vec<Slot<T>>,
     // Numbers of empty slots.
@@ -89,16 +91,19 @@ impl<T> Slab<T> {
         slot.value.as_mut()
     }
 
-    /// Takes the value out and raises the generation so this number never matches again. `None` for a dead
-    /// number.
+    /// Takes the value out and raises the generation so this number never matches again. If the generation is
+    /// at its maximum, the slot is not put back on the free list, so it stays empty and this number matches
+    /// nothing. `None` for a dead number.
     pub(crate) fn remove(&mut self, key: Key) -> Option<T> {
         let slot = self.slots.get_mut(key.slot())?;
         if slot.generation != key.generation() {
             return None;
         }
         let value = slot.value.take()?;
-        slot.generation = slot.generation.wrapping_add(1);
-        self.free.push(key.slot());
+        if let Some(generation) = slot.generation.checked_add(1) {
+            slot.generation = generation;
+            self.free.push(key.slot());
+        }
         Some(value)
     }
 }
@@ -120,5 +125,21 @@ mod tests {
         assert_eq!(slab.remove(old), None);
         assert_eq!(slab.get_mut(new), Some(&mut 'b'));
         assert_eq!(Key::from_usize(new.as_usize()), new);
+    }
+
+    #[test]
+    fn slot_at_the_last_generation_is_retired() {
+        let mut slab = Slab::new();
+        let first = slab.insert('a');
+        slab.slots[first.slot()].generation = u32::MAX;
+        let old = Key::new(first.slot(), u32::MAX);
+        assert_eq!(slab.remove(old), Some('a'));
+        let new = slab.insert('b');
+
+        assert_ne!(new.slot(), old.slot());
+        assert_eq!(slab.get(old), None);
+        assert_eq!(slab.get_mut(old), None);
+        assert_eq!(slab.remove(old), None);
+        assert_eq!(slab.get(new), Some(&'b'));
     }
 }

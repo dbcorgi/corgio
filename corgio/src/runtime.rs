@@ -30,7 +30,9 @@ pub(crate) struct Config {
 /// A running runtime. Created by [`Builder::start`](crate::Builder::start).
 ///
 /// The thread count is set at start and does not change. Dropping the value stops the runtime and waits until
-/// every thread finishes.
+/// every thread finishes. Dropping it without [`join`](Runtime::join) writes one line to standard error for each
+/// thread whose loop ended with an error (`corgio: thread <number>: <error>`). A panic is written only by the
+/// panic hook.
 pub struct Runtime<M> {
     handle: Handle<M>,
     threads: Vec<JoinHandle<io::Result<()>>>,
@@ -300,7 +302,8 @@ impl<M> Runtime<M> {
     /// # Errors
     ///
     /// If a thread's loop ended with an error (Poll), returns that error (if there are several, that of the
-    /// thread with the lowest number).
+    /// thread with the lowest number). Without `join`, dropping the runtime writes each such error to standard
+    /// error instead.
     ///
     /// # Panics
     ///
@@ -326,9 +329,12 @@ impl<M> Runtime<M> {
 impl<M> Drop for Runtime<M> {
     fn drop(&mut self) {
         self.handle.stop();
-        for thread in self.threads.drain(..) {
-            // Only the caller of join gets the threads' results. Here it only waits for them to finish.
-            let _ = thread.join();
+        for (number, thread) in self.threads.drain(..).enumerate() {
+            // Nobody called join, so an error a thread's loop ended with is written here. A panic was already
+            // written by the panic hook, and a thread that ended normally writes nothing.
+            if let Ok(Err(error)) = thread.join() {
+                eprintln!("corgio: thread {number}: {error}");
+            }
         }
     }
 }

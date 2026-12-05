@@ -1,5 +1,5 @@
 //! Runtime parts: timers, stop, requested turns and `after_completions`, detaching a socket and attaching it to
-//! another thread.
+//! another thread, and `TCP_NODELAY` on accepted connections.
 
 use crate::common::*;
 use corgio::Sock;
@@ -88,4 +88,12 @@ fn a_detached_socket_is_attached_on_another_thread() {
     server.post(other, move |_t, cx| cx.close(attached, 4));
     assert!(matches!(server.next(), Seen::Recv(3, Err(_), false)));
     expect_done(server.next(), 4).unwrap();
+}
+
+#[test]
+fn an_accepted_connection_has_nodelay_on() {
+    let server = Server::start(1);
+    let (_client, sock) = server.accept();
+    let stream = server.call(0, move |_t, cx| cx.detach(sock).unwrap());
+    assert!(stream.nodelay().unwrap());
 }

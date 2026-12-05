@@ -411,7 +411,7 @@ mod tests {
         let (size, many) = call(&runtime, 0, |_probe, cx| {
             let sizes = cx.buffers.pool.sizes();
             super::READS.with(|reads| reads.borrow_mut().clear());
-            (sizes.buffer, sizes.read / sizes.buffer)
+            (sizes.buffer, sizes.read_bufs)
         });
         let mut client = TcpStream::connect(runtime.local_addrs()[0]).unwrap();
         let data: Vec<u8> = (0..LEN).map(|at| (at % 251) as u8).collect();
