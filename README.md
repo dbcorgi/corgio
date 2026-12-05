@@ -14,14 +14,14 @@ flowchart LR
   T1 <-. "messages" .-> T2
 ```
 
-A connection handed to a thread never leaves that thread. Between threads there are no locks, no work stealing (idle threads taking work from other threads), and no shared task queue. If something must go to another thread, user code passes it over explicitly as a message.
+The runtime never moves a connection off the thread it was handed to. Between threads there are no locks, no work stealing (idle threads taking work from other threads), and no shared task queue. If something must go to another thread, user code passes it over explicitly as a message.
 
 | | |
 |---|---|
 | **Execution model** | The thread count is fixed at startup, and each thread has its own mio Poll |
 | **Programming model** | The handler puts requests into its `Context`; the runtime does the I/O and calls the user's `Handler` with each completion on the thread that owns the socket |
 | **Contents** | A single crate, `corgio`, with connection accept and thread placement, runtime-owned buffers, timers, messages between threads, and CPU pinning with automatic NUMA placement. TLS (`corgio::tls`) is an optional feature (see "Features" below) |
-| **Dependencies** | mio, plus `libc` (Linux) and `windows-sys` (Windows) called directly for CPU pinning (both the same versions mio uses). The TLS features (`aws-lc-rs`, `ring`) add [rustls](https://github.com/rustls/rustls) |
+| **Dependencies** | mio, plus `libc` (Linux, macOS) and `windows-sys` (Windows) called directly for CPU pinning and, on Linux and macOS, buffer memory (both the same versions mio uses). The TLS features (`aws-lc-rs`, `ring`) add [rustls](https://github.com/rustls/rustls) |
 | **Safety** | `unsafe` appears only in the two OS-call modules for CPU pinning and reading the CPU layout (`affinity`, `topology`), and in the Linux and macOS buffer memory (`mem`: mmap, `madvise`). `corgio::tls` uses `#![forbid(unsafe_code)]` |
 | **Status** | 0.1.0, not yet published. The public API may change |
 
@@ -31,7 +31,7 @@ In a server that receives requests, forwards them to a backend, and returns the 
 
 So in corgio the thread that receives a request processes it to the end. A limit on the work of one round keeps the connections within a thread from taking over the thread.
 
-- **Per-round limits**: In one round of the event loop the runtime reads each socket once (one buffer, or `read_size` worth of buffers after a read that filled its buffers), delivers at most 256 completions and fires at most 256 timers, so a busy connection cannot hold the thread.
+- **Per-round limits**: In one round of the event loop the runtime reads each socket once (one buffer, or `read_size` worth of buffers after a read that filled its buffers), delivers at most 256 completions, fires at most 256 timers, takes at most 256 messages, and accepts at most 64 connections per listening socket, so a busy connection cannot hold the thread.
 
 ### Use cases
 
@@ -101,13 +101,13 @@ flowchart TB
   HN ==> UP
 ```
 
-- Threads share no state. Poll, sockets, buffers, timers, and connection state all belong to one thread. So handlers and their state need not be `Send`, and there is nothing to lock. With `Balance::FewestSources`, the threads share only one atomic per thread that counts its sockets.
+- Threads share almost no state. Poll, sockets, buffers, timers, and connection state all belong to one thread. So handlers and their state need not be `Send`, and there is nothing to lock. Besides the message queues, the threads share only the stop flag, the counter that numbers accepted connections, and, with `Balance::FewestSources`, one atomic per thread that counts its sockets.
 - The only path between threads is a message queue. It is used only when the thread that owns a listening socket hands an accepted connection to another thread, and when a handler sends a message (a detached socket included) to another thread. The sender pushes onto the message queue and wakes the receiving thread.
 - A thread with nothing to do sleeps. It waits in Poll until the next event or the nearest timer deadline, and does not wake periodically. The one exception is returning buffer memory: while more than 4 MiB of buffers have memory attached, the thread wakes once every 10 seconds to look for unused memory, and every 10 ms while it has some to return.
 
 ### Module layout
 
-Components of the `corgio` crate depend only in the direction of the arrows below; there are no reverse dependencies.
+The components of the `corgio` crate and their main dependencies are below; an arrow points from a component to one it uses.
 
 ```mermaid
 flowchart TB
@@ -118,24 +118,43 @@ flowchart TB
     R["runtime"]
     PR["poll::run"]
     PS["poll::socks"]
+    PP["poll::pool"]
     PW["poll::wait"]
     L["poll::listen"]
     HD["handler"]
+    EN["engine"]
     HA["handle"]
     TM["timers"]
     BF["buf"]
+    SK["sock"]
+    SL["slab"]
+    RL["release"]
+    ME["mem"]
+    AF["affinity"]
+    TP["topology"]
     B --> R --> PR
+    B --> TP
+    R --> AF
     PR --> PW
     PR --> L
     PR --> HD
+    PR --> PP
+    HD --> EN
     HD --> PS
     HD --> HA
     HD --> TM
     HD --> BF
+    PS --> EN
     PS --> BF
+    PS --> PP
+    PS --> SK
+    SK --> SL
+    PP --> EN
+    PP --> RL
+    PP --> ME
   end
   subgraph T["Optional modules [feature]"]
-    TS["tls::TlsStream<br/>[aws-lc-rs or ring]"]
+    TS["tls::TlsStream<br/>[tls, aws-lc-rs or ring]"]
   end
   M["mio<br/>[external library]"]
   RT["rustls<br/>[external library]"]
@@ -153,12 +172,20 @@ flowchart TB
 | `runtime` | Spawns N threads, signals stop, and waits for them to finish. If one thread dies, it stops everything |
 | `poll::run` | The event loop of one thread, repeating the "Event loop cycle" below |
 | `poll::socks` | The socket table: each socket's pending requests, the reading done for them, and the queue of completions to deliver |
+| `poll::pool` | Each thread's buffer pool: the buffer memory and the stack of free buffers (the buffer returned last is reused first) |
 | `poll::wait` | Each thread's Poll, waker, and message queue, and how long to wait in Poll |
 | `poll::listen` | Hands connections accepted by the listening sockets to threads, round-robin or to the thread with the fewest sockets. If an accept fails for lack of file descriptors, it retries 0.5 seconds later |
 | `handler` | The `Handler` trait users implement, the `Context` lent to each call, and `Completion` |
-| `handle` | Used outside the runtime threads to send messages or stop the runtime |
+| `engine` | The contract between `Context` and the code that drives the sockets: the requests a handler makes (`Engine`) and the buffer store they use (`BufferStore`) |
+| `handle` | Used inside and outside the runtime threads to send messages to threads or stop the runtime |
 | `timers` | Per-thread timers: set, cancel, and move deadlines |
 | `buf` | The runtime-owned buffers (`Buf`, by default 8192 of 16 KiB per thread), the buffer settings, and the buffer state |
+| `release` | Returns unused buffer memory to the OS (see "Buffers" below) |
+| `mem` | The buffer memory on Linux and macOS: one anonymous mmap per thread, returned to the OS with `madvise` |
+| `sock` | `Sock`, the user token limit (`MAX_TOKEN`), and the errors carried in completions |
+| `slab` | The slots of the socket table, looked up by a number that carries a slot and a generation |
+| `affinity` | Pins a thread to one CPU (OS calls) |
+| `topology` | Reads the CPU layout (NUMA nodes, physical cores) and orders the CPUs for `Placement::Auto` (OS calls) |
 | `tls` | Handles TLS on top of a runtime-owned socket. Uses only `corgio`'s public API and rustls |
 
 ### Event loop cycle
@@ -247,7 +274,7 @@ On a two-socket AWS c7i.48xlarge (192 vCPU, one NUMA node per socket), we also m
 | **Architectures** | Only targets with 64-bit pointers are supported. Other targets do not compile |
 | **Rust** | 1.88 or later. CI compiles with this version on all three OSes |
 | **mio** | The public API has no mio types. The runtime owns the sockets and the handler holds only their numbers (`corgio::Sock`). So corgio's public API stays the same even when mio's major version changes |
-| **CI** | Format check, static analysis (clippy), tests on Linux, macOS, and Windows, and TLS tests with two crypto providers (aws-lc-rs, ring) |
+| **CI** | Format check, static analysis (clippy), tests on Linux, macOS, and Windows, TLS tests with two crypto providers (aws-lc-rs, ring), and a documentation check that the public API has no mio types |
 
 The full list of OS-specific behavior is in "Platform" in the `corgio` crate documentation.
 
@@ -264,6 +291,7 @@ The runtime reads and writes the sockets itself, so the Windows rule against spi
 
 ```text
 corgio/          Runtime crate. src/tls/ (tls module) is enabled by features
+corgio/tests/    Integration tests: runtime/ and tls/ (one binary each), accept_retry.rs and signal.rs (separate binaries), bench.rs (ignored measurements), tidy.rs (repository text rules)
 examples/        Examples built only on the public API (redis_relay: a Redis relay server)
 ```
 
@@ -467,19 +495,22 @@ fn main() -> std::io::Result<()> {
 
 ## TLS
 
-`corgio::tls::TlsStream` binds the number of one runtime-owned socket (`Sock`) to one rustls session. It exists only when a crypto backend feature (`aws-lc-rs` or `ring`) is enabled. The side accepting TLS from clients (`TlsStream::server`) and the side connecting to a backend over TLS (`TlsStream::client`) are the same type. The stream does not read or write the socket itself: it feeds received `Buf`s into the session and sends the ciphertext the session produces in `Buf`s through `Context::send`. The stream puts the receives, sends, and write shutdowns on its socket, all with the token given when it was created. No call blocks.
+`corgio::tls::TlsStream` binds the number of one runtime-owned socket (`Sock`) to one rustls session. It exists only when the `tls` feature is enabled, usually through a crypto backend feature (`aws-lc-rs` or `ring`). The side accepting TLS from clients (`TlsStream::server`) and the side connecting to a backend over TLS (`TlsStream::client`) are the same type. The stream does not read or write the socket itself: it feeds received `Buf`s into the session and sends the ciphertext the session produces in `Buf`s through `Context::send`. The stream puts the receives, sends, and write shutdowns on its socket, all with the token given when it was created. No call blocks.
 
 | Method | What it does |
 |---|---|
 | `server(sock, config, prefix, token)` / `client(sock, config, name, prefix, token)` | Creates the stream without putting a request on the socket. `prefix` is TLS bytes the handler already received on the socket before that (`&[]` if none). On failure it returns a `StartError` holding the cause (`error()`) and the socket (`into_sock()`, `into_parts()`); take the socket out and close it. |
 | `start(cx)` | Sends the first flight and puts the first receive. Call it once after creating the stream (for `client` on a `connect`ed socket, after its `Done(Ok)`). |
-| `on_recv(cx, result)` / `on_sent(cx, result)` / `on_done(cx, result)` | Hand over the `Recv`, `Sent`, and `Done` completions that came with the stream's token. The handshake advances inside them. They return `Progress` (`established_now`, `readable`, `needs_buffers`). |
+| `on_recv(cx, result)` / `on_sent(cx, result)` / `on_done(cx, result)` | Hand over the `Recv`, `Sent`, and `Done` completions that came with the stream's token. The handshake advances inside them. `on_recv` and `on_sent` return `Progress` (`established_now`, `readable`, `needs_buffers`); `on_done` returns the result of the write shutdown. |
 | `read(buf)` | Reads plaintext. `Ok(0)` once the peer sent `close_notify`; `WouldBlock` when the session has no plaintext. |
 | `resume(cx)` | Puts the next receive (and feeds held ciphertext) after `read` returned `WouldBlock`, or retries work deferred for lack of buffers. |
 | `write(cx, buf)` / `flush(cx)` | Writes plaintext and sends the ciphertext. `write` returns `WouldBlock` when the session's pending ciphertext reaches the buffer limit (64 KiB by default, `set_buffer_limit`). |
 | `close_write(cx)` | Ends sending. TCP FIN goes out after the preceding ciphertext and `close_notify` (the TLS alert saying there is no more data to send) have all gone out; the result comes through `on_done`. |
 | `in_flight()` | Requests with the stream's token whose last completion has not come yet. |
+| `is_handshaking()` | Whether the handshake has not finished yet. |
+| `buffered_plaintext()` | Plaintext bytes the session has decrypted and `read` has not yet returned. |
 | `connection()` | The rustls session. Read handshake results such as protocol version, ALPN, peer certificates, and SNI here. |
+| `sock()` | The socket number, for closing the socket or asking for addresses. Putting a receive or send on it directly breaks the stream. |
 | `into_parts()` | Splits the stream into socket number, session, and the ciphertext `Buf` it holds. Unread plaintext stays in the session. |
 
 Handlers must follow these four rules.
@@ -511,13 +542,17 @@ cargo test --workspace
 cargo test -p corgio
 cargo test -p corgio --features aws-lc-rs,tls12,logging
 cargo test -p corgio --features ring
+cargo test -p corgio --test runtime -- --ignored stress
+cargo test --release -p corgio --test bench -- --ignored --nocapture
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
 Building with `--workspace` also enables on `corgio` the features the examples enable (`aws-lc-rs`, `tls12`, `logging`). To check each feature combination, pick features with `-p corgio`. The combinations CI runs are in `.github/workflows/ci.yml`.
 
-The crypto backends of the TLS features are written in C, so a C compiler is required. If you use `corgio` as a dependency without enabling these features, it is not needed. However, `corgio`'s tests need a C compiler even without features, because of the dev-dependencies that generate certificates (rcgen, aws-lc-rs). On Windows, building aws-lc-rs also needs NASM (an assembler). To avoid installing NASM, set `AWS_LC_SYS_PREBUILT_NASM=1` as CI does.
+The tests the two `--ignored` commands run are skipped by default. `stress` is a 12-second load test. `bench` (Unix only) prints measurements to stderr; `CORGIO_BENCH_BUFFER` sets the buffer size in bytes (the runtime's default if unset) and `CORGIO_BENCH_HEAVY` the number of heavy connections in `bench_mixed` (32 if unset).
+
+The crypto backends of the TLS features are written in C, so a C compiler is required. If you use `corgio` as a dependency without enabling these features, it is not needed. However, `corgio`'s tests need a C compiler even without features, because of the dev-dependencies that generate certificates (rcgen, aws-lc-rs). On Windows, building aws-lc-rs without the `aws-lc-rs` feature (no features, or `ring`) also needs NASM (an assembler); with the feature on, rustls makes aws-lc-rs use prebuilt NASM objects. To avoid installing NASM, set `AWS_LC_SYS_PREBUILT_NASM=1` as CI does.
 
 ## Running the examples
 
@@ -527,9 +562,10 @@ cargo run --release -p corgio-examples --example redis_relay -- \
 ```
 
 - `-pair LISTEN=TARGET`: Listen address and target, which may be given more than once.
+- `-threads N`: The thread count. Required.
 - `-connect-timeout-ms MS`: Target connect timeout. Default 5000.
 - `-idle-timeout-s S`: Time before closing a connection with no bytes flowing in either direction. Default 0 (never close).
-- `-stats`: Prints to stderr every second the thread count, the connection count per thread, forwards per second, and handler time per `-pair` (`handler_ms`: milliseconds summed across all threads, `handler_pct`: its ratio). Handler time is measured by the example itself; the runtime does not measure it.
+- `-stats`: Prints to stderr every second the thread count, the connection count per thread, forwards per second, handler time per `-pair` (`handler_ms`: milliseconds summed across all threads, `handler_pct`: its ratio), and the receive buffers summed across all threads (`buffers`: held/limit/deferred). Handler time is measured by the example itself; the runtime does not measure it.
 - `-tls-cert FILE -tls-key FILE`: Accepts TLS from clients (certificate chain and private key PEM, both together). Plaintext if omitted.
 - `-backend-tls -backend-ca FILE [-backend-name NAME]`: Connects to the target over TLS. `-backend-ca` (PEM of trusted CAs) is required, and `-backend-name` is the name to verify in the certificate (default: the host of `TARGET`).
 - `-cpus LIST` / `-auto fill|interleave`: Pins thread i to the ith CPU of `LIST`, or to CPUs chosen from the machine's NUMA layout (`Placement::Auto`).
