@@ -38,8 +38,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy -p corgio --all-targets --locked -- -D warnings
       - run: cargo clippy -p corgio --all-targets --locked --features aws-lc-rs,tls12,logging -- -D warnings
-      # The io_uring path (Linux). On Windows, checks that it compiles without pulling in anything.
-      - run: cargo clippy -p corgio --all-targets --locked --features uring -- -D warnings
 
   test:
     strategy:
@@ -54,15 +52,6 @@ jobs:
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo test -p corgio --locked --no-fail-fast
       - run: cargo test -p corgio --locked --no-fail-fast --features aws-lc-rs,tls12,logging
-      # The poll path in the same build as the io_uring path. Whether the runner can use io_uring is unknown, so
-      # it is not required (CORGIO_TEST_REQUIRE_URING is not set). The path taken is recorded in the
-      # `corgio: io:` line of the log.
-      - if: runner.os == 'Linux'
-        run: cargo test -p corgio --locked --no-fail-fast --features uring
-      - if: runner.os == 'Linux'
-        run: cargo test -p corgio --locked --no-fail-fast --features uring
-        env:
-          CORGIO_TEST_IO: poll
 
   # Builds and tests TLS with the other crypto backend (ring). The first one is the path that uses only TLS 1.3,
   # without tls12 or logging.
@@ -94,7 +83,6 @@ jobs:
       - run: cargo check --workspace --all-targets --locked
       - run: cargo check -p corgio --all-targets --locked
       - run: cargo check -p corgio --all-targets --locked --features aws-lc-rs,tls12,logging
-      - run: cargo check -p corgio --all-targets --locked --features uring
 
   # Checks that the public API has no mio types. Documentation built with --no-deps draws external types in
   # signatures without links, so they are not caught; instead, it builds documentation for the dependencies too

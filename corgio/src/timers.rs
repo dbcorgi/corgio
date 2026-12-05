@@ -15,6 +15,10 @@ use std::time::Instant;
 // number = generation (upper 32 bits) | slot number (lower 32 bits).
 const _: () = assert!(usize::BITS == 64);
 
+/// The most timers one round of the loop fires. Like the limit on completions delivered per round, it keeps a
+/// burst of timers due at once from holding the thread before it reads and writes.
+pub(crate) const TIMER_BATCH: usize = 256;
+
 /// The number of a set timer.
 ///
 /// Returned by [`Context::set_timer`](crate::Context::set_timer), and passed to
@@ -25,21 +29,6 @@ const _: () = assert!(usize::BITS == 64);
 /// nothing and returns `false`, and cannot touch another timer set after it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TimerId(usize);
-
-#[cfg(test)]
-thread_local! {
-    /// How many times the runtime code of this thread read the clock with [`now`]. Tests check that a round
-    /// without timers does not read the clock.
-    pub(crate) static CLOCK_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// The current time. Runtime code reads the clock only through this function. In a test build the reads are
-/// counted in `CLOCK_READS`.
-pub(crate) fn now() -> Instant {
-    #[cfg(test)]
-    CLOCK_READS.with(|reads| reads.set(reads.get() + 1));
-    Instant::now()
-}
 
 impl TimerId {
     fn new(slot: usize, generation: u32) -> TimerId {
@@ -62,8 +51,7 @@ pub(crate) enum Owner {
     /// set.
     Handler(usize),
     /// A retry timer set after an accept failed. When it fires, the listening socket in this slot of this thread
-    /// (its position in the thread's list of listening sockets) accepts again (the io_uring path re-arms the
-    /// multishot accept).
+    /// (its position in the thread's list of listening sockets) accepts again.
     ListenRetry(usize),
 }
 
@@ -167,12 +155,17 @@ impl Timers {
         self.queue.first().map(|&(deadline, _)| deadline)
     }
 
-    /// Moves every timer whose deadline is at or before `now` to the list to fire. Timers set or moved after this
-    /// do not enter this list even if their deadline has passed.
+    /// Moves the timers whose deadline is at or before `now` to the list to fire, earliest first, up to
+    /// [`TIMER_BATCH`]. The due timers beyond that stay set: their deadline is past, so the loop does not sleep
+    /// and the next round takes them. Timers set or moved after this do not enter this list even if their
+    /// deadline has passed.
     pub(crate) fn collect_due(&mut self, now: Instant) {
         self.due.clear();
         self.due_at = 0;
-        while let Some(&(deadline, raw)) = self.queue.first() {
+        while self.due.len() < TIMER_BATCH {
+            let Some(&(deadline, raw)) = self.queue.first() else {
+                break;
+            };
             if deadline > now {
                 break;
             }
@@ -235,6 +228,28 @@ mod tests {
         assert_eq!(fire(&mut timers, at(1000)), [late]);
         assert_eq!(timers.next_deadline(), None);
         assert_eq!(fire(&mut timers, at(2000)), []);
+    }
+
+    #[test]
+    fn one_round_fires_at_most_a_batch_and_the_rest_stay_due() {
+        let start = Instant::now();
+        let mut timers = Timers::default();
+        let set: Vec<TimerId> = (0..TIMER_BATCH + 3)
+            .map(|at| {
+                let deadline = start + Duration::from_micros(at as u64);
+                timers.set(Some(deadline), Owner::Handler(0))
+            })
+            .collect();
+        let now = start + Duration::from_secs(1);
+
+        assert_eq!(fire(&mut timers, now), set[..TIMER_BATCH]);
+        // The rest keep their past deadline, so the loop comes straight back for them.
+        assert_eq!(
+            timers.next_deadline(),
+            Some(start + Duration::from_micros(TIMER_BATCH as u64))
+        );
+        assert_eq!(fire(&mut timers, now), set[TIMER_BATCH..]);
+        assert_eq!(timers.next_deadline(), None);
     }
 
     #[test]

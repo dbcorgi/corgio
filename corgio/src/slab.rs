@@ -1,5 +1,4 @@
-//! An array of slots looked up by number. Both paths keep the socket table (`Sock`) here, and the io_uring
-//! path keeps the request table here.
+//! An array of slots looked up by number. The socket table (`Sock`) is kept here.
 //!
 //! A number carries a slot number and a generation. Taking a value out raises that slot's generation, so when
 //! the number of a value already taken out arrives late (the number of a closed socket), the generation does

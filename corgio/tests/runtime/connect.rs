@@ -51,14 +51,10 @@ fn a_refused_connection_ends_with_an_error_and_its_sock_is_closed_by_the_handler
 
 // Connecting to a broadcast address fails on the spot (ENETUNREACH or EACCES on Linux, EAFNOSUPPORT on macOS).
 // What happens on Windows has not been verified.
-//
-// Poll only: the poll path calls `connect(2)` on the spot and learns of the failure right away. The io_uring path
-// creates only the socket on the spot and connects on the ring, so this failure arrives as `Done(Err)` on a live
-// number.
 #[test]
 #[cfg(unix)]
 fn a_connection_that_fails_at_once_returns_a_dead_sock() {
-    let server = Server::with_poll(
+    let server = Server::with(
         corgio::Builder::new()
             .threads(1)
             .listen("127.0.0.1:0".parse().unwrap()),

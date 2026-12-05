@@ -3,9 +3,9 @@
 //! receives the rest, and events beyond the event buffer are not lost.
 //! The last three were moved from the old readiness-based tests (`tests/echo.rs`).
 
-use crate::common::{builder, connect, TIMEOUT};
-use corgio::Runtime;
+use crate::common::{connect, TIMEOUT};
 use corgio::{Buf, Completion, Context, Handler, Sock};
+use corgio::{Builder, Runtime};
 use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::thread;
@@ -76,7 +76,7 @@ impl Handler for Echo {
 
 #[test]
 fn echoes_large_payloads_on_many_connections() {
-    let runtime = builder()
+    let runtime = Builder::new()
         .threads(2)
         .listen("127.0.0.1:0".parse().unwrap())
         .start(|_cx| Echo { conns: Vec::new() })
@@ -117,7 +117,7 @@ fn echoes_large_payloads_on_many_connections() {
 #[test]
 fn echoes_one_mebibyte_at_every_buffer_size() {
     for size in [16 << 10, 64 << 10, 256 << 10] {
-        let runtime = builder()
+        let runtime = Builder::new()
             .threads(1)
             .buffer_size(size)
             .listen("127.0.0.1:0".parse().unwrap())
@@ -144,7 +144,7 @@ fn echoes_one_mebibyte_at_every_buffer_size() {
 const THREADS: usize = 3;
 
 fn start(event_capacity: usize) -> (Runtime<()>, SocketAddr) {
-    let runtime = builder()
+    let runtime = Builder::new()
         .threads(THREADS)
         .event_capacity(event_capacity)
         .listen("127.0.0.1:0".parse().unwrap())

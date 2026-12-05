@@ -1,5 +1,5 @@
-//! Buffer memory on Linux and macOS: one anonymous mmap block holding `Sizes::count` buffers. The pools of both
-//! paths use it.
+//! Buffer memory on Linux and macOS: one anonymous mmap block holding `Sizes::count` buffers. The buffer pool
+//! uses it.
 //!
 //! The whole address space is reserved up front, and real memory is attached when a buffer is first written.
 //! The memory of unused buffers is released to the OS with [`release`](BufMem::release).
@@ -12,13 +12,10 @@
 //!   buffer may not be cleared right away. The Go runtime (`runtime/mem_darwin.go`), mimalloc
 //!   (`prim/unix/prim.c`), and Chromium PartitionAlloc use the same pair.
 //!
-//! Each buffer has a borrow cell (`RefCell<()>`), so overlapping borrows of the same buffer panic. The side that
-//! passes a buffer's address ([`ptr`](BufMem::ptr)) to the kernel (the receive buffer ring on the io_uring path)
-//! neither borrows nor releases that buffer while the kernel owns it (`uring::pool` checks the buffer's location
-//! and enforces this).
+//! Each buffer has a borrow cell (`RefCell<()>`), so overlapping borrows of the same buffer panic.
 
 use crate::buf::Sizes;
-use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::cell::{Ref, RefCell, RefMut};
 use std::io;
 use std::ptr::{self, NonNull};
 
@@ -29,8 +26,6 @@ pub(crate) struct BufMem {
     buffer: usize,
     // A borrow cell per buffer. `get` borrows shared, `get_mut` borrows exclusively.
     cells: Box<[RefCell<()>]>,
-    // The kernel may still use this memory. If so, the mapping is left in place.
-    leaked: Cell<bool>,
 }
 
 /// The page size of this system in bytes.
@@ -62,7 +57,6 @@ impl BufMem {
             base: NonNull::new(addr.cast::<u8>()).expect("mmap returned null"),
             buffer: sizes.buffer,
             cells: sizes.bids().map(|_| RefCell::new(())).collect(),
-            leaked: Cell::new(false),
         })
     }
 
@@ -85,34 +79,20 @@ impl BufMem {
         self.cells[bid as usize].try_borrow_mut().is_ok()
     }
 
-    /// Borrows `[start, end)` of buffer `bid` shared. Panics if the same buffer is borrowed with `get_mut`. The
-    /// borrow covers only that range: with INC on the io_uring path, the kernel still writes to the later part of
-    /// the same buffer.
-    pub(crate) fn get(&self, bid: u16, start: usize, end: usize) -> Ref<'_, [u8]> {
-        assert!(
-            start <= end && end <= self.buffer,
-            "range out of the buffer"
-        );
-        // SAFETY: start <= the buffer size, so it is inside that buffer.
-        let (base, len) = (unsafe { self.ptr(bid).add(start) }, end - start);
+    /// Borrows the whole of buffer `bid` shared. Panics if the same buffer is borrowed with `get_mut`.
+    pub(crate) fn get(&self, bid: u16) -> Ref<'_, [u8]> {
+        let (base, len) = (self.ptr(bid), self.buffer);
         Ref::map(self.cells[bid as usize].borrow(), |_| {
-            // SAFETY: a range of one buffer inside the mapping. The cell prevents an exclusive borrow of the same
-            // buffer. This is not called for a range the kernel writes to (module docs).
+            // SAFETY: one buffer inside the mapping. The cell prevents an exclusive borrow of the same buffer.
             unsafe { std::slice::from_raw_parts(base, len) }
         })
     }
 
-    /// Borrows `[start, end)` of buffer `bid` exclusively. Panics if the same buffer is already borrowed.
-    pub(crate) fn get_mut(&self, bid: u16, start: usize, end: usize) -> RefMut<'_, [u8]> {
-        assert!(
-            start <= end && end <= self.buffer,
-            "range out of the buffer"
-        );
-        // SAFETY: start <= the buffer size, so it is inside that buffer.
-        let (base, len) = (unsafe { self.ptr(bid).add(start) }, end - start);
+    /// Borrows the whole of buffer `bid` exclusively. Panics if the same buffer is already borrowed.
+    pub(crate) fn get_mut(&self, bid: u16) -> RefMut<'_, [u8]> {
+        let (base, len) = (self.ptr(bid), self.buffer);
         RefMut::map(self.cells[bid as usize].borrow_mut(), |_| {
-            // SAFETY: a range of one buffer inside the mapping. The cell prevents overlapping borrows of the same
-            // buffer. This is not called for a range the kernel writes to (module docs).
+            // SAFETY: one buffer inside the mapping. The cell prevents overlapping borrows of the same buffer.
             unsafe { std::slice::from_raw_parts_mut(base, len) }
         })
     }
@@ -146,17 +126,9 @@ impl BufMem {
     // Calls `madvise` on the range of buffer `bid`. Returns `true` on success.
     fn advise(&self, bid: u16, advice: libc::c_int) -> bool {
         // SAFETY: one buffer inside the mapping. The callers (`release`, `reuse`) call it only on free buffers
-        // that are not borrowed and not owned by the kernel (module docs). On the next access a released range
-        // becomes a new page (zero-filled on Linux) or keeps its contents; either way the mapping stays, so reads
-        // and writes are safe.
+        // that are not borrowed. On the next access a released range becomes a new page (zero-filled on Linux)
+        // or keeps its contents; either way the mapping stays, so reads and writes are safe.
         unsafe { libc::madvise(self.ptr(bid).cast(), self.buffer, advice) == 0 }
-    }
-
-    /// Deliberately leaves the mapping in place because the kernel may write to this memory (when the ring on the
-    /// io_uring path could not unregister a buffer ring).
-    #[cfg(all(target_os = "linux", feature = "uring"))]
-    pub(crate) fn leak(&self) {
-        self.leaked.set(true);
     }
 
     /// The bytes with real memory attached (test builds). Counts resident pages with `mincore`.
@@ -174,12 +146,7 @@ impl BufMem {
 
 impl Drop for BufMem {
     fn drop(&mut self) {
-        if self.leaked.get() {
-            return;
-        }
-        // SAFETY: the mapping was made in new with the same length. On the io_uring path this is dropped after
-        // the ring's Drop finishes all pending requests and unregisters every buffer ring, and if it could not
-        // unregister them, `leak` leaves the mapping in place. So the kernel no longer uses this memory.
+        // SAFETY: the mapping was made in new with the same length.
         unsafe { libc::munmap(self.base.as_ptr().cast(), self.len()) };
     }
 }
@@ -216,7 +183,7 @@ mod tests {
         let sizes = Sizes::new(16 << 10, 64 << 10, 64 << 20).unwrap();
         let mem = BufMem::new(sizes).unwrap();
         for bid in sizes.bids() {
-            mem.get_mut(bid, 0, sizes.buffer).fill(0xa5);
+            mem.get_mut(bid).fill(0xa5);
         }
         let written = phys_footprint();
         for bid in sizes.bids() {
@@ -226,7 +193,7 @@ mod tests {
         let released = phys_footprint();
         for bid in sizes.bids().take(sizes.count / 2) {
             mem.reuse(bid);
-            mem.get_mut(bid, 0, sizes.buffer).fill(0x5a);
+            mem.get_mut(bid).fill(0x5a);
         }
         let reused = phys_footprint();
         eprintln!(

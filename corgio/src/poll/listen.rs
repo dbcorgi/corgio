@@ -171,8 +171,7 @@ mod errno {
 
 /// Whether an error from accept is limited to the one connection being accepted. If so, only that connection is
 /// skipped and the next connection is accepted right away. Otherwise (running out of file descriptors or memory,
-/// and the like), accepting pauses and then resumes. Accept completions on the io_uring path are classified
-/// with this too.
+/// and the like), accepting pauses and then resumes.
 pub(crate) fn is_per_connection(error: &io::Error) -> bool {
     error
         .raw_os_error()
@@ -229,6 +228,10 @@ impl Listener {
     /// from the thread of that sequence number and picks the thread with the smallest count (`fewest`). If the
     /// picked thread is `thread` (this thread), it is [`Accept::Local`]; otherwise [`Accept::Remote`].
     ///
+    /// When socket counts are tracked, the connection is added to the picked thread's count here. The caller
+    /// must pass it on to [`Context::adopt`](crate::Context::adopt) or [`hand_over`], which subtract it again if
+    /// it does not reach that thread's socket table.
+    ///
     /// Handing over the connection, calling the handler, the retry timer, and the next turn are up to the caller.
     pub(crate) fn accept_one<M>(
         &self,
@@ -243,9 +246,14 @@ impl Listener {
                     // A value another thread changes while this one reads is accepted as is (the value is
                     // approximate).
                     let sources = handle.sources();
-                    fewest(sources.len(), start, |thread| {
+                    let chosen = fewest(sources.len(), start, |thread| {
                         sources[thread].load(Ordering::Relaxed)
-                    })
+                    });
+                    // Counted right after it is chosen, so every choice that starts after this line sees it. A
+                    // choice another thread makes between the scan above and this line does not (the value is
+                    // approximate).
+                    handle.add_source(chosen);
+                    chosen
                 } else {
                     start
                 };
@@ -269,9 +277,10 @@ impl Listener {
 }
 
 /// Puts an accepted connection into the message queue of thread number `thread`. When socket counts are tracked,
-/// it adds to that thread's count before putting it in, so a connection the receiving thread has not taken out
-/// yet still counts when the next connection's thread is picked. If the target thread has already ended (the
-/// runtime is stopping), the connection comes back, is closed here, and is subtracted from the count again.
+/// [`Listener::accept_one`] already added it to that thread's count, so a connection the receiving thread has
+/// not taken out yet still counts when the next connection's thread is picked. If the target thread has already
+/// ended (the runtime is stopping), the connection comes back, is closed here, and is subtracted from the count
+/// again.
 pub(crate) fn hand_over<M>(
     handle: &Handle<M>,
     count_sources: bool,
@@ -279,9 +288,6 @@ pub(crate) fn hand_over<M>(
     listener: usize,
     stream: TcpStream,
 ) {
-    if count_sources {
-        handle.add_source(thread);
-    }
     let posted = handle.post(thread, Mail::Accepted { listener, stream });
     if posted.is_err() && count_sources {
         handle.remove_source(thread);

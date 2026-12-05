@@ -2,10 +2,10 @@
 
 use crate::affinity;
 use crate::buf::Sizes;
-use crate::builder::{Balance, Io};
+use crate::builder::Balance;
 use crate::handle::Handle;
 use crate::handler::{Context, Handler};
-use crate::listen::{self, Listener};
+use crate::poll::listen::{self, Listener};
 use crate::poll::run::Thread;
 use crate::poll::wait::{self, Seat};
 use std::fmt;
@@ -36,7 +36,6 @@ pub struct Runtime<M> {
     threads: Vec<JoinHandle<io::Result<()>>>,
     local_addrs: Vec<SocketAddr>,
     cpus: Vec<Option<usize>>,
-    io: Io,
 }
 
 // However a thread ends (stop, a Poll error, a handler panic), it stops the whole runtime. The runtime never
@@ -79,16 +78,12 @@ fn bind<T>(
 }
 
 impl<M: Send + 'static> Runtime<M> {
-    /// Starts threads with the handler. `io` is the chosen path ([`Io::Poll`] or [`Io::Uring`]).
-    pub(crate) fn start<H, F>(config: Config, io: Io, factory: F) -> io::Result<Runtime<M>>
+    /// Starts threads with the handler.
+    pub(crate) fn start<H, F>(config: Config, factory: F) -> io::Result<Runtime<M>>
     where
         H: Handler<Message = M> + 'static,
         F: Fn(&mut Context<'_, M>) -> H + Send + Sync + 'static,
     {
-        #[cfg(all(target_os = "linux", feature = "uring"))]
-        if io == Io::Uring {
-            return Runtime::start_uring(config, factory);
-        }
         // Setup that can fail (Poll, waker, listening sockets) is all finished here before threads start.
         let (seats, handle) = seats(config.threads)?;
         let mut loops: Vec<Thread<M>> = seats
@@ -120,53 +115,6 @@ impl<M: Send + 'static> Runtime<M> {
             threads: Vec::with_capacity(config.threads),
             local_addrs,
             cpus: vec![None; config.threads],
-            io,
-        };
-        runtime.spawn(config.cpus.as_deref(), loops, &setup, &run)?;
-        Ok(runtime)
-    }
-
-    /// Starts threads on the io_uring path. Each thread's eventfd and listening sockets (SO_REUSEPORT) are created
-    /// before the threads start, and the ring and buffer pool are created inside the thread after pinning
-    /// (`SINGLE_ISSUER`: the thread that submits to a ring creates it).
-    #[cfg(all(target_os = "linux", feature = "uring"))]
-    fn start_uring<H, F>(config: Config, factory: F) -> io::Result<Runtime<M>>
-    where
-        H: Handler<Message = M> + 'static,
-        F: Fn(&mut Context<'_, M>) -> H + Send + Sync + 'static,
-    {
-        use crate::uring;
-
-        // Setup that can fail (eventfd, listening sockets) is all finished here before threads start.
-        let mut doors = Vec::with_capacity(config.threads);
-        let mut remotes = Vec::with_capacity(config.threads);
-        for _ in 0..config.threads {
-            let (door, remote) = uring::run::door()?;
-            doors.push(door);
-            remotes.push(remote);
-        }
-        let handle = Handle::new(remotes);
-        let (listeners, local_addrs) = uring::listen::open(&config.listen, config.threads)?;
-        let loops: Vec<uring::run::Thread<M>> = doors
-            .into_iter()
-            .zip(listeners)
-            .enumerate()
-            .map(|(thread, (door, listeners))| {
-                uring::run::Thread::new(door, handle.clone(), thread, listeners, config.sizes)
-            })
-            .collect();
-
-        // run is created before runtime for the same reason as on the poll path.
-        let run = Arc::new(move |prepared: uring::run::Prepared<M>, cpu| {
-            prepared.run(cpu, |cx| factory(cx))
-        });
-        let setup = Arc::new(uring::run::Thread::prepare);
-        let mut runtime = Runtime {
-            handle,
-            threads: Vec::with_capacity(config.threads),
-            local_addrs,
-            cpus: vec![None; config.threads],
-            io: Io::Uring,
         };
         runtime.spawn(config.cpus.as_deref(), loops, &setup, &run)?;
         Ok(runtime)
@@ -174,8 +122,8 @@ impl<M: Send + 'static> Runtime<M> {
 
     /// Starts one thread per value in `loops`. Thread numbers follow the order of `loops`, and thread names are
     /// `corgio-<number>`. If `cpus` is set, a thread first pins itself to `cpus[number]`, then calls `setup` with
-    /// its value to do the in-thread setup (the ring and buffer pool on the io_uring path), reports the pinning
-    /// and setup results, and waits for the start signal. This function receives every thread's report.
+    /// its value to do the in-thread setup (the buffer pool), reports the pinning and setup results, and waits
+    /// for the start signal. This function receives every thread's report.
     ///
     /// - If every thread finished its setup, it writes the pinning results into `cpus` (threads that could not
     ///   be pinned are reported on standard error) and sends everyone the start signal. Each thread calls `run`
@@ -340,12 +288,6 @@ impl<M> Runtime<M> {
         &self.cpus
     }
 
-    /// The path this runtime actually runs on ([`Io::Poll`] or [`Io::Uring`]). If started with [`Io::Auto`], it is
-    /// the path chosen then.
-    pub fn io(&self) -> Io {
-        self.io
-    }
-
     /// Tells every thread to stop. Same as [`Handle::stop`]. To wait for them to finish, call
     /// [`join`](Runtime::join) next.
     pub fn stop(&self) {
@@ -357,9 +299,8 @@ impl<M> Runtime<M> {
     ///
     /// # Errors
     ///
-    /// If a thread's loop ended with an error (Poll on the poll path; `io_uring_enter` or re-registering a receive
-    /// buffer ring on the io_uring path), returns that error (if there are several, that of the thread with the
-    /// lowest number).
+    /// If a thread's loop ended with an error (Poll), returns that error (if there are several, that of the
+    /// thread with the lowest number).
     ///
     /// # Panics
     ///
@@ -398,7 +339,6 @@ impl<M> fmt::Debug for Runtime<M> {
             .field("handle", &self.handle)
             .field("local_addrs", &self.local_addrs)
             .field("cpus", &self.cpus)
-            .field("io", &self.io)
             .finish_non_exhaustive()
     }
 }

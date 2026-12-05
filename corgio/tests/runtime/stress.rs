@@ -1,17 +1,12 @@
-//! A load that mixes group buffer rings, one-shot receive, receive cancellation, closing, and group removal (a
-//! reproduction of review final6 P2-1). After all connections end, it checks that no thread has connections
-//! left and that every buffer is back in the shared pool. It also checks, for every received piece, released
-//! piece, and buffer whose send finished, that the bytes match the pattern of that connection's stream.
+//! A load that mixes continuous and one-shot receive, receive cancellation, and closing (a reproduction of review
+//! final6 P2-1). After all connections end, it checks that no thread has connections left and that every buffer
+//! is back in the shared pool. It also checks, for every received buffer, released buffer, and buffer whose send
+//! finished, that the bytes match the pattern of that connection's stream.
 //!
-//! The path is poll if `CORGIO_TEST_IO=poll`, and io_uring otherwise (skipped if unavailable).
-//!
-//! This load exposed the kernel's multishot receive wakeup bug (`uring::kernel`): on 6.12.77 the io_uring path
-//! got stuck in all 10 runs, and on 6.12.110 and 6.12.115 it passed all 10 runs. The io_uring path cannot be
-//! used on a kernel with that bug, so this test is skipped there too. It takes 12 seconds, so it is marked
-//! `#[ignore]` and run with `--ignored`.
+//! It takes 12 seconds, so it is marked `#[ignore]` and run with `--ignored`.
 
-use super::available;
-use crate::{Buf, Builder, Completion, Context, Group, Handler, Io, Sock, TimerId};
+use crate::common::{is_canceled, is_no_buffers};
+use corgio::{Buf, Builder, Completion, Context, Handler, Sock, TimerId};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
@@ -61,7 +56,6 @@ struct Conn {
     closing: bool,
     close_after_send: bool,
     doomed: bool,
-    own_group: Option<Group>,
     // The buffer being sent and the position in the stream where its bytes start.
     sending: Option<(Buf, u64)>,
 }
@@ -74,7 +68,6 @@ struct Stress {
     conns: HashMap<u64, Conn>,
     next_id: u64,
     rng: Rng,
-    groups: Vec<Group>,
     held: Vec<(Buf, u64, u64)>,
     starved: Vec<u64>,
     // The bytes received by connections (by peer port) that received to the end.
@@ -122,7 +115,7 @@ impl Stress {
     fn release_held(&mut self, cx: &mut Context<'_, Query>, keep: usize) {
         while self.held.len() > keep {
             let (buf, seed, at) = self.held.remove(0);
-            verify(cx, &buf, seed, at, "held piece at release");
+            verify(cx, &buf, seed, at, "held buffer at release");
             cx.release(buf);
         }
     }
@@ -137,7 +130,7 @@ impl Stress {
             return cx.release(buf);
         }
         let at = conn.next;
-        verify(cx, &buf, conn.seed, at, "received piece");
+        verify(cx, &buf, conn.seed, at, "received buffer");
         conn.next += buf.len() as u64;
         let (sock, seed) = (conn.sock, conn.seed);
         let current = seq == conn.seq;
@@ -145,7 +138,7 @@ impl Stress {
             conn.recv_on = false;
         }
         if roll < 8 && conn.sending.is_none() {
-            // Sends the received piece as is.
+            // Sends the received buffer as is.
             cx.send(sock, &buf, token(id, SEND, 0));
             conn.sending = Some((buf, at));
         } else if roll < 14 && conn.sending.is_none() {
@@ -200,16 +193,6 @@ impl Handler for Stress {
         self.next_id += 1;
         let seed = cx.peer_addr(sock).unwrap().port() as u64;
         let doomed = listener == 1;
-        let mut own_group = None;
-        if doomed {
-            let share = 1 + self.rng.below(200) as u32;
-            let group = cx.create_group(share).unwrap();
-            cx.set_group(sock, group).unwrap();
-            own_group = Some(group);
-        } else {
-            let group = self.groups[(id % self.groups.len() as u64) as usize];
-            cx.set_group(sock, group).unwrap();
-        }
         self.conns.insert(
             id,
             Conn {
@@ -223,7 +206,6 @@ impl Handler for Stress {
                 closing: false,
                 close_after_send: false,
                 doomed,
-                own_group,
                 sending: None,
             },
         );
@@ -266,10 +248,9 @@ impl Handler for Stress {
                     return;
                 }
                 conn.recv_on = false;
-                let code = error.raw_os_error();
-                if code == Some(libc::ECANCELED) {
+                if is_canceled(&error) {
                     // Re-arming happens at the cancel's `Done`.
-                } else if code == Some(libc::ENOBUFS) {
+                } else if is_no_buffers(&error) {
                     self.starved.push(id);
                     self.release_held(cx, 0);
                 } else if conn.doomed {
@@ -306,10 +287,6 @@ impl Handler for Stress {
                 result.expect("close");
                 let conn = self.conns.remove(&id).expect("a closing connection");
                 assert!(conn.sending.is_none(), "Done before the send ended");
-                if let Some(group) = conn.own_group {
-                    cx.remove_group(group)
-                        .expect("remove the closed socket's group");
-                }
             }
             (kind, other) => panic!("unexpected completion kind {kind}: {other:?}"),
         }
@@ -437,39 +414,24 @@ fn doomed_client(addr: SocketAddr, rng: &mut Rng) {
 type Settled = (usize, usize, usize);
 
 fn run(threads: usize, buffers: usize, load: Duration) {
-    let io = match std::env::var("CORGIO_TEST_IO").as_deref() {
-        Ok("poll") => Io::Poll,
-        _ => Io::Uring,
-    };
-    if io == Io::Uring && !available("mixed_load_leaves_no_connection_or_buffer_behind") {
-        return;
-    }
     let finished = Arc::new(Mutex::new(HashMap::new()));
     let map = Arc::clone(&finished);
     let runtime = Builder::new()
-        .io(io)
         .threads(threads)
-        .buffer_memory(buffers * crate::buf::DEFAULT_BUFFER_SIZE)
+        // `buffers` buffers of the default size (16 KiB).
+        .buffer_memory(buffers * 16 * 1024)
         .listen("127.0.0.1:0".parse().unwrap())
         .listen("127.0.0.1:0".parse().unwrap())
-        .start(move |cx| {
-            let mut groups = vec![Group::default()];
-            for share in [1, 10, 100] {
-                groups.push(cx.create_group(share).unwrap());
-            }
-            Stress {
-                conns: HashMap::new(),
-                next_id: 0,
-                rng: Rng(0x9E37_79B9 + cx.thread() as u64),
-                groups,
-                held: Vec::new(),
-                starved: Vec::new(),
-                finished: Arc::clone(&map),
-                timer: false,
-            }
+        .start(move |cx| Stress {
+            conns: HashMap::new(),
+            next_id: 0,
+            rng: Rng(0x9E37_79B9 + cx.thread() as u64),
+            held: Vec::new(),
+            starved: Vec::new(),
+            finished: Arc::clone(&map),
+            timer: false,
         })
         .unwrap();
-    assert_eq!(runtime.io(), io);
     let (live, doomed) = (runtime.local_addrs()[0], runtime.local_addrs()[1]);
     let stop = Arc::new(AtomicBool::new(false));
     let errors = Arc::new(Mutex::new(Vec::new()));
@@ -513,7 +475,7 @@ fn run(threads: usize, buffers: usize, load: Duration) {
                     .send((
                         stress.conns.len(),
                         cx.free_buffers(),
-                        cx.buffer_stats_total().held,
+                        cx.buffer_stats().held,
                     ))
                     .unwrap();
             }));
@@ -536,14 +498,13 @@ fn run(threads: usize, buffers: usize, load: Duration) {
     );
     for (thread, (conns, free, held)) in report.iter().enumerate() {
         assert_eq!(*conns, 0, "thread {thread} still has connections");
-        // Under INC, up to one buffer the kernel was still writing into remains in the buffer ring of each
-        // remaining group (4).
         assert_eq!(
             free + held,
             buffers,
             "thread {thread} did not get every buffer back"
         );
-        assert!(*held <= 4, "thread {thread} holds {held} buffers");
+        // The buffers handed over by receives that have not come back.
+        assert!(*held <= 4, "thread {thread} holds {held} received buffers");
     }
 }
 

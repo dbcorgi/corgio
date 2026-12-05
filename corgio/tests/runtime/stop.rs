@@ -2,8 +2,7 @@
 //! if one thread panics the whole runtime stops. Moved from the old readiness-based tests (`tests/stop.rs`).
 //! Whether a sleeping thread ends promptly is checked by `stop_ends_idle_threads_promptly` in `runtime`.
 
-use crate::common::builder;
-use corgio::{Completion, Context, Handler, Sock};
+use corgio::{Builder, Completion, Context, Handler, Sock};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
@@ -47,7 +46,7 @@ impl Drop for Probe {
 fn start() -> (corgio::Runtime<&'static str>, Arc<AtomicUsize>) {
     let dropped = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&dropped);
-    let runtime = builder()
+    let runtime = Builder::new()
         .threads(THREADS)
         .listen("127.0.0.1:0".parse().unwrap())
         .start(move |_cx| Probe {

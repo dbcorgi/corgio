@@ -1,5 +1,5 @@
-//! Releasing unused buffer memory to the OS. The free buffer stack ([`FreeBufs`]) that the pools of both paths
-//! share, and its constants.
+//! Releasing unused buffer memory to the OS. The free buffer stack ([`FreeBufs`]) of the buffer pool, and its
+//! constants.
 //!
 //! When: decided by time, regardless of whether the thread is idle. It keeps the peak usage over the last
 //! [`KEEP_WINDOW`] plus 10% (at least [`KEEP_MIN`] bytes), and releases the rest, at most [`RELEASE_SLICE`] every
@@ -66,10 +66,11 @@ pub(crate) struct FreeBufs {
     releases: bool,
     // The number of buffers without memory, counted from the bottom of the stack.
     cold: usize,
-    // The minimum number of free buffers since the current window started.
-    min_free: usize,
-    // The goal is to raise `cold` up to this.
-    release_to: usize,
+    // The minimum of free buffers since the current window started: buffers not in use.
+    min_idle: usize,
+    // The number of buffers to keep with memory attached. Releasing raises `cold` until no more
+    // are kept.
+    keep: usize,
     // The time the window ends. `None` means the window is off.
     window_end: Option<Instant>,
     // The next release time. `None` means there is nothing to release.
@@ -86,8 +87,8 @@ impl FreeBufs {
             keep_min: (KEEP_MIN / sizes.buffer).max(1),
             releases,
             cold: sizes.count,
-            min_free: sizes.count,
-            release_to: 0,
+            min_idle: sizes.count,
+            keep: sizes.count,
             window_end: None,
             tick_at: None,
         }
@@ -103,6 +104,11 @@ impl FreeBufs {
         self.count - self.cold
     }
 
+    // The `cold` that releasing aims for: then `keep` buffers have memory attached.
+    fn release_to(&self) -> usize {
+        self.count.saturating_sub(self.keep)
+    }
+
     /// Takes out the free buffer on top. `None` if empty. The second value is whether that buffer had no memory
     /// (it was within the bottom `cold` of the stack; this includes buffers never used). If more than `keep_min`
     /// buffers have memory attached and the window is off, reads the clock once here and turns the window on.
@@ -113,10 +119,10 @@ impl FreeBufs {
         if free < self.cold {
             self.cold = free;
         }
-        self.min_free = self.min_free.min(free);
+        self.min_idle = self.min_idle.min(free);
         if self.releases && self.window_end.is_none() && self.warm() > self.keep_min {
-            self.window_end = Some(crate::timers::now() + KEEP_WINDOW);
-            self.min_free = free;
+            self.window_end = Some(Instant::now() + KEEP_WINDOW);
+            self.min_idle = free;
         }
         Some((bid, cold))
     }
@@ -141,19 +147,19 @@ impl FreeBufs {
         mut release: impl FnMut(u16) -> io::Result<()>,
     ) -> io::Result<()> {
         if self.window_end.is_some_and(|end| now >= end) {
-            let peak = self.count - self.min_free;
-            let keep = keep_bufs(peak, self.count, self.keep_min);
-            self.release_to = self.count - keep;
-            self.min_free = self.stack.len();
-            if self.cold < self.release_to && self.tick_at.is_none() {
+            let peak = self.count - self.min_idle;
+            self.keep = keep_bufs(peak, self.count, self.keep_min);
+            self.min_idle = self.stack.len();
+            if self.cold < self.release_to() && self.tick_at.is_none() {
                 self.tick_at = Some(now);
             }
             self.window_end = (self.warm() > self.keep_min).then(|| now + KEEP_WINDOW);
         }
         if self.tick_at.is_some_and(|at| now >= at) {
             let start = now;
+            let release_to = self.release_to();
             loop {
-                if self.cold >= self.release_to || self.cold >= self.stack.len() {
+                if self.cold >= release_to || self.cold >= self.stack.len() {
                     break;
                 }
                 // It is the oldest of those with memory attached.
@@ -164,11 +170,11 @@ impl FreeBufs {
                     return Err(error);
                 }
                 self.cold += 1;
-                if crate::timers::now() - start >= RELEASE_SLICE {
+                if Instant::now() - start >= RELEASE_SLICE {
                     break;
                 }
             }
-            self.tick_at = (self.cold < self.release_to && self.cold < self.stack.len())
+            self.tick_at = (self.cold < release_to && self.cold < self.stack.len())
                 .then(|| start + RELEASE_TICK);
         }
         Ok(())

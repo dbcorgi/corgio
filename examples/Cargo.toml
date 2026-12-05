@@ -5,10 +5,6 @@ edition = "2021"
 rust-version.workspace = true
 publish = false
 
-# The io_uring path for `redis_relay -io uring` (corgio's `uring` feature, Linux only).
-[features]
-uring = ["corgio/uring"]
-
 [dev-dependencies]
 corgio = { path = "../corgio", features = ["aws-lc-rs", "tls12", "logging"] }
 # The redis_relay tests create a new certificate authority and certificates for each TLS variant of the test. The

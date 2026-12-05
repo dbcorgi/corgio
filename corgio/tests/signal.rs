@@ -9,33 +9,11 @@
 // that timers fire on time.
 #![cfg(unix)]
 
-use corgio::{Builder, Completion, Context, Handler, Io, Runtime, Sock, TimerId};
+use corgio::{Builder, Completion, Context, Handler, Sock, TimerId};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
-
-/// A [`Builder`] set to the path the test chose (`CORGIO_TEST_IO`: `poll`, `uring`, `auto`; `auto` if unset).
-/// The same as the function of the same name in `tests/runtime/common`.
-fn builder() -> Builder {
-    let io = match std::env::var("CORGIO_TEST_IO").as_deref() {
-        Err(_) | Ok("auto") => Io::Auto,
-        Ok("poll") => Io::Poll,
-        Ok("uring") => Io::Uring,
-        Ok(other) => panic!("CORGIO_TEST_IO must be poll, uring or auto, not {other:?}"),
-    };
-    Builder::new().io(io)
-}
-
-/// Asserts that the runtime runs on the path the test requires.
-fn check_io<M>(runtime: &Runtime<M>) {
-    if std::env::var("CORGIO_TEST_REQUIRE_URING").as_deref() == Ok("1") {
-        assert_eq!(runtime.io(), Io::Uring, "CORGIO_TEST_REQUIRE_URING=1");
-    }
-    if std::env::var("CORGIO_TEST_IO").as_deref() == Ok("poll") {
-        assert_eq!(runtime.io(), Io::Poll, "CORGIO_TEST_IO=poll");
-    }
-}
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 // The timer's delay, and a signal interval much shorter than it.
@@ -78,7 +56,7 @@ impl Handler for Alarm {
 fn timer_fires_on_time_while_signals_keep_interrupting_poll() {
     let (fired, fires) = mpsc::channel();
     let (thread_id, thread_ids) = mpsc::channel();
-    let runtime = builder()
+    let runtime = Builder::new()
         .threads(1)
         .start(move |_cx| {
             // SAFETY: pthread_self takes no arguments and cannot fail. It returns the identifier of the calling
@@ -89,7 +67,6 @@ fn timer_fires_on_time_while_signals_keep_interrupting_poll() {
             }
         })
         .unwrap();
-    check_io(&runtime);
     let event_loop = thread_ids.recv_timeout(TIMEOUT).unwrap();
 
     let handler = ignore as extern "C" fn(libc::c_int) as libc::sighandler_t;

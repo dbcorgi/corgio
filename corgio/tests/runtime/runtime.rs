@@ -1,9 +1,8 @@
 //! Runtime parts: timers, stop, requested turns and `after_completions`, detaching a socket and attaching it to
-//! another thread, and choosing the path.
+//! another thread.
 
 use crate::common::*;
-use corgio::Io;
-use corgio::{Completion, Context, Handler, Sock};
+use corgio::Sock;
 use std::io::{ErrorKind, Write};
 use std::time::{Duration, Instant};
 
@@ -50,8 +49,7 @@ fn request_turn_calls_after_completions_on_the_next_round() {
 #[test]
 fn a_detached_socket_is_attached_on_another_thread() {
     let server = Server::start(2);
-    // Finds the thread that took the first connection. On the poll path it is thread 0 (assigned in turn); on the
-    // io_uring path the kernel picks it with SO_REUSEPORT. The other thread's table is empty, so it does not know
+    // Finds the thread that took the first connection. The other thread's table is empty, so it does not know
     // that number.
     let (mut client, sock) = server.accept();
     let owner = if server.call(0, move |_t, cx| cx.peer_addr(sock).is_ok()) {
@@ -90,66 +88,4 @@ fn a_detached_socket_is_attached_on_another_thread() {
     server.post(other, move |_t, cx| cx.close(attached, 4));
     assert!(matches!(server.next(), Seen::Recv(3, Err(_), false)));
     expect_done(server.next(), 4).unwrap();
-}
-
-struct Idle;
-
-impl Handler for Idle {
-    type Message = ();
-
-    fn accepted(&mut self, _cx: &mut Context<'_, ()>, _listener: usize, _sock: Sock) {}
-
-    fn completed(&mut self, _cx: &mut Context<'_, ()>, _token: u64, _completion: Completion) {}
-}
-
-// Starts on the chosen path and returns the path the runtime runs on. If it cannot start, returns that error.
-fn chosen(io: Io) -> std::io::Result<Io> {
-    let runtime = builder().threads(1).io(io).start(|_cx| Idle)?;
-    let chosen = runtime.io();
-    runtime.stop();
-    runtime.join().unwrap();
-    Ok(chosen)
-}
-
-/// The defects this test catches: `Auto` picks poll even though io_uring is available, or forcing `Uring` hides
-/// the failure and runs on poll.
-#[test]
-fn io_choice_follows_the_build_and_the_kernel() {
-    assert_eq!(chosen(Io::Poll).unwrap(), Io::Poll);
-    if cfg!(all(target_os = "linux", feature = "uring")) {
-        // Forcing `Uring` tells whether io_uring is available. If it is not, the error carries the stage and the
-        // reason.
-        let available = match chosen(Io::Uring) {
-            Ok(io) => {
-                assert_eq!(io, Io::Uring);
-                true
-            }
-            Err(error) => {
-                let text = error.to_string();
-                assert!(text.starts_with("io_uring unavailable: "), "{text}");
-                false
-            }
-        };
-        let auto = chosen(Io::Auto).unwrap();
-        assert_eq!(auto, if available { Io::Uring } else { Io::Poll });
-        if require_uring() {
-            assert!(
-                available,
-                "CORGIO_TEST_REQUIRE_URING=1 but io_uring is unavailable"
-            );
-            // A thread on the io_uring path enters the ring (`enters`). On the poll path it is 0.
-            let server = Server::with(builder().threads(1).io(Io::Uring));
-            assert!(server.call(0, |_t, cx| cx.enters()) > 0);
-            server.runtime.stop();
-            server.runtime.join().unwrap();
-        }
-    } else {
-        assert_eq!(chosen(Io::Auto).unwrap(), Io::Poll);
-        let error = chosen(Io::Uring).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Unsupported);
-        assert_eq!(
-            error.to_string(),
-            "io_uring is not available in this build (Linux with the uring feature only)"
-        );
-    }
 }

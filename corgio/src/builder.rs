@@ -77,9 +77,6 @@ pub enum Numa {
 }
 
 /// Which thread an accepted connection is handed to. Set with [`Builder::balance`].
-///
-/// Used only on the poll path. The io_uring path does not use it, because each thread opens an SO_REUSEPORT
-/// listening socket on the same address and the kernel splits the connections ([`Io::Uring`]).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Balance {
@@ -93,10 +90,10 @@ pub enum Balance {
     /// The value counted per thread is the number of sockets now in that thread's socket table (accepted
     /// connections, [`Context::connect`] calls that did not fail on the spot, and sockets entered with
     /// [`Context::attach`], that have not yet left with [`Context::close`] or [`Context::detach`]), plus the
-    /// number of connections sent to that thread but not yet delivered to [`Handler::accepted`]. Every socket
-    /// the handler has is counted, not only client connections but also backend connections, idle connections,
-    /// and so on. The runtime's listening sockets are not counted. Even when connections arrive all at once, a
-    /// sent connection enters the count right away, so they do not pile onto one thread.
+    /// number of accepted connections picked for that thread but not yet in its table. Every socket the handler
+    /// has is counted, not only client connections but also backend connections, idle connections, and so on.
+    /// The runtime's listening sockets are not counted. Even when connections arrive all at once, an accepted
+    /// connection enters the count as soon as its thread is picked, so they do not pile onto one thread.
     ///
     /// If several threads have the smallest value, the starting point moves by one for each connection and the
     /// connection goes to the first such thread found. So while the values are equal, connections go in turn.
@@ -106,45 +103,10 @@ pub enum Balance {
     /// removing a socket. The goal is not to pick the thread with the fewest exactly, but to keep the socket
     /// count roughly even across threads.
     ///
-    /// The cost of counting is one atomic operation each time a socket is added or removed and each time a
-    /// connection is sent, and reading as many atomic values as there are threads each time a connection is
-    /// placed.
+    /// The cost of counting is one atomic operation each time a connection is placed, a socket is connected or
+    /// attached, and a socket is closed or detached, and reading as many atomic values as there are threads
+    /// each time a connection is placed.
     FewestSources,
-}
-
-/// The path the runtime ([`Builder::start`]) uses for I/O. Chosen with [`Builder::io`]; [`Runtime::io`] tells
-/// the chosen path.
-///
-/// Both paths make the same behavioral promises (the shape of the completions the handler sees and the
-/// delivery guarantees). The differences are in "What differs by path" in the crate documentation.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Io {
-    /// Chooses the best path available. The default.
-    ///
-    /// On Linux with the `uring` feature on, it tries to build a test ring at startup. If that works, it
-    /// chooses [`Io::Uring`] and writes `corgio: io: io_uring` to standard error. If not (the kernel is older
-    /// than 6.1, the kernel version lacks the fix for the bug that loses multishot receive wakeups, seccomp
-    /// blocks it, or a needed operation is missing), it chooses [`Io::Poll`] and writes
-    /// `corgio: io: poll (io_uring unavailable: <stage>: <reason>)`.
-    /// In other builds it always chooses [`Io::Poll`] and writes nothing (there is only one choice).
-    #[default]
-    Auto,
-    /// The io_uring path (Linux 6.1 or later, `uring` feature). At startup it checks the kernel version and
-    /// builds a test ring; if that works, it runs on this path and writes `corgio: io: io_uring` to standard
-    /// error. If not, [`Builder::start`] returns the error `io_uring unavailable: <stage>: <reason>`. It does not
-    /// fall back to the poll path.
-    ///
-    /// Kernel version: it must be a version with the fix for the kernel bug where multishot receive loses
-    /// wakeups and connections get stuck. That is 6.1.175, 6.6.140, 6.12.86, 6.18.20, 6.19.10 or later, or 7.0
-    /// or later. Other versions give an error whose stage is `kernel`.
-    ///
-    /// In builds with the `uring` feature off or not on Linux, [`Builder::start`] returns an
-    /// [`Unsupported`](io::ErrorKind::Unsupported) error.
-    Uring,
-    /// The path where the runtime reads and writes sockets on the handler's behalf on top of `mio` (epoll on
-    /// Linux, kqueue on macOS, IOCP on Windows).
-    Poll,
 }
 
 /// Collects runtime settings and starts the runtime with [`start`](Builder::start).
@@ -155,7 +117,6 @@ pub struct Builder {
     listen: Vec<SocketAddr>,
     placement: Placement,
     balance: Balance,
-    io: Io,
     buffer_size: usize,
     // If not set, it is `max(64 KiB, buffer_size)`.
     read_size: Option<usize>,
@@ -164,8 +125,8 @@ pub struct Builder {
 
 impl Builder {
     /// Default settings: the thread count is [`std::thread::available_parallelism`], 1024 event slots, no
-    /// listening sockets, no CPU pinning, connections handed to threads in turn, the path is [`Io::Auto`],
-    /// 16 KiB per buffer, 64 KiB read at a time, and 128 MiB of buffer memory per thread.
+    /// listening sockets, no CPU pinning, connections handed to threads in turn, 16 KiB per buffer, 64 KiB read
+    /// at a time, and 128 MiB of buffer memory per thread.
     pub fn new() -> Builder {
         Builder {
             threads: None,
@@ -173,7 +134,6 @@ impl Builder {
             listen: Vec::new(),
             placement: Placement::Unpinned,
             balance: Balance::RoundRobin,
-            io: Io::Auto,
             buffer_size: DEFAULT_BUFFER_SIZE,
             read_size: None,
             buffer_memory: DEFAULT_BUFFER_MEMORY,
@@ -190,7 +150,7 @@ impl Builder {
     }
 
     /// The maximum number of events a thread takes from Poll at once. Events beyond it are taken in the next
-    /// cycle. Used only on the poll path.
+    /// cycle.
     pub fn event_capacity(mut self, events: usize) -> Builder {
         self.event_capacity = events;
         self
@@ -199,13 +159,12 @@ impl Builder {
     /// Accepts TCP connections on this address. Calling it several times creates that many listening sockets,
     /// and the call order (from 0) is the listening socket number passed to [`Handler::accepted`].
     ///
+    /// Listening socket number `k` is owned by thread `k % thread count`, which accepts on it and hands each
+    /// connection to the thread [`balance`](Builder::balance) picks.
+    ///
     /// [`balance`](Builder::balance) decides which thread takes an accepted connection. With the default,
     /// [`Balance::RoundRobin`], the `n`th connection the runtime accepts (from 0, counted across all listening
     /// sockets) goes to thread `n % thread count`.
-    ///
-    /// On the io_uring path each thread opens one SO_REUSEPORT listening socket on this address, and the kernel
-    /// splits the connections. With port 0, the other threads also use the port the kernel chose for the first
-    /// socket.
     pub fn listen(mut self, addr: SocketAddr) -> Builder {
         self.listen.push(addr);
         self
@@ -223,18 +182,12 @@ impl Builder {
         self
     }
 
-    /// The path the runtime uses for I/O. The default is [`Io::Auto`].
-    pub fn io(mut self, io: Io) -> Builder {
-        self.io = io;
-        self
-    }
-
     /// The bytes in one runtime buffer ([`Buf`](crate::Buf)). One receive completion carries at most this much,
     /// and buffers to send ([`Context::alloc`]) have this size too. The default is 16 KiB.
     ///
     /// It must be a power of two from 16 KiB to 512 KiB. Otherwise [`start`](Builder::start) returns
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput). The upper end, 512 KiB, is the bytes read in one round in
-    /// which group shares are split. If one buffer were larger, there would be no unit to split a round by share.
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput). The upper end, 512 KiB, is the upper bound of the size of
+    /// one buffer.
     pub fn buffer_size(mut self, bytes: usize) -> Builder {
         self.buffer_size = bytes;
         self
@@ -243,14 +196,13 @@ impl Builder {
     /// The bytes a socket that receives a lot reads at once. If not set, it is the larger of 64 KiB and
     /// [`buffer_size`](Builder::buffer_size) (if only `buffer_size` is set to 128 KiB, this is 128 KiB too).
     ///
-    /// On the poll path, if a socket's previous read filled its buffer, the next read fills
-    /// `read_size / buffer_size` buffers at once (one receive completion comes for each received buffer, in
-    /// order). If it fills less, the next read is one buffer again. On the io_uring path it has no per-socket
-    /// effect ("What differs by path" in the crate documentation).
+    /// If a socket's previous read filled its buffer, the next read fills `read_size / buffer_size` buffers at
+    /// once (one receive completion comes for each received buffer, in order). If it fills less, the next read is
+    /// one buffer again.
     ///
     /// It must be at least [`buffer_size`](Builder::buffer_size), a multiple of it, and at most 512 KiB.
     /// Otherwise [`start`](Builder::start) returns [`InvalidInput`](io::ErrorKind::InvalidInput). The upper end
-    /// has the same reason as for `buffer_size`.
+    /// is the same as that of `buffer_size`.
     pub fn read_size(mut self, bytes: usize) -> Builder {
         self.read_size = Some(bytes);
         self
@@ -260,8 +212,7 @@ impl Builder {
     /// the default is 128 MiB (8192 buffers at the default buffer size).
     ///
     /// The buffer count must be from 64 to 65536. Otherwise [`start`](Builder::start) returns
-    /// [`InvalidInput`](io::ErrorKind::InvalidInput). The upper end is because buffer numbers are 16 bits (the
-    /// buffer number of an io_uring receive buffer ring entry is 16 bits too).
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput). The upper end is because buffer numbers are 16 bits.
     ///
     /// Not all of it is used from the start. A buffer takes memory when first used. On Linux and macOS each
     /// thread reserves this much address space (real memory is attached when used), and if it cannot be
@@ -269,13 +220,18 @@ impl Builder {
     ///
     /// Memory that buffers have not used in the last 10 seconds is released to the OS. It keeps the most used
     /// in those 10 seconds plus 10% (at least 4 MiB), and releases the rest bit by bit within 1% of the
-    /// thread's time. It releases even while the thread is busy. The differences between OSes are in item 6 of
-    /// "What differs by path" in the crate documentation.
+    /// thread's time. It releases even while the thread is busy.
     ///
-    /// Each group's receive buffer limit is this buffer count split by share, so when many groups receive at
-    /// the same time, the limit of one group gets smaller (at the default, 10 groups with equal shares get 819
-    /// buffers each, about 12.8 MiB, and 100 groups get 81, about 1.3 MiB). If that is not enough, raise this
-    /// value (item 6 of "Groups and shares" in [`Context`]).
+    /// On Linux the memory of unused buffers is released to the OS with `MADV_DONTNEED` (the tests check this).
+    /// On macOS it is released with `MADV_FREE_REUSABLE`. What shrinks is the memory Activity Monitor shows
+    /// (phys_footprint); the RSS in `ps` does not shrink. On Windows the buffers are only dropped, and whether
+    /// that memory goes back to the OS was not measured. A thread whose page is larger than its buffer (for
+    /// example, 16 KiB buffers on a kernel with 64 KiB pages) does not release memory. If releasing fails (for
+    /// example, in a process locked with `mlockall`), that thread stops releasing (with the `logging` feature on,
+    /// it prints one line to standard error).
+    ///
+    /// When the buffers run out, receives end with `ENOBUFS`. If that happens, raise this value (item 2 of
+    /// "Receiving" in [`Context`]).
     pub fn buffer_memory(mut self, bytes: usize) -> Builder {
         self.buffer_memory = bytes;
         self
@@ -285,13 +241,11 @@ impl Builder {
     ///
     /// `factory` is called once per thread, on that thread, to make that thread's handler. So the handler need
     /// not be `Send`. From the [`Context`] that `factory` receives it can learn the thread number, and it can
-    /// also open connections needed from the start ([`Context::connect`]) or create groups. This function
+    /// also open connections needed from the start ([`Context::connect`]). This function
     /// returns without waiting for all the `factory` calls.
     ///
     /// When pinning to CPUs ([`Placement::Cpus`], [`Placement::Auto`]), it returns after waiting for every
     /// thread to finish pinning (or fail), and if a thread could not pin, it prints one line to standard error.
-    ///
-    /// The path is set with [`io`](Builder::io) (each variant of [`Io`]). [`Runtime::io`] tells the chosen path.
     ///
     /// # Errors
     ///
@@ -304,42 +258,13 @@ impl Builder {
     /// A failure to pin and a failure to read the CPU layout are not errors.
     /// If the thread count cannot be determined, Poll cannot be created, the address cannot be bound, or a
     /// thread cannot be spawned, it returns that error. When it returns an error, no threads are left running.
-    ///
-    /// If [`Io::Uring`] is chosen and the test ring cannot be built, it returns the error
-    /// `io_uring unavailable: <stage>: <reason>` (with the kind of the cause); if this build has no io_uring
-    /// path, it returns [`Unsupported`](io::ErrorKind::Unsupported). If a thread on the io_uring path cannot
-    /// build its ring or buffer pool, it returns that error (it does not fall back to the poll path even if the
-    /// test ring worked). The same holds when the eventfd cannot be created or a listening socket cannot be
-    /// opened (for a listening socket, `listen <address>: <reason>`).
     pub fn start<H, F>(self, factory: F) -> io::Result<Runtime<H::Message>>
     where
         H: Handler + 'static,
         F: Fn(&mut Context<'_, H::Message>) -> H + Send + Sync + 'static,
     {
-        #[cfg(not(all(target_os = "linux", feature = "uring")))]
-        let io =
-            match self.io {
-                Io::Auto | Io::Poll => Io::Poll,
-                Io::Uring => return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "io_uring is not available in this build (Linux with the uring feature only)",
-                )),
-            };
-        #[cfg(all(target_os = "linux", feature = "uring"))]
-        let requested = self.io;
         let (config, unread) = self.config()?;
-        // Chooses the path with a test ring and writes the chosen path in one line. This works the same way as
-        // the pinning failure notice (`runtime::report_failures`).
-        #[cfg(all(target_os = "linux", feature = "uring"))]
-        let io = {
-            use crate::uring::probe;
-            let (io, line) = probe::resolve(requested, probe::check)?;
-            if let Some(line) = line {
-                eprintln!("{line}");
-            }
-            io
-        };
-        let runtime = Runtime::start(config, io, factory)?;
+        let runtime = Runtime::start(config, factory)?;
         report_unread(unread);
         Ok(runtime)
     }

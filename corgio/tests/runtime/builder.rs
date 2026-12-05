@@ -1,7 +1,7 @@
 //! Settings: defaults, invalid values, and how the function that makes the handler is called. Moved from the
 //! old readiness-based test (`tests/builder.rs`).
 
-use crate::common::{builder, connect, TIMEOUT};
+use crate::common::{connect, TIMEOUT};
 use corgio::{Buf, Builder, Completion, Context, Handler, Sock};
 use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
@@ -21,7 +21,10 @@ impl Handler for Idle {
 
 #[test]
 fn zero_values_are_rejected() {
-    for builder in [builder().threads(0), builder().threads(1).event_capacity(0)] {
+    for builder in [
+        Builder::new().threads(0),
+        Builder::new().threads(1).event_capacity(0),
+    ] {
         let error = builder.start(|_cx| Idle).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
@@ -32,7 +35,7 @@ fn zero_values_are_rejected() {
 #[test]
 fn buffer_settings_are_checked_at_start() {
     const KIB: usize = 1024;
-    let base = || builder().threads(1);
+    let base = || Builder::new().threads(1);
     let rejected = [
         // Buffer size: out of range, not a power of two.
         ("buffer_size", base().buffer_size(8 * KIB)),
@@ -79,7 +82,7 @@ fn buffer_settings_are_checked_at_start() {
 fn bind_failure_is_returned_from_start() {
     // An address already in use cannot be bound. When the error is returned, no threads are left.
     let taken = TcpListener::bind("127.0.0.1:0").unwrap();
-    let result = builder()
+    let result = Builder::new()
         .threads(2)
         .listen(taken.local_addr().unwrap())
         .start(|_cx| Idle);
@@ -129,7 +132,7 @@ const ATTACHED: u64 = 1;
 const SEND: u64 = 2;
 
 // A handler that sends received bytes back on the same socket. The two sockets are the ones the function that
-// makes the handler connected (`connect`) and attached (`attach`) and put in the group it created.
+// makes the handler connected (`connect`) and attached (`attach`).
 struct Echo {
     socks: [Sock; 2],
     sending: [Option<Buf>; 2],
@@ -165,7 +168,7 @@ impl Handler for Echo {
 }
 
 #[test]
-fn factory_can_connect_attach_and_create_groups() {
+fn factory_can_connect_and_attach() {
     // Where the function that makes the handler connects to, and the peer of the connection to attach.
     let target = TcpListener::bind("127.0.0.1:0").unwrap();
     let dial_to = target.local_addr().unwrap();
@@ -174,15 +177,12 @@ fn factory_can_connect_attach_and_create_groups() {
     let mut attached_peer = other.accept().unwrap().0;
     attached_peer.set_read_timeout(Some(TIMEOUT)).unwrap();
 
-    let runtime = builder()
+    let runtime = Builder::new()
         .threads(1)
         .start(move |cx| {
-            let group = cx.create_group(200).unwrap();
             let dialed = cx.connect(dial_to, DIALED);
             let stream = to_attach.lock().unwrap().take().unwrap();
             let attached = cx.attach(stream).unwrap();
-            cx.set_group(dialed, group).unwrap();
-            cx.set_group(attached, group).unwrap();
             cx.recv(attached, ATTACHED);
             Echo {
                 socks: [dialed, attached],

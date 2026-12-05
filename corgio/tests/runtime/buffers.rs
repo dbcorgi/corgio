@@ -63,6 +63,32 @@ fn a_second_send_on_one_socket_panics() {
     assert!(text.contains("a send is already pending"), "{text}");
 }
 
+/// Defect caught: a send on the same socket made before the previous send's `Sent` is delivered passes instead
+/// of panicking. A receive on a dead number ends on the spot and is delivered before the first send's `Sent`; the
+/// handler sends again on the same socket inside it.
+#[test]
+fn a_send_before_the_previous_sent_is_delivered_panics() {
+    let server = Server::start(1);
+    let (_client, sock) = server.accept();
+    let (_closed_client, closed) = server.accept();
+    server.post(0, move |_t, cx| cx.close(closed, 1));
+    assert!(matches!(server.next(), Seen::Done(1, Ok(()))));
+    server.post(0, move |t, cx| {
+        t.react = Some(Box::new(move |cx, token, _data| {
+            if token == 2 {
+                let mut buf = cx.alloc().unwrap();
+                cx.spare(&mut buf)[..3].copy_from_slice(b"two");
+                buf.fill(3);
+                cx.send(sock, &buf, 4);
+            }
+        }));
+        cx.recv(closed, 2);
+        send_bytes(t, cx, sock, b"one", 3);
+    });
+    let text = join_panic(server);
+    assert!(text.contains("a send is already pending"), "{text}");
+}
+
 #[test]
 fn a_plain_handler_panic_reaches_join() {
     let server = Server::start(2);
@@ -120,8 +146,8 @@ fn borrowing_the_same_buffer_twice_panics() {
     assert!(text.contains("borrow"), "{text}");
 }
 
-/// Review P2. The defect it catches: the runtime (the kernel on the io_uring path) reuses a buffer that was
-/// returned while a borrow was held, so a live borrow and a write overlap.
+/// Review P2. The defect it catches: the runtime reuses a buffer that was returned while a borrow was held, so a
+/// live borrow and a write overlap.
 #[test]
 fn releasing_a_borrowed_buffer_panics() {
     let server = Server::start(1);

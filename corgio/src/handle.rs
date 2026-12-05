@@ -4,7 +4,6 @@ use mio::net::TcpStream;
 use mio::Waker;
 use std::error::Error;
 use std::fmt;
-use std::io;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -13,7 +12,6 @@ use std::sync::Arc;
 pub(crate) enum Mail<M> {
     /// A connection the thread owning the listening socket accepted and handed to this thread. It has not yet been
     /// registered with any Poll.
-    /// Not used on the io_uring path, where each thread accepts on its own listening socket.
     Accepted { listener: usize, stream: TcpStream },
     /// A message sent with [`Handle::send`].
     Message(M),
@@ -22,27 +20,8 @@ pub(crate) enum Mail<M> {
 /// The sending end of one thread's message queue, and the way to wake that thread.
 pub(crate) struct Remote<M> {
     pub(crate) sender: Sender<Mail<M>>,
-    pub(crate) waker: Wake,
-}
-
-/// The way to wake a sleeping thread.
-pub(crate) enum Wake {
     /// The mio waker registered with that thread's Poll.
-    Mio(Waker),
-    /// The io_uring path: the eventfd on which that thread keeps a `Read` armed in its ring.
-    #[cfg(all(target_os = "linux", feature = "uring"))]
-    EventFd(std::os::fd::OwnedFd),
-}
-
-impl Wake {
-    /// Wakes that thread.
-    pub(crate) fn wake(&self) -> io::Result<()> {
-        match self {
-            Wake::Mio(waker) => waker.wake(),
-            #[cfg(all(target_os = "linux", feature = "uring"))]
-            Wake::EventFd(fd) => crate::uring::wake(fd),
-        }
-    }
+    pub(crate) waker: Waker,
 }
 
 struct Shared<M> {
@@ -50,8 +29,8 @@ struct Shared<M> {
     stopped: AtomicBool,
     // The sequence number of connections the runtime accepted.
     accepted: AtomicUsize,
-    // Per thread, the number of registered sockets plus the number of connections sent to that thread but not yet
-    // delivered to the handler.
+    // Per thread, the number of registered sockets plus the number of accepted connections picked for that thread
+    // but not yet put in its socket table.
     // Counted only with Balance::FewestSources.
     sources: Box<[AtomicUsize]>,
 }

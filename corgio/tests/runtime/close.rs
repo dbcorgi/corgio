@@ -187,6 +187,7 @@ impl Handler for CloseOnAccept {
             }
             Completion::Sent(result) => Seen::Sent(token, result),
             Completion::Done(result) => Seen::Done(token, result),
+            other => panic!("unexpected completion: {other:?}"),
         };
         self.seen.send(seen).unwrap();
     }
@@ -203,15 +204,10 @@ impl Handler for CloseOnAccept {
 // `tests/stale_id.rs`). One round's Poll fetches the read events of two connections together, and one of them
 // is closed in the same round before the receives are read. The closed side's receive ends only with a
 // cancellation and is not read through the event already fetched.
-//
-// Poll only: relies on the poll loop's order of "accept before read within a round". The io_uring path
-// delivers completions in the order the kernel produced them, so data already received before the close can
-// be delivered before the accept.
 #[test]
 fn event_already_fetched_for_a_closed_sock_is_dropped() {
     let (seen, seen_rx) = mpsc::channel();
     let runtime = corgio::Builder::new()
-        .io(corgio::Io::Poll)
         .threads(1)
         .listen("127.0.0.1:0".parse().unwrap())
         .start(move |_cx| CloseOnAccept {

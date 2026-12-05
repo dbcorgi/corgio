@@ -5,8 +5,7 @@
 //! loop's wakeups, so the unit tests inside the library (`poll::run::tests`) check it. Moved from the old
 //! readiness-based test (`tests/timer.rs`).
 
-use crate::common::builder;
-use corgio::{Completion, Context, Handler, Runtime, Sock, TimerId};
+use corgio::{Builder, Completion, Context, Handler, Runtime, Sock, TimerId};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -65,7 +64,7 @@ struct Fixture {
 
 fn start() -> Fixture {
     let (fired, fires) = mpsc::channel();
-    let runtime = builder()
+    let runtime = Builder::new()
         .threads(1)
         .start(move |_cx| Probe {
             fired: fired.clone(),
@@ -379,5 +378,46 @@ fn delay_too_long_for_the_clock_gives_a_timer_that_never_fires() {
         [cx.cancel_timer(never), cx.cancel_timer(never)]
     });
     assert_eq!(cancelled, [true, false]);
+    fixture.stop();
+}
+
+/// The defect it catches: a burst of due timers all fires in one round (the thread does nothing else until the
+/// last one), or the timers beyond a round's limit are lost or wait for something else to wake the thread.
+#[test]
+fn a_round_fires_at_most_256_timers_and_the_rest_fire_in_the_next_rounds() {
+    const COUNT: usize = 600;
+
+    let fixture = start();
+    let (round, rounds) = mpsc::channel();
+    let (base, timers) = fixture.run(move |probe, cx| {
+        // Counts the timers fired in a round and reports the count when the round ends.
+        let fired = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&fired);
+        probe.on_timer = Some(Box::new(move |_cx, _timer| {
+            counter.fetch_add(1, Relaxed);
+        }));
+        probe.on_turn = Some(Box::new(move |_cx| {
+            let count = fired.swap(0, Relaxed);
+            if count > 0 {
+                round.send(count).unwrap();
+            }
+        }));
+        // The deadlines are 1 nanosecond apart, so all of them are past when the next round starts.
+        let base = Instant::now();
+        let timers: Vec<TimerId> = (0..COUNT)
+            .map(|rank| cx.set_timer(base + Duration::from_nanos(rank as u64), rank))
+            .collect();
+        (base, timers)
+    });
+
+    for (rank, timer) in timers.into_iter().enumerate() {
+        let data = fixture.expect_fire(timer, base + Duration::from_nanos(rank as u64));
+        assert_eq!(data, rank);
+    }
+    let per_round: Vec<usize> = (0..3)
+        .map(|_| rounds.recv_timeout(TIMEOUT).unwrap())
+        .collect();
+    assert_eq!(per_round, [256, 256, 88]);
+    fixture.expect_silence(ms(200));
     fixture.stop();
 }

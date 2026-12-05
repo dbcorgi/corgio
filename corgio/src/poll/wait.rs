@@ -1,7 +1,6 @@
-//! Waiting on the poll path: a thread's seat (Poll, waker, message queue) and how long to wait in Poll.
+//! Waiting: a thread's seat (Poll, waker, message queue) and how long to wait in Poll.
 
-use crate::handle::{Mail, Remote, Wake};
-use crate::timers;
+use crate::handle::{Mail, Remote};
 use mio::{Events, Poll, Token, Waker};
 use std::io::{self, ErrorKind};
 use std::sync::mpsc::{self, Receiver};
@@ -33,7 +32,7 @@ pub(crate) struct Seat<M> {
 /// A Poll can have only one waker.
 pub(crate) fn seat<M>() -> io::Result<(Seat<M>, Remote<M>)> {
     let poll = Poll::new()?;
-    let waker = Wake::Mio(Waker::new(poll.registry(), WAKER)?);
+    let waker = Waker::new(poll.registry(), WAKER)?;
     let (sender, inbox) = mpsc::channel();
     Ok((Seat { poll, inbox }, Remote { sender, waker }))
 }
@@ -45,7 +44,7 @@ pub(crate) fn poll_timeout(busy: bool, next_deadline: Option<Instant>) -> Option
     if busy {
         return Some(Duration::ZERO);
     }
-    next_deadline.map(|deadline| wait_until(deadline, timers::now()))
+    next_deadline.map(|deadline| wait_until(deadline, Instant::now()))
 }
 
 /// How long to wait in Poll until `deadline` when the current time is `now`.

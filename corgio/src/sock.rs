@@ -3,8 +3,7 @@
 use crate::slab::Key;
 use std::io;
 
-/// The largest user token value (48 bits). A request method panics if given a larger token. The upper 16 bits
-/// are used by the runtime on the io_uring path.
+/// The largest user token value (48 bits). A request method panics if given a larger token.
 pub const MAX_TOKEN: u64 = (1 << 48) - 1;
 
 /// A number that refers to one TCP socket the runtime owns.

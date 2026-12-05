@@ -3,15 +3,11 @@
 //! [`Tester`] is a handler that reports everything it receives to the test thread as [`Seen`]. Work to do on a
 //! runtime thread is sent in a [`Job`] message. A received buffer is reported with its bytes copied and then
 //! returned right away; a sent buffer is returned when `Sent` arrives.
-//!
-//! The same tests run on both paths. The runtime is started with [`builder`], and the path is chosen by the
-//! environment variable `CORGIO_TEST_IO` (`poll`, `uring`, `auto`; `auto` if unset). With
-//! `CORGIO_TEST_REQUIRE_URING=1` the tests assert that they ran on the io_uring path ([`check_io`]).
 
 #![allow(dead_code)]
 
 use corgio::{Buf, Completion, Context, Handler, Sock};
-use corgio::{Builder, Io, Runtime, TimerId};
+use corgio::{Builder, Runtime, TimerId};
 use std::io;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -19,36 +15,6 @@ use std::time::Duration;
 
 /// The time limit that makes a test fail instead of hanging when the runtime does not answer.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
-
-/// The path the test chose (`CORGIO_TEST_IO`). Panics on any other value.
-pub fn test_io() -> Io {
-    match std::env::var("CORGIO_TEST_IO").as_deref() {
-        Err(_) | Ok("auto") => Io::Auto,
-        Ok("poll") => Io::Poll,
-        Ok("uring") => Io::Uring,
-        Ok(other) => panic!("CORGIO_TEST_IO must be poll, uring or auto, not {other:?}"),
-    }
-}
-
-/// Whether the tests must run on the io_uring path (`CORGIO_TEST_REQUIRE_URING=1`).
-pub fn require_uring() -> bool {
-    std::env::var("CORGIO_TEST_REQUIRE_URING").as_deref() == Ok("1")
-}
-
-/// A [`Builder`] set to the path the test chose.
-pub fn builder() -> Builder {
-    Builder::new().io(test_io())
-}
-
-/// Asserts that the runtime runs on the path the test requires.
-pub fn check_io<M>(runtime: &Runtime<M>) {
-    if require_uring() {
-        assert_eq!(runtime.io(), Io::Uring, "CORGIO_TEST_REQUIRE_URING=1");
-    }
-    if test_io() == Io::Poll {
-        assert_eq!(runtime.io(), Io::Poll, "CORGIO_TEST_IO=poll");
-    }
-}
 
 /// Work to run on a runtime thread.
 pub struct Job(pub Box<Work>);
@@ -125,6 +91,7 @@ impl Handler for Tester {
                 Seen::Sent(token, result)
             }
             Completion::Done(result) => Seen::Done(token, result),
+            other => panic!("unexpected completion: {other:?}"),
         };
         self.seen.send(seen).unwrap();
         if let (Some(data), Some(react)) = (received, self.react.as_mut()) {
@@ -165,24 +132,13 @@ impl Server {
     /// Starts with one listening socket and `threads` threads.
     pub fn start(threads: usize) -> Server {
         Server::with(
-            builder()
+            Builder::new()
                 .threads(threads)
                 .listen("127.0.0.1:0".parse().unwrap()),
         )
     }
 
     pub fn with(builder: Builder) -> Server {
-        let server = Server::launch(builder);
-        check_io(&server.runtime);
-        server
-    }
-
-    /// Starts on the poll path. Used by poll-only tests that check what differs by path.
-    pub fn with_poll(builder: Builder) -> Server {
-        Server::launch(builder.io(Io::Poll))
-    }
-
-    fn launch(builder: Builder) -> Server {
         let (seen, seen_rx) = mpsc::channel();
         let runtime = builder
             .start(move |_cx| Tester {

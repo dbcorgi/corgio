@@ -1,11 +1,10 @@
-//! The loop of the poll path. Each thread uses its own Poll alone.
+//! The event loop. Each thread uses its own Poll alone.
 //!
 //! One round goes like this: get a batch of events from Poll (without waiting if completions to deliver, sockets
 //! to read, a requested turn, messages, or connections to accept remain), check for stop, fire due timers, mark
 //! sockets from the events to move pending requests forward, accept on the listening sockets, take messages up to
-//! the limit, read the sockets with receives armed (up to one buffer per socket, by share if two or more groups
-//! have receives armed), deliver completions up to the limit, and then call `after_completions` if anything was
-//! delivered to the handler in that round.
+//! the limit, read each socket with a receive armed once, deliver completions up to the limit, and then call
+//! `after_completions` if anything was delivered to the handler in that round.
 //!
 //! Waiting and the message limit come from `wait` (`wait::wait`, `wait::poll_timeout`, `INBOX_BATCH`). The stop
 //! flag is checked only right after returning from Poll.
@@ -14,40 +13,30 @@
 //! at the same place as when there are timers, and the wait is shortened to that time. Otherwise the clock is
 //! not read.
 
-use crate::buf::{Buffers, Sizes, Store};
+use crate::buf::{Buffers, Sizes};
 use crate::handle::{Handle, Mail};
-use crate::handler::{Backend, Context, Handler};
-use crate::listen::{self, Accept, Listener, ACCEPT_BATCH, ACCEPT_RETRY_DELAY};
+use crate::handler::{Context, Handler};
+use crate::poll::listen::{self, Accept, Listener, ACCEPT_BATCH, ACCEPT_RETRY_DELAY};
 use crate::poll::pool::Pool;
 use crate::poll::socks::Socks;
 use crate::poll::wait::{self, Seat, INBOX_BATCH, WAKER};
 use crate::release;
-use crate::timers::{self, Owner, Timers};
+use crate::timers::{Owner, Timers};
 use mio::net::TcpStream;
 use mio::{Events, Token};
 use std::io;
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
+use std::time::Instant;
 
 // The limit on completions delivered in one round. Beyond it, the rest are delivered in the next round without
-// waiting. The io_uring path uses the same value.
+// waiting.
 pub(crate) const COMPLETION_BATCH: usize = 256;
 
 #[cfg(test)]
 thread_local! {
     /// How many times this thread's completion poll loop returned from Poll. Tests check that it does not spin.
     pub(crate) static POLL_WAKEUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// How many times the group queue took out a socket in rounds that split by share. Tests check that it does
-    /// not split when it should not.
-    pub(crate) static SHARE_POPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The largest number of bytes received in one round that splits by share. Tests check that the round limit
-    /// applies.
-    pub(crate) static ROUND_BYTES_MAX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Among rounds that split by share, the number of rounds whose received bytes reached the round limit
-    /// (`flows::R`), and the bytes each group received in those rounds. Tests check the split by share using only
-    /// saturated rounds, regardless of the writers' speed.
-    pub(crate) static FULL_ROUNDS: std::cell::RefCell<(usize, Vec<(crate::Group, usize)>)> =
-        const { std::cell::RefCell::new((0, Vec::new())) };
     /// For each read on this thread, (buffers taken out to fill, bytes read, or 0 if blocked or an error). Tests
     /// check that several buffers are filled after a full read.
     pub(crate) static READS: std::cell::RefCell<Vec<(usize, usize)>> =
@@ -150,7 +139,7 @@ impl<M> Prepared<M> {
         let mut timers = Timers::default();
         let mut socks = Socks::new(poll.registry().try_clone()?, Rc::clone(&pool));
         let buffers = Buffers {
-            store: Store::Poll(Rc::clone(&pool)),
+            pool: Rc::clone(&pool),
         };
         let mut listening: Vec<Listening> = listeners
             .into_iter()
@@ -161,7 +150,7 @@ impl<M> Prepared<M> {
             })
             .collect();
         let mut handler = factory(&mut Context {
-            backend: Backend::Poll(&mut socks),
+            socks: &mut socks,
             buffers: &buffers,
             timers: &mut timers,
             handle: &handle,
@@ -186,7 +175,7 @@ impl<M> Prepared<M> {
             // A turn requested in the last round comes as this round's after_completions.
             let mut delivered = socks.take_turn();
             let mut cx = Context {
-                backend: Backend::Poll(&mut socks),
+                socks: &mut socks,
                 buffers: &buffers,
                 timers: &mut timers,
                 handle: &handle,
@@ -195,10 +184,11 @@ impl<M> Prepared<M> {
                 count_sources,
             };
 
-            // Fires due timers in deadline order. Timers set while firing fire in the next round. If there are no
-            // timers and the pool does not want the clock either, the clock is not read.
+            // Fires due timers in deadline order, at most `TIMER_BATCH` of them (the rest are still due, so the
+            // next round does not wait). Timers set while firing do not fire in this round. If there are no timers
+            // and the pool does not want the clock either, the clock is not read.
             if cx.timers.next_deadline().is_some() || release_at.is_some() {
-                let now = timers::now();
+                let now = Instant::now();
                 if release_at.is_some() {
                     release::report(thread, pool.release_due(now));
                 }
@@ -224,7 +214,7 @@ impl<M> Prepared<M> {
                 } else if let Some(at) = listener_at(token) {
                     listening[at].again = true;
                 } else {
-                    cx.socks().event(event);
+                    cx.socks.event(event);
                 }
             }
 
@@ -240,10 +230,10 @@ impl<M> Prepared<M> {
                 delivered |= opened;
             }
 
-            cx.socks().read_round();
+            cx.socks.read_round();
 
             for _ in 0..COMPLETION_BATCH {
-                let Some(finished) = cx.socks().pop() else {
+                let Some(finished) = cx.socks.pop() else {
                     break;
                 };
                 handler.completed(&mut cx, finished.token, finished.completion);
@@ -286,7 +276,7 @@ fn accept<H: Handler>(
             Accept::Drained => return delivered,
             Accept::Skipped => {}
             Accept::Failed(error) => {
-                let retry_at = timers::now() + ACCEPT_RETRY_DELAY;
+                let retry_at = Instant::now() + ACCEPT_RETRY_DELAY;
                 cx.timers.set(Some(retry_at), Owner::ListenRetry(at));
                 listening.paused = true;
                 handler.accept_error(cx, index, error);
@@ -313,7 +303,6 @@ fn deliver<H: Handler>(
 
 /// Takes messages from the message queue up to the limit and gives them to the handler. The first value is
 /// `true` if the limit was reached and messages may remain, and the second is `true` if the handler was called.
-/// The loop of the io_uring path uses this too (`Mail::Accepted` never comes on that path).
 pub(crate) fn open_mail<H: Handler>(
     inbox: &Receiver<Mail<H::Message>>,
     handler: &mut H,
@@ -323,11 +312,6 @@ pub(crate) fn open_mail<H: Handler>(
     for _ in 0..INBOX_BATCH {
         match inbox.try_recv() {
             Ok(Mail::Accepted { listener, stream }) => {
-                // The sending thread already added this connection to this thread's count. Putting it in the
-                // socket table adds it again.
-                if cx.count_sources {
-                    cx.handle.remove_source(cx.thread);
-                }
                 deliver(handler, cx, listener, stream);
             }
             Ok(Mail::Message(message)) => handler.message(cx, message),
@@ -342,10 +326,8 @@ pub(crate) fn open_mail<H: Handler>(
 #[cfg(test)]
 mod tests {
     use super::POLL_WAKEUPS;
-    // All of these check the poll loop's count (`POLL_WAKEUPS`) and a guarantee of the poll path (`Balance`), so
-    // they start with `Io::Poll`. This is because on Linux with the `uring` feature on, `Io::Auto` chooses the
-    // io_uring path.
-    use crate::{Balance, Builder, Io, Runtime, TimerId};
+    use crate::engine::BufferStore;
+    use crate::{Balance, Builder, Runtime, TimerId};
     use crate::{Buf, Completion, Context, Handler, Sock};
     use std::io::Write;
     use std::net::{TcpListener, TcpStream};
@@ -423,16 +405,11 @@ mod tests {
         const LEN: usize = 8 << 20;
         let (runtime, seen) = start(
             Builder::new()
-                .io(Io::Poll)
                 .threads(1)
                 .listen("127.0.0.1:0".parse().unwrap()),
         );
         let (size, many) = call(&runtime, 0, |_probe, cx| {
-            let sizes = match &cx.buffers.store {
-                crate::buf::Store::Poll(pool) => pool.sizes(),
-                #[cfg(all(target_os = "linux", feature = "uring"))]
-                crate::buf::Store::Uring(_) => unreachable!("the poll path"),
-            };
+            let sizes = cx.buffers.pool.sizes();
             super::READS.with(|reads| reads.borrow_mut().clear());
             (sizes.buffer, sizes.read / sizes.buffer)
         });
@@ -482,7 +459,6 @@ mod tests {
     fn an_idle_connection_with_a_receive_does_not_spin() {
         let (runtime, seen) = start(
             Builder::new()
-                .io(Io::Poll)
                 .threads(1)
                 .listen("127.0.0.1:0".parse().unwrap()),
         );
@@ -506,7 +482,6 @@ mod tests {
     fn running_out_of_buffers_with_a_receive_pending_does_not_spin() {
         let (runtime, seen) = start(
             Builder::new()
-                .io(Io::Poll)
                 .threads(1)
                 .listen("127.0.0.1:0".parse().unwrap()),
         );
@@ -590,7 +565,6 @@ mod tests {
         let (wakeups, wakeup_counts) = mpsc::channel();
         let (fired, fires) = mpsc::channel();
         let runtime = Builder::new()
-            .io(Io::Poll)
             .threads(1)
             .start(move |_cx| Sleeper {
                 wakeups: wakeups.clone(),
@@ -653,7 +627,6 @@ mod tests {
     fn fewest_sources_counts_sockets_as_they_take_and_leave_a_slot() {
         let (runtime, _seen) = start(
             Builder::new()
-                .io(Io::Poll)
                 .threads(2)
                 .balance(Balance::FewestSources)
                 .listen("127.0.0.1:0".parse().unwrap()),
@@ -714,470 +687,5 @@ mod tests {
 
         runtime.stop();
         runtime.join().unwrap();
-    }
-}
-
-// Groups and receive flows: while at most one group has flow, the group queues are not touched; on every way a
-// receive can end, its flow is taken away exactly once; and a round that splits by share does not receive more
-// than the limit.
-#[cfg(test)]
-mod group_tests {
-    use super::{FULL_ROUNDS, ROUND_BYTES_MAX, SHARE_POPS};
-    use crate::flows::R;
-    use crate::{Buf, Completion, Context, Handler, Sock};
-    // These check the poll loop's counts (`SHARE_POPS`, `ROUND_BYTES_MAX`, `FULL_ROUNDS`), so they start with
-    // `Io::Poll`. The same guarantees on the io_uring path are checked by the tests in `uring::run`.
-    use crate::{Builder, Group, Io, Runtime, DEFAULT_SHARE};
-    use std::io::{self, Write};
-    use std::net::{Shutdown, TcpStream};
-    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-    use std::sync::mpsc::{self, Receiver, Sender};
-    use std::sync::Arc;
-    use std::thread;
-    use std::time::{Duration, Instant};
-
-    // The bytes of one buffer (the default). A round that splits by share overshoots by less than this.
-    const G: usize = crate::buf::DEFAULT_BUFFER_SIZE;
-    // The bytes a writer thread writes at a time.
-    const CHUNK: usize = 64 * 1024;
-
-    const TIMEOUT: Duration = Duration::from_secs(10);
-    // The receive tokens of A and B.
-    const A: u64 = 1;
-    const B: u64 = 2;
-
-    type Work = dyn for<'a> FnOnce(&mut Grouped, &mut Context<'a, Job>) + Send;
-
-    struct Job(Box<Work>);
-
-    #[derive(Debug)]
-    enum Seen {
-        Accepted(Sock),
-        // (token, the number of bytes received, EOF (`None`), or an error, `more`)
-        Recv(u64, io::Result<Option<usize>>, bool),
-        Done(u64, io::Result<()>),
-    }
-
-    // A handler that only reports accepted connections. The test sets receives and groups through messages.
-    // Received buffers are returned right away.
-    struct Grouped {
-        seen: Sender<Seen>,
-        held: Vec<Buf>,
-    }
-
-    impl Handler for Grouped {
-        type Message = Job;
-
-        fn accepted(&mut self, _cx: &mut Context<'_, Job>, _listener: usize, sock: Sock) {
-            self.seen.send(Seen::Accepted(sock)).unwrap();
-        }
-
-        fn completed(&mut self, cx: &mut Context<'_, Job>, token: u64, completion: Completion) {
-            let seen = match completion {
-                Completion::Recv(result, more) => {
-                    let result = result.map(|buf| {
-                        buf.map(|buf| {
-                            let len = buf.len();
-                            cx.release(buf);
-                            len
-                        })
-                    });
-                    Seen::Recv(token, result, more)
-                }
-                Completion::Sent(_) => unreachable!("nothing is sent"),
-                Completion::Done(result) => Seen::Done(token, result),
-            };
-            // Dropped if the test has already let go of the receiving end (the end of the round limit tests).
-            let _ = self.seen.send(seen);
-        }
-
-        fn message(&mut self, cx: &mut Context<'_, Job>, job: Job) {
-            (job.0)(self, cx);
-        }
-    }
-
-    struct Server {
-        runtime: Runtime<Job>,
-        seen: Receiver<Seen>,
-    }
-
-    impl Server {
-        fn start() -> Server {
-            let (seen, seen_rx) = mpsc::channel();
-            let runtime = Builder::new()
-                .io(Io::Poll)
-                .threads(1)
-                .listen("127.0.0.1:0".parse().unwrap())
-                .start(move |_cx| Grouped {
-                    seen: seen.clone(),
-                    held: Vec::new(),
-                })
-                .unwrap();
-            Server {
-                runtime,
-                seen: seen_rx,
-            }
-        }
-
-        fn call<T: Send + 'static>(
-            &self,
-            f: impl FnOnce(&mut Grouped, &mut Context<'_, Job>) -> T + Send + 'static,
-        ) -> T {
-            let (reply, answer) = mpsc::channel();
-            let job = Job(Box::new(move |g, cx| reply.send(f(g, cx)).unwrap()));
-            assert!(self.runtime.handle().send(0, job).is_ok());
-            answer.recv_timeout(TIMEOUT).unwrap()
-        }
-
-        fn next(&self) -> Seen {
-            self.seen.recv_timeout(TIMEOUT).unwrap()
-        }
-
-        // Connects, and puts the socket the runtime accepted into `group`.
-        fn accept(&self, group: Group) -> (TcpStream, Sock) {
-            let client = TcpStream::connect(self.runtime.local_addrs()[0]).unwrap();
-            client.set_write_timeout(Some(TIMEOUT)).unwrap();
-            let sock = match self.next() {
-                Seen::Accepted(sock) => sock,
-                other => panic!("expected an accepted connection, got {other:?}"),
-            };
-            self.call(move |_g, cx| cx.set_group(sock, group)).unwrap();
-            (client, sock)
-        }
-
-        // Waits until the receive of `token` has received all `len` bytes. Fails if anything else comes.
-        fn receive(&self, token: u64, len: usize) {
-            let mut got = 0;
-            while got < len {
-                match self.next() {
-                    Seen::Recv(t, Ok(Some(n)), true) if t == token => got += n,
-                    other => panic!("expected bytes for {token}, got {other:?}"),
-                }
-            }
-            assert_eq!(got, len);
-        }
-
-        fn share_pops(&self) -> usize {
-            self.call(|_g, _cx| SHARE_POPS.get())
-        }
-
-        fn stop(self) {
-            self.runtime.stop();
-            self.runtime.join().unwrap();
-        }
-    }
-
-    // Defect this test catches: counting the number of created groups or the default group as groups with flow,
-    // which sends a relay with one target down the share-splitting path.
-    #[test]
-    fn one_group_with_receives_never_touches_the_group_queues() {
-        const LEN: usize = 4 * 1024 * 1024;
-        let server = Server::start();
-        let groups =
-            server.call(|_g, cx| [100, 200, 300].map(|share| cx.create_group(share).unwrap()));
-        let mut writers = Vec::new();
-        let accepted = [server.accept(groups[0]), server.accept(groups[0])];
-        for (token, (mut client, sock)) in accepted.into_iter().enumerate() {
-            server.call(move |_g, cx| cx.recv(sock, token as u64));
-            writers.push(thread::spawn(move || {
-                client.write_all(&vec![1; LEN]).unwrap();
-                client
-            }));
-        }
-        let mut got = [0; 2];
-        while got != [LEN; 2] {
-            match server.next() {
-                Seen::Recv(t, Ok(Some(n)), true) => got[t as usize] += n,
-                other => panic!("{other:?}"),
-            }
-        }
-        for writer in writers {
-            drop(writer.join().unwrap());
-        }
-        assert_eq!(server.share_pops(), 0);
-        server.stop();
-    }
-
-    // Checks that when only A receives, the group queues are bypassed (A is the only group with flow).
-    fn alone(server: &Server, client: &mut TcpStream) {
-        let before = server.share_pops();
-        client.write_all(&[2; 256 * 1024]).unwrap();
-        server.receive(A, 256 * 1024);
-        assert_eq!(
-            server.share_pops(),
-            before,
-            "still dividing after B's receive ended"
-        );
-    }
-
-    // Checks that when A receives while B has a receive armed, the group queues are used (two groups have flow).
-    fn divided(server: &Server, client: &mut TcpStream) {
-        let before = server.share_pops();
-        client.write_all(&[3; 256 * 1024]).unwrap();
-        server.receive(A, 256 * 1024);
-        assert!(
-            server.share_pops() > before,
-            "not dividing with two groups receiving"
-        );
-    }
-
-    // Closes B's socket, then closes it again with the same number. The second gives `NotFound`. Neither closing
-    // a socket whose receive has ended nor closing it again takes the flow away again (taking it away twice
-    // stops the runtime thread with a debug assertion).
-    fn close_twice(server: &Server, sock: Sock) {
-        server.call(move |_g, cx| {
-            cx.close(sock, 10);
-            cx.close(sock, 11);
-        });
-        match server.next() {
-            Seen::Done(10, Ok(())) => {}
-            other => panic!("{other:?}"),
-        }
-        match server.next() {
-            Seen::Done(11, Err(error)) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    fn ended(seen: Seen) -> io::Result<Option<usize>> {
-        match seen {
-            Seen::Recv(B, result, false) => result,
-            other => panic!("expected B's receive to end, got {other:?}"),
-        }
-    }
-
-    // Defects this test catches: staying on the share-splitting path forever because one way a receive ends does
-    // not take its flow away, and the count going wrong because the same receive is taken away twice.
-    #[test]
-    fn every_way_a_receive_ends_takes_its_flow_away_once() {
-        let server = Server::start();
-        let [group_a, group_b] =
-            server.call(|_g, cx| [DEFAULT_SHARE; 2].map(|share| cx.create_group(share).unwrap()));
-        let (mut client_a, sock_a) = server.accept(group_a);
-        server.call(move |_g, cx| cx.recv(sock_a, A));
-        alone(&server, &mut client_a);
-
-        // EOF.
-        let (client, sock) = server.accept(group_b);
-        server.call(move |_g, cx| cx.recv(sock, B));
-        divided(&server, &mut client_a);
-        client.shutdown(Shutdown::Write).unwrap();
-        assert!(matches!(ended(server.next()), Ok(None)));
-        alone(&server, &mut client_a);
-        close_twice(&server, sock);
-
-        // Error (reset).
-        let (client, sock) = server.accept(group_b);
-        server.call(move |_g, cx| cx.recv(sock, B));
-        divided(&server, &mut client_a);
-        socket2::SockRef::from(&client)
-            .set_linger(Some(Duration::ZERO))
-            .unwrap();
-        drop(client);
-        assert!(ended(server.next()).is_err());
-        alone(&server, &mut client_a);
-        close_twice(&server, sock);
-
-        // Out of buffers.
-        let (mut client, sock) = server.accept(group_b);
-        server.call(move |_g, cx| cx.recv(sock, B));
-        divided(&server, &mut client_a);
-        server.call(|g, cx| {
-            while let Some(buf) = cx.alloc() {
-                g.held.push(buf);
-            }
-        });
-        client.write_all(b"x").unwrap();
-        let error = ended(server.next()).unwrap_err();
-        let no_buffers = crate::sock::no_buffers();
-        assert_eq!(error.raw_os_error(), no_buffers.raw_os_error(), "{error}");
-        server.call(|g, cx| {
-            for buf in g.held.drain(..) {
-                cx.release(buf);
-            }
-        });
-        alone(&server, &mut client_a);
-        close_twice(&server, sock);
-
-        // The end of a one-shot receive.
-        let (mut client, sock) = server.accept(group_b);
-        server.call(move |_g, cx| cx.recv_once(sock, B));
-        divided(&server, &mut client_a);
-        client.write_all(b"y").unwrap();
-        assert!(matches!(ended(server.next()), Ok(Some(1))));
-        alone(&server, &mut client_a);
-        close_twice(&server, sock);
-
-        // Cancellation.
-        let (_client, sock) = server.accept(group_b);
-        server.call(move |_g, cx| cx.recv(sock, B));
-        divided(&server, &mut client_a);
-        server.call(move |_g, cx| cx.cancel_recv(sock, 20));
-        assert!(ended(server.next()).is_err());
-        assert!(matches!(server.next(), Seen::Done(20, Ok(()))));
-        alone(&server, &mut client_a);
-        close_twice(&server, sock);
-
-        // Closing with a receive armed. Closing again gives `NotFound`.
-        let (_client, sock) = server.accept(group_b);
-        server.call(move |_g, cx| cx.recv(sock, B));
-        divided(&server, &mut client_a);
-        server.call(move |_g, cx| cx.close(sock, 30));
-        assert!(ended(server.next()).is_err());
-        assert!(matches!(server.next(), Seen::Done(30, Ok(()))));
-        alone(&server, &mut client_a);
-        server.call(move |_g, cx| cx.close(sock, 31));
-        assert!(matches!(server.next(), Seen::Done(31, Err(_))));
-
-        server.stop();
-    }
-
-    // Sets up two groups with the same share, arms receives on `busy[i]` connections that write nonstop and
-    // `idle[i]` connections that send nothing in each group, and runs for a while. Returns how many times the
-    // group queues took out a socket meanwhile, and the largest number of bytes received in one round.
-    fn busy_rounds(busy: [usize; 2], idle: [usize; 2]) -> (usize, usize) {
-        let server = Server::start();
-        let groups =
-            server.call(|_g, cx| [DEFAULT_SHARE; 2].map(|share| cx.create_group(share).unwrap()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut writers = Vec::new();
-        let mut silent = Vec::new();
-        let pouring = (0..2).flat_map(|at| vec![groups[at]; busy[at]]);
-        let pouring: Vec<_> = pouring.map(|group| server.accept(group)).collect();
-        for at in 0..2 {
-            for _ in 0..idle[at] {
-                let (client, sock) = server.accept(groups[at]);
-                server.call(move |_g, cx| cx.recv(sock, u64::MAX >> 16));
-                silent.push(client);
-            }
-        }
-        for (token, (mut client, sock)) in pouring.into_iter().enumerate() {
-            server.call(move |_g, cx| cx.recv(sock, token as u64));
-            let stop = Arc::clone(&stop);
-            writers.push(thread::spawn(move || {
-                let chunk = vec![4; CHUNK];
-                while !stop.load(Relaxed) && client.write_all(&chunk).is_ok() {}
-            }));
-        }
-        // Runs for a while, draining the received completions.
-        let deadline = Instant::now() + Duration::from_millis(500);
-        while Instant::now() < deadline {
-            match server.seen.recv_timeout(Duration::from_millis(10)) {
-                Ok(Seen::Recv(_, Ok(Some(_)), true)) | Err(_) => {}
-                Ok(other) => panic!("{other:?}"),
-            }
-        }
-        let (pops, max) = server.call(|_g, _cx| (SHARE_POPS.get(), ROUND_BYTES_MAX.get()));
-        stop.store(true, Relaxed);
-        let Server { runtime, seen } = server;
-        drop(seen);
-        runtime.stop();
-        runtime.join().unwrap();
-        for writer in writers {
-            writer.join().unwrap();
-        }
-        (pops, max)
-    }
-
-    // Defect this test catches: the limit on a round that splits by share not applying in the real loop.
-    #[test]
-    fn a_dividing_round_receives_at_most_r_and_one_read() {
-        // 8 connections per group. If each does one read (the default `read_size`, 64 KiB), a round is twice R.
-        let (pops, max) = busy_rounds([8, 8], [0, 0]);
-        assert!(pops > 0, "never divided");
-        assert!(max <= R + G, "a round received {max} bytes");
-    }
-
-    // Defect this test catches: leaving a round's bytes unused by the share of a group that has a receive armed
-    // but nothing to receive.
-    #[test]
-    fn a_group_alone_with_data_gets_the_whole_round() {
-        // A's 8 connections fill a round (R = 8 reads). B only has a receive armed.
-        // If the writer threads are slow, the 8 may never all be full in any round. So instead of R, this checks
-        // whether a round exceeds the value (R/2 + G) that the defect of leaving B's share (half of R) unused
-        // cannot exceed.
-        let (pops, max) = busy_rounds([8, 0], [0, 1]);
-        assert!(pops > 0, "never divided");
-        assert!(max > R / 2 + G, "a round received only {max} bytes");
-    }
-
-    // Defect this test catches: changing a share does not change the split. Moved from `tests/runtime/groups.rs`
-    // (review ⑤, P2).
-    //
-    // Gives two groups with the same share 32 nonstop-writing connections each, and measures one window before
-    // and one after raising group A's share ninefold. 32 connections fill nine tenths of a round even when a read
-    // returns only one buffer (16 KiB), as it can when the kernel's receive buffer is small. A round in which
-    // slow writers did not fill the round limit (`R`) reads everything there is regardless of share, so only the
-    // bytes each group received in rounds that reached the limit (`FULL_ROUNDS`) are compared. If there are too
-    // few such rounds, it fails with "not saturated".
-    #[test]
-    fn changed_share_changes_the_division() {
-        const EACH: usize = 32;
-        const MIN_FULL_ROUNDS: usize = 20;
-        const WINDOW: Duration = Duration::from_millis(600);
-        let server = Server::start();
-        let groups =
-            server.call(|_g, cx| [DEFAULT_SHARE; 2].map(|share| cx.create_group(share).unwrap()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut writers = Vec::new();
-        let pouring = (0..2).flat_map(|at| vec![groups[at]; EACH]);
-        let pouring: Vec<_> = pouring.map(|group| server.accept(group)).collect();
-        for (token, (mut client, sock)) in pouring.into_iter().enumerate() {
-            server.call(move |_g, cx| cx.recv(sock, token as u64));
-            let stop = Arc::clone(&stop);
-            writers.push(thread::spawn(move || {
-                let chunk = vec![4; CHUNK];
-                while !stop.load(Relaxed) && client.write_all(&chunk).is_ok() {}
-            }));
-        }
-
-        // Clears the previous count, runs for one window while draining received completions, and returns the
-        // fraction group B received in rounds that reached the limit.
-        let fraction_of_b = |server: &Server| -> f64 {
-            server.call(|_g, _cx| FULL_ROUNDS.with(|full| *full.borrow_mut() = (0, Vec::new())));
-            let deadline = Instant::now() + WINDOW;
-            while Instant::now() < deadline {
-                match server.seen.recv_timeout(Duration::from_millis(10)) {
-                    Ok(Seen::Recv(_, Ok(Some(_)), true)) | Err(_) => {}
-                    Ok(other) => panic!("{other:?}"),
-                }
-            }
-            let (rounds, totals) =
-                server.call(|_g, _cx| FULL_ROUNDS.with(|full| full.borrow().clone()));
-            assert!(
-                rounds >= MIN_FULL_ROUNDS,
-                "not saturated: only {rounds} rounds reached R"
-            );
-            let bytes = |group: Group| {
-                totals
-                    .iter()
-                    .find(|(g, _)| *g == group)
-                    .map_or(0, |(_, bytes)| *bytes)
-            };
-            let (a, b) = (bytes(groups[0]), bytes(groups[1]));
-            b as f64 / (a + b) as f64
-        };
-
-        let before = fraction_of_b(&server);
-        // Raises group A's share ninefold. Group B receives one in ten.
-        server.call(move |_g, cx| cx.set_share(groups[0], 9 * DEFAULT_SHARE).unwrap());
-        let after = fraction_of_b(&server);
-
-        stop.store(true, Relaxed);
-        let Server { runtime, seen } = server;
-        drop(seen);
-        runtime.stop();
-        runtime.join().unwrap();
-        for writer in writers {
-            writer.join().unwrap();
-        }
-        assert!(
-            (0.3..0.7).contains(&before),
-            "before the change B got {before}"
-        );
-        assert!(
-            (0.03..0.25).contains(&after),
-            "after the change B got {after}"
-        );
     }
 }

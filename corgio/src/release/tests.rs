@@ -1,19 +1,18 @@
-// Tests for releasing memory. Tests that start a runtime run on both paths (poll, and io_uring if available). In
-// test builds `KEEP_WINDOW` is 200 ms. B-2a, b, and c run on Linux and macOS, where buffer memory is mmap. The
-// memory left is checked with `resident` (mincore) on Linux and with the pool state (the number of buffers with
-// memory attached) on macOS. On macOS, resident does not drop even after release.
+// Tests for releasing memory. In test builds `KEEP_WINDOW` is 200 ms. B-2a, b, and c run on Linux and macOS, where
+// buffer memory is mmap. The memory left is checked with `resident` (mincore) on Linux and with the pool state
+// (the number of buffers with memory attached) on macOS. On macOS, resident does not drop even after release.
 
 use super::keep_bufs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::KEEP_MIN;
-use crate::buf::Store;
-use crate::{Buf, Builder, Completion, Context, Handler, Io, Runtime, Sock};
+use crate::engine::BufferStore;
+use crate::{Buf, Builder, Completion, Context, Handler, Runtime, Sock};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(10);
-// The upper bound on wakeups allowed while idle (the same as the same test on both paths).
+// The upper bound on wakeups allowed while idle.
 const IDLE_WAKEUPS: usize = 4;
 // The bytes of the message the socket pair exchanges.
 const MESSAGE: usize = 1024;
@@ -79,6 +78,45 @@ fn a_failed_release_turns_releasing_off_for_good() {
     })
     .unwrap();
     assert_eq!(calls, 1, "no release after a failed release");
+}
+
+/// The defect it catches: memory once used is never released, or the release does not stop at the minimum kept.
+/// After 300 buffers are used and returned, the first window keeps them, and the next window, in which nothing is
+/// used, releases down to `keep_min`.
+#[test]
+fn an_unused_window_releases_down_to_keep_min() {
+    use super::FreeBufs;
+    use crate::buf::Sizes;
+    let sizes = Sizes::new(16 << 10, 64 << 10, 64 << 20).unwrap();
+    let mut free = FreeBufs::new(sizes, true);
+    let keep_min = free.keep_min_bufs();
+    assert_eq!(free.deadline(), None, "an unused pool opens no window");
+    let bids: Vec<u16> = (0..300)
+        .map(|_| free.pop().expect("a free buffer").0)
+        .collect();
+    for bid in bids {
+        free.push(bid);
+    }
+    let mut released = 0;
+    let opened = free
+        .deadline()
+        .expect("using past keep_min opens the window");
+    free.due(opened, |_bid| {
+        released += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(released, 0, "the first window keeps the 300 it used");
+    let next = free
+        .deadline()
+        .expect("300 warm buffers keep the window on");
+    free.due(next, |_bid| {
+        released += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(released, 300 - keep_min, "released down to keep_min");
+    assert_eq!(free.warm_bufs(), keep_min);
 }
 
 type Work = dyn for<'a> FnOnce(&mut Probe, &mut Context<'a, Job>) + Send;
@@ -172,26 +210,12 @@ impl Handler for Probe {
     }
 }
 
-// The paths to test. The io_uring path is included only when available (with `CORGIO_TEST_REQUIRE_URING=1`, it
-// fails when not available).
-fn paths(name: &str) -> Vec<Io> {
-    #[cfg(all(target_os = "linux", feature = "uring"))]
-    if crate::uring::run::tests::available(name) {
-        return vec![Io::Poll, Io::Uring];
-    }
-    let _ = name;
-    vec![Io::Poll]
-}
-
-fn start(io: Io) -> Runtime<Job> {
-    let runtime = Builder::new()
-        .io(io)
+fn start() -> Runtime<Job> {
+    Builder::new()
         .threads(1)
         .listen("127.0.0.1:0".parse().unwrap())
         .start(|_cx| Probe::default())
-        .unwrap();
-    assert_eq!(runtime.io(), io);
-    runtime
+        .unwrap()
 }
 
 fn call<R: Send + 'static>(
@@ -206,37 +230,20 @@ fn call<R: Send + 'static>(
 
 // The bytes of one buffer.
 fn buffer_size(cx: &Context<'_, Job>) -> usize {
-    match &cx.buffers.store {
-        Store::Poll(pool) => pool.sizes().buffer,
-        #[cfg(all(target_os = "linux", feature = "uring"))]
-        Store::Uring(pool) => pool.sizes().buffer,
-    }
+    cx.buffers.pool.sizes().buffer
 }
 
 // (the number of buffers with memory attached, the minimum number of buffers kept).
 fn warm(cx: &Context<'_, Job>) -> (usize, usize) {
-    match &cx.buffers.store {
-        Store::Poll(pool) => {
-            let free = pool.free_bufs();
-            (free.warm_bufs(), free.keep_min_bufs())
-        }
-        #[cfg(all(target_os = "linux", feature = "uring"))]
-        Store::Uring(pool) => {
-            let free = pool.free_bufs();
-            (free.warm_bufs(), free.keep_min_bufs())
-        }
-    }
+    let free = cx.buffers.pool.free_bufs();
+    (free.warm_bufs(), free.keep_min_bufs())
 }
 
 // The bytes of buffer memory kept. On Linux it is the bytes with real memory attached (mincore); on macOS it is
 // the number of buffers with memory attached times the buffer size.
 #[cfg(target_os = "linux")]
 fn kept(cx: &Context<'_, Job>) -> usize {
-    match &cx.buffers.store {
-        Store::Poll(pool) => pool.resident(),
-        #[cfg(all(target_os = "linux", feature = "uring"))]
-        Store::Uring(pool) => pool.resident(),
-    }
+    cx.buffers.pool.resident()
 }
 
 #[cfg(target_os = "macos")]
@@ -244,10 +251,10 @@ fn kept(cx: &Context<'_, Job>) -> usize {
     warm(cx).0 * buffer_size(cx)
 }
 
-// The bytes of buffers in use (held by the handler, sending, or in an io_uring buffer ring).
+// The bytes of buffers in use (held by the handler or sending).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn in_use(cx: &Context<'_, Job>) -> usize {
-    (cx.buffer_stats_total().limit - cx.free_buffers()) * buffer_size(cx)
+    (cx.buffer_stats().limit - cx.free_buffers()) * buffer_size(cx)
 }
 
 // Takes `bytes` worth of buffers, writes every byte of each buffer, and returns them all.
@@ -286,29 +293,27 @@ fn received(runtime: &Runtime<Job>) -> usize {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn unused_buffer_memory_is_returned() {
-    for io in paths("unused_buffer_memory_is_returned") {
-        let runtime = start(io);
-        let (before, peak) = call(&runtime, |_probe, cx| {
-            let before = kept(cx);
-            touch(cx, 3 * KEEP_MIN);
-            (before, kept(cx))
-        });
-        let started = Instant::now();
-        let (after, limit) = loop {
-            thread::sleep(Duration::from_millis(100));
-            let (after, limit) = call(&runtime, |_probe, cx| (kept(cx), KEEP_MIN + in_use(cx)));
-            if after <= limit || started.elapsed() >= Duration::from_secs(3) {
-                break (after, limit);
-            }
-        };
-        eprintln!(
-            "B-2a {io:?}: kept before {before}, after use {peak}, after {:?} {after} (limit {limit})",
-            started.elapsed()
-        );
-        assert!(after <= limit, "{io:?}: {after} bytes kept, limit {limit}");
-        runtime.stop();
-        runtime.join().unwrap();
-    }
+    let runtime = start();
+    let (before, peak) = call(&runtime, |_probe, cx| {
+        let before = kept(cx);
+        touch(cx, 3 * KEEP_MIN);
+        (before, kept(cx))
+    });
+    let started = Instant::now();
+    let (after, limit) = loop {
+        thread::sleep(Duration::from_millis(100));
+        let (after, limit) = call(&runtime, |_probe, cx| (kept(cx), KEEP_MIN + in_use(cx)));
+        if after <= limit || started.elapsed() >= Duration::from_secs(3) {
+            break (after, limit);
+        }
+    };
+    eprintln!(
+        "B-2a: kept before {before}, after use {peak}, after {:?} {after} (limit {limit})",
+        started.elapsed()
+    );
+    assert!(after <= limit, "{after} bytes kept, limit {limit}");
+    runtime.stop();
+    runtime.join().unwrap();
 }
 
 /// B-2b. The defect it catches: a busy thread does not release. After using and returning as in B-2a, it drops
@@ -316,33 +321,31 @@ fn unused_buffer_memory_is_returned() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_busy_thread_still_returns_unused_memory() {
-    for io in paths("a_busy_thread_still_returns_unused_memory") {
-        let runtime = start(io);
-        let (before, peak) = call(&runtime, |_probe, cx| {
-            let before = kept(cx);
-            touch(cx, 3 * KEEP_MIN);
-            (before, kept(cx))
-        });
-        start_exchange(&runtime);
-        let first = received(&runtime);
-        let started = Instant::now();
-        let (after, limit) = loop {
-            thread::sleep(Duration::from_millis(100));
-            let (after, limit) = call(&runtime, |_probe, cx| (kept(cx), KEEP_MIN + in_use(cx)));
-            if after <= limit || started.elapsed() >= Duration::from_secs(3) {
-                break (after, limit);
-            }
-        };
-        let exchanged = received(&runtime) - first;
-        eprintln!(
-            "B-2b {io:?}: kept before {before}, after use {peak}, after {:?} {after} (limit {limit}), {exchanged} receives meanwhile",
-            started.elapsed()
-        );
-        assert!(exchanged > 0, "{io:?}: the pair exchanged nothing");
-        assert!(after <= limit, "{io:?}: {after} bytes kept, limit {limit}");
-        runtime.stop();
-        runtime.join().unwrap();
-    }
+    let runtime = start();
+    let (before, peak) = call(&runtime, |_probe, cx| {
+        let before = kept(cx);
+        touch(cx, 3 * KEEP_MIN);
+        (before, kept(cx))
+    });
+    start_exchange(&runtime);
+    let first = received(&runtime);
+    let started = Instant::now();
+    let (after, limit) = loop {
+        thread::sleep(Duration::from_millis(100));
+        let (after, limit) = call(&runtime, |_probe, cx| (kept(cx), KEEP_MIN + in_use(cx)));
+        if after <= limit || started.elapsed() >= Duration::from_secs(3) {
+            break (after, limit);
+        }
+    };
+    let exchanged = received(&runtime) - first;
+    eprintln!(
+        "B-2b: kept before {before}, after use {peak}, after {:?} {after} (limit {limit}), {exchanged} receives meanwhile",
+        started.elapsed()
+    );
+    assert!(exchanged > 0, "the pair exchanged nothing");
+    assert!(after <= limit, "{after} bytes kept, limit {limit}");
+    runtime.stop();
+    runtime.join().unwrap();
 }
 
 /// B-2c. The defect it catches: what was recently used is not kept. When using three times `KEEP_MIN` and
@@ -351,31 +354,29 @@ fn a_busy_thread_still_returns_unused_memory() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn memory_in_recent_use_is_kept() {
-    for io in paths("memory_in_recent_use_is_kept") {
-        let runtime = start(io);
-        let started = Instant::now();
-        let mut least = usize::MAX;
-        let mut rounds = 0;
-        while started.elapsed() < Duration::from_secs(2) {
-            let before = call(&runtime, |_probe, cx| {
-                let before = kept(cx);
-                touch(cx, 3 * KEEP_MIN);
-                before
-            });
-            if rounds > 0 {
-                least = least.min(before);
-                assert!(
-                    before >= 3 * KEEP_MIN,
-                    "{io:?}: {before} bytes kept before use {rounds}"
-                );
-            }
-            rounds += 1;
-            thread::sleep(Duration::from_millis(50));
+    let runtime = start();
+    let started = Instant::now();
+    let mut least = usize::MAX;
+    let mut rounds = 0;
+    while started.elapsed() < Duration::from_secs(2) {
+        let before = call(&runtime, |_probe, cx| {
+            let before = kept(cx);
+            touch(cx, 3 * KEEP_MIN);
+            before
+        });
+        if rounds > 0 {
+            least = least.min(before);
+            assert!(
+                before >= 3 * KEEP_MIN,
+                "{before} bytes kept before use {rounds}"
+            );
         }
-        eprintln!("B-2c {io:?}: {rounds} uses, least kept before a use {least}");
-        runtime.stop();
-        runtime.join().unwrap();
+        rounds += 1;
+        thread::sleep(Duration::from_millis(50));
     }
+    eprintln!("B-2c: {rounds} uses, least kept before a use {least}");
+    runtime.stop();
+    runtime.join().unwrap();
 }
 
 /// B-5. The defect it catches: the thread wakes up to release even when there is nothing to release. A thread that
@@ -383,34 +384,31 @@ fn memory_in_recent_use_is_kept() {
 #[test]
 fn no_excess_means_no_release_wakeups() {
     use std::io::Write;
-    for io in paths("no_excess_means_no_release_wakeups") {
-        let runtime = start(io);
-        let mut client = std::net::TcpStream::connect(runtime.local_addrs()[0]).unwrap();
-        client.write_all(b"x").unwrap();
-        let deadline = Instant::now() + TIMEOUT;
-        while received(&runtime) == 0 {
-            assert!(Instant::now() < deadline, "{io:?}: nothing received");
-            thread::sleep(Duration::from_millis(10));
-        }
-        // Reads the received byte that was sent back.
-        let mut byte = [0; 1];
-        std::io::Read::read_exact(&mut client, &mut byte).unwrap();
-        // The number of times the sleeping thread woke up. It first gives the thread time to fall asleep. The
-        // query itself wakes the thread once.
-        let wakeups = || {
-            thread::sleep(Duration::from_millis(50));
-            call(&runtime, move |_probe, cx| match io {
-                Io::Uring => cx.enters() as usize,
-                _ => crate::poll::run::POLL_WAKEUPS.get(),
-            })
-        };
-        let before = wakeups();
-        thread::sleep(Duration::from_millis(300));
-        let woke = wakeups() - before;
-        assert!(woke <= IDLE_WAKEUPS, "{io:?}: woke {woke} times");
-        runtime.stop();
-        runtime.join().unwrap();
+    let runtime = start();
+    let mut client = std::net::TcpStream::connect(runtime.local_addrs()[0]).unwrap();
+    client.write_all(b"x").unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    while received(&runtime) == 0 {
+        assert!(Instant::now() < deadline, "nothing received");
+        thread::sleep(Duration::from_millis(10));
     }
+    // Reads the received byte that was sent back.
+    let mut byte = [0; 1];
+    std::io::Read::read_exact(&mut client, &mut byte).unwrap();
+    // The number of times the sleeping thread woke up. It first gives the thread time to fall asleep. The
+    // query itself wakes the thread once.
+    let wakeups = || {
+        thread::sleep(Duration::from_millis(50));
+        call(&runtime, move |_probe, _cx| {
+            crate::poll::run::POLL_WAKEUPS.get()
+        })
+    };
+    let before = wakeups();
+    thread::sleep(Duration::from_millis(300));
+    let woke = wakeups() - before;
+    assert!(woke <= IDLE_WAKEUPS, "woke {woke} times");
+    runtime.stop();
+    runtime.join().unwrap();
 }
 
 // This process's memory. On Linux it is `VmRSS` in `/proc/self/status`; on macOS, `ps -o rss=` and
@@ -477,26 +475,22 @@ fn wait_until_returned(runtime: &Runtime<Job>) -> Duration {
 #[ignore]
 fn buffer_memory_is_returned_when_idle() {
     const USE: usize = 64 << 20;
-    for io in paths("buffer_memory_is_returned_when_idle") {
-        let runtime = start(io);
-        let start_memory = process_memory();
-        call(&runtime, |_probe, cx| touch(cx, USE));
-        let peak = process_memory();
-        let took = wait_until_returned(&runtime);
-        let after = process_memory();
-        println!("{io:?} idle: start {start_memory}, peak {peak}, returned ({took:?}) {after}");
+    let runtime = start();
+    let start_memory = process_memory();
+    call(&runtime, |_probe, cx| touch(cx, USE));
+    let peak = process_memory();
+    let took = wait_until_returned(&runtime);
+    let after = process_memory();
+    println!("idle: start {start_memory}, peak {peak}, returned ({took:?}) {after}");
 
-        call(&runtime, |_probe, cx| touch(cx, USE));
-        let peak = process_memory();
-        start_exchange(&runtime);
-        let first = received(&runtime);
-        let took = wait_until_returned(&runtime);
-        let after = process_memory();
-        let exchanged = received(&runtime) - first;
-        println!(
-            "{io:?} busy: peak {peak}, returned ({took:?}, {exchanged} receives meanwhile) {after}"
-        );
-        runtime.stop();
-        runtime.join().unwrap();
-    }
+    call(&runtime, |_probe, cx| touch(cx, USE));
+    let peak = process_memory();
+    start_exchange(&runtime);
+    let first = received(&runtime);
+    let took = wait_until_returned(&runtime);
+    let after = process_memory();
+    let exchanged = received(&runtime) - first;
+    println!("busy: peak {peak}, returned ({took:?}, {exchanged} receives meanwhile) {after}");
+    runtime.stop();
+    runtime.join().unwrap();
 }

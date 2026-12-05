@@ -99,16 +99,12 @@ fn without_resume_nothing_more_arrives_and_with_it_everything_does() {
 
 // The defects this test catches: treating a receive that ended with `ENOBUFS` as a connection error; not
 // re-arming after buffers come back. The peer sends while the handler holds all of the thread's buffers.
-//
-// Poll only: it takes every buffer with `alloc` to starve receiving. On the io_uring path `alloc` cannot take
-// buffers put into the group ring, and a received buffer the handler returns goes back into the ring, so
-// receiving does not starve (A-9 in `uring::run` checks an empty shared pool).
 #[test]
 fn running_out_of_buffers_then_resuming_keeps_every_byte() {
     let pki = Pki::new();
     let data = payload(LEN);
     for versions in versions() {
-        let server = Server::start_poll(Some((pki.server_config(versions), Policy::COLLECT)));
+        let server = Server::start(Some((pki.server_config(versions), Policy::COLLECT)));
         let mut client = client(server.addr(), pki.client_config(versions));
         finish_handshake(&mut client).unwrap();
         let id = server.first_conn();

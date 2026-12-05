@@ -4,7 +4,7 @@
 //! (`connect`) by the function that creates the handler, instead of UDP sockets.
 
 use crate::common::{connect, TIMEOUT};
-use corgio::{Balance, Builder, Completion, Context, Handler, Io, Runtime, Sock};
+use corgio::{Balance, Builder, Completion, Context, Handler, Runtime, Sock};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::mpsc::{self, Receiver, Sender};
 
@@ -61,9 +61,6 @@ impl Server {
         let (accepted, accepted_rx) = mpsc::channel();
         let (released, released_rx) = mpsc::channel();
         let runtime = Builder::new()
-            // `Balance` is used only on the poll path. On the io_uring path the kernel distributes with
-            // SO_REUSEPORT.
-            .io(Io::Poll)
             .threads(THREADS)
             .balance(balance)
             .listen("127.0.0.1:0".parse().unwrap())

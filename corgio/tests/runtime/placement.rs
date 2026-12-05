@@ -2,7 +2,6 @@
 //! thread runs only on its CPUs, and a thread that could not be pinned runs unpinned. Moved from the old
 //! readiness-based tests (`tests/placement.rs`).
 
-use crate::common::builder;
 use corgio::{Builder, Completion, Context, Handler, Numa, Placement, Sock};
 use std::io;
 use std::sync::mpsc;
@@ -36,9 +35,9 @@ fn start(builder: Builder) -> io::Result<corgio::Runtime<u32>> {
 #[test]
 fn invalid_cpu_lists_are_rejected_before_any_thread_starts() {
     for builder in [
-        builder().placement(Placement::Cpus(vec![])),
-        builder().placement(Placement::Cpus(vec![0, 1, 0])),
-        builder()
+        Builder::new().placement(Placement::Cpus(vec![])),
+        Builder::new().placement(Placement::Cpus(vec![0, 1, 0])),
+        Builder::new()
             .threads(2)
             .placement(Placement::Cpus(vec![0, 1, 2])),
     ] {
@@ -49,7 +48,7 @@ fn invalid_cpu_lists_are_rejected_before_any_thread_starts() {
 
 #[test]
 fn unpinned_threads_report_no_cpu() {
-    let runtime = start(builder().threads(2)).unwrap();
+    let runtime = start(Builder::new().threads(2)).unwrap();
     assert_eq!(runtime.cpus(), [None, None]);
     runtime.stop();
     runtime.join().unwrap();
@@ -60,7 +59,7 @@ fn unpinned_threads_report_no_cpu() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn assert_runs_unpinned(placement: Placement) {
     let (tx, rx) = mpsc::channel();
-    let runtime = builder()
+    let runtime = Builder::new()
         .threads(1)
         .placement(placement)
         .start(move |_cx| Reply(tx.clone()))
@@ -112,7 +111,7 @@ mod linux {
         // must have finished before then.
         let (seen_tx, seen_rx) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
-        let runtime = builder()
+        let runtime = Builder::new()
             .placement(Placement::Cpus(cpus.clone()))
             .start(move |cx| {
                 let list = allowed_list("/proc/thread-self/status");
@@ -154,7 +153,7 @@ mod linux {
         .exists();
         let (seen_tx, seen_rx) = mpsc::channel();
         let (tx, _rx) = mpsc::channel();
-        let mut builder = builder().placement(Placement::Auto(numa));
+        let mut builder = Builder::new().placement(Placement::Auto(numa));
         if let Some(threads) = threads {
             builder = builder.threads(threads);
         }
@@ -213,7 +212,7 @@ mod linux {
     #[test]
     fn auto_rejects_more_threads_than_allowed_cpus() {
         let allowed = parse_list(&allowed_list("/proc/self/status"));
-        let builder = builder()
+        let builder = Builder::new()
             .threads(allowed.len() + 1)
             .placement(Placement::Auto(Numa::Interleave));
         let error = start(builder).unwrap_err();
@@ -231,7 +230,7 @@ fn pinned_affinity(placement: Placement) -> (Vec<Option<usize>>, (bool, u16, usi
 
     let (seen_tx, seen_rx) = mpsc::channel();
     let (tx, _rx) = mpsc::channel();
-    let runtime = builder()
+    let runtime = Builder::new()
         .threads(1)
         .placement(placement)
         .start(move |_cx| {
@@ -290,7 +289,7 @@ fn pinning_is_not_supported_on_macos() {
 fn auto_runs_unpinned_on_macos() {
     assert_runs_unpinned(Placement::Auto(Numa::Fill));
     // It starts without setting the thread count, and no thread is pinned.
-    let runtime = start(builder().placement(Placement::Auto(Numa::Interleave))).unwrap();
+    let runtime = start(Builder::new().placement(Placement::Auto(Numa::Interleave))).unwrap();
     assert!(runtime.cpus().iter().all(Option::is_none));
     runtime.stop();
     runtime.join().unwrap();

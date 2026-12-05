@@ -2,25 +2,14 @@
 //! and the target server. TLS uses `corgio::tls`.
 //!
 //! ```sh
-//! redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats]
+//! redis_relay -pair LISTEN=TARGET [-pair ...] -threads N [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats]
 //!             [-tls-cert FILE -tls-key FILE] [-backend-tls -backend-ca FILE [-backend-name NAME]]
-//!             [-cpus LIST | -auto fill|interleave] [-balance fewest] [-io auto|uring|poll]
+//!             [-cpus LIST | -auto fill|interleave] [-balance fewest]
 //!             [-buffer-size BYTES] [-buffer-memory BYTES]
 //! ```
 //!
 //! `-buffer-size` and `-buffer-memory` are the settings of the same name on `corgio::Builder` (the size of one
 //! buffer, and the buffer memory per thread). If not given, the runtime's defaults apply.
-//!
-//! `-io` is the runtime's path (`corgio::Io`). The default `auto` is the io_uring path when built with the
-//! `uring` feature and io_uring is usable on Linux, and the poll path otherwise. `uring` forces the io_uring path
-//! and does not start if it is unusable. The chosen path is printed in `io=` on the startup line. Both paths are
-//! measured with the same binary.
-//!
-//! Each `-pair` (one target) is one group per thread. Both sockets of a connection are put into the group of the
-//! `-pair` the connection came in on before their receives are armed. So when one thread handles connections to
-//! several targets, the bytes received are split in proportion to the shares given with `@SHARE` (1~`MAX_SHARE`,
-//! `DEFAULT_SHARE` if not given) ("Groups and shares" in `corgio::Context`). With one target, the only group
-//! with receives armed is that `-pair`'s group, so it runs on the path that does not split by share.
 //!
 //! A connection consists of two sockets (the client side and the target side) and two directions. The direction
 //! of side `s` receives from `socks[s]` and sends to `socks[1 - s]`. Once connected to the target, continuous
@@ -68,7 +57,7 @@ use corgio::tls::rustls::pki_types::pem::PemObject;
 use corgio::tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use corgio::tls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use corgio::tls::{Progress, StartError, TlsStream};
-use corgio::{Balance, Builder, Group, Io, Numa, Placement, TimerId, DEFAULT_SHARE, MAX_SHARE};
+use corgio::{Balance, Builder, Numa, Placement, TimerId};
 use corgio::{Buf, Completion, Context, Handler, Sock};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
@@ -117,9 +106,9 @@ struct Counters {
     // Per `-pair`, the time this thread spent running that `-pair`'s connections (nanoseconds). Measured only with
     // `-stats`.
     pair_nanos: Box<[AtomicU64]>,
-    // Per `-pair`, the last value of this thread's receive buffer stats for that group (`Context::buffer_stats`):
-    // held count, limit, and number of deferred receives. Recorded only with `-stats`.
-    pair_buffers: Box<[[AtomicU64; 3]]>,
+    // The last value of this thread's receive buffer stats (`Context::buffer_stats`): held count, limit, and number
+    // of deferred receives. Recorded only with `-stats`.
+    buffers: [AtomicU64; 3],
 }
 
 impl Counters {
@@ -128,7 +117,7 @@ impl Counters {
             conns: AtomicUsize::new(0),
             forwards: AtomicU64::new(0),
             pair_nanos: (0..pairs).map(|_| AtomicU64::new(0)).collect(),
-            pair_buffers: (0..pairs).map(|_| Default::default()).collect(),
+            buffers: Default::default(),
         }
     }
 }
@@ -189,8 +178,6 @@ struct Slot {
 // The target of one listening socket.
 struct Target {
     addr: SocketAddr,
-    // The share this target's group has on each thread.
-    share: u32,
     // The config used to connect to the target over TLS, and the name to verify in the target's certificate. If
     // absent, the connection is plaintext.
     tls: Option<(Arc<ClientConfig>, ServerName<'static>)>,
@@ -202,8 +189,6 @@ struct Relay {
     targets: Arc<[Target]>,
     // The config used to terminate the client's TLS. If absent, the client side is plaintext.
     client_tls: Option<Arc<ServerConfig>>,
-    // This thread's groups by listening socket number.
-    groups: Vec<Group>,
     counters: Arc<[Counters]>,
     slots: Vec<Slot>,
     // Free slots.
@@ -243,14 +228,8 @@ impl Relay {
         });
         let generation = self.slots[slot].generation;
         let target = self.targets[listener].addr;
-        let group = self.groups[listener];
-        // Receives are armed after connecting to the target. Before that, both sockets are put into the group.
-        cx.set_group(client, group)
-            .expect("a new socket moves before any receive");
+        // A connect that failed on the spot has a dead number, and the failure arrives separately as `Done(Err)`.
         let backend = cx.connect(target, token(slot, generation, CONNECT, BACKEND));
-        // A connect that failed on the spot has a dead number, so this is `NotFound`, and the failure arrives
-        // separately as `Done(Err)`.
-        let _ = cx.set_group(backend, group);
         let timer = cx.set_timer_after(self.connect_timeout, slot);
         self.slots[slot].conn = Some(Conn {
             pair: listener,
@@ -635,6 +614,8 @@ impl Relay {
                     conn.broken = true;
                 }
             }
+            // A variant this handler never requests.
+            _ => {}
         }
     }
 
@@ -884,13 +865,10 @@ impl Handler for Relay {
     fn after_completions(&mut self, cx: &mut Context<'_, ()>) {
         if self.stats {
             let counters = &self.counters[cx.thread()];
-            for (pair, &group) in self.groups.iter().enumerate() {
-                if let Ok(stats) = cx.buffer_stats(group) {
-                    let values = [stats.held as u64, stats.limit as u64, stats.deferred];
-                    for (slot, value) in counters.pair_buffers[pair].iter().zip(values) {
-                        slot.store(value, Relaxed);
-                    }
-                }
+            let stats = cx.buffer_stats();
+            let values = [stats.held as u64, stats.limit as u64, stats.deferred];
+            for (slot, value) in counters.buffers.iter().zip(values) {
+                slot.store(value, Relaxed);
             }
         }
         while cx.free_buffers() > 0 {
@@ -948,9 +926,8 @@ impl Handler for Relay {
 }
 
 // Every second, prints the thread count, the connection count per thread, the number of forwards in that second,
-// and the time spent per `-pair`. These are values the handler measured on its own calls. It also prints, per
-// `-pair`, that group's receive buffer stats summed over all threads (held count, limit, number of deferred
-// receives).
+// and the time spent per `-pair`. These are values the handler measured on its own calls. It also prints the
+// receive buffer stats summed over all threads (held count, limit, number of deferred receives).
 fn stats(counters: &[Counters]) -> ! {
     let pairs = counters[0].pair_nanos.len();
     loop {
@@ -977,32 +954,26 @@ fn stats(counters: &[Counters]) -> ! {
             .iter()
             .map(|&nanos| format!("{:.1}", nanos as f64 * 100.0 / total))
             .collect();
-        let buffers: Vec<String> = (0..pairs)
-            .map(|pair| {
-                let [held, limit, deferred] = [0, 1, 2].map(|at| {
-                    counters
-                        .iter()
-                        .map(|c| c.pair_buffers[pair][at].load(Relaxed))
-                        .sum::<u64>()
-                });
-                format!("{held}/{limit}/{deferred}")
-            })
-            .collect();
+        let [held, limit, deferred] = [0, 1, 2].map(|at| {
+            counters
+                .iter()
+                .map(|c| c.buffers[at].load(Relaxed))
+                .sum::<u64>()
+        });
         eprintln!(
-            "stats threads={} conns={} forwards={} handler_ms={} handler_pct={} buffers={}",
+            "stats threads={} conns={} forwards={} handler_ms={} handler_pct={} buffers={held}/{limit}/{deferred}",
             counters.len(),
             conns.join(","),
             forwards,
             millis.join(","),
             percent.join(","),
-            buffers.join(",")
         );
     }
 }
 
 struct Args {
-    // (listen address, target address, share)
-    pairs: Vec<(String, String, u32)>,
+    // (listen address, target address)
+    pairs: Vec<(String, String)>,
     threads: usize,
     connect_timeout: Duration,
     idle_timeout: Option<Duration>,
@@ -1014,7 +985,6 @@ struct Args {
     backend_tls: Option<(String, Option<String>)>,
     placement: Placement,
     balance: Balance,
-    io: Io,
     // `Builder::buffer_size`, `Builder::buffer_memory`. If absent, the runtime's defaults apply.
     buffer_size: Option<usize>,
     buffer_memory: Option<usize>,
@@ -1022,41 +992,31 @@ struct Args {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: redis_relay -pair LISTEN=TARGET[@SHARE] [-pair ...] -threads N \
+        "usage: redis_relay -pair LISTEN=TARGET [-pair ...] -threads N \
          [-connect-timeout-ms MS] [-idle-timeout-s S] [-stats] \
          [-tls-cert FILE -tls-key FILE] [-backend-tls -backend-ca FILE [-backend-name NAME]] \
-         [-cpus LIST | -auto fill|interleave] [-balance fewest] [-io auto|uring|poll] \
+         [-cpus LIST | -auto fill|interleave] [-balance fewest] \
          [-buffer-size BYTES] [-buffer-memory BYTES]\n\
-         SHARE: share of the pair's group on every thread, 1..={MAX_SHARE} (default {DEFAULT_SHARE})\n\
          -stats: every second, per -pair in the order given, handler_ms = time the handler spent on \
          that pair's connections summed over all threads, handler_pct = its part of the total, \
-         buffers = held/limit/deferred receive buffers of the pair's group summed over all threads\n\
+         buffers = held/limit/deferred receive buffers summed over all threads\n\
          -cpus: comma-separated CPU numbers (e.g. 0,1,2,3); thread i is pinned to the i-th CPU\n\
          -auto: pin threads on CPUs chosen from the machine topology, NUMA nodes filled one by one \
          (fill) or taken in turn (interleave)\n\
          -balance fewest: hand each accepted connection to the thread with the fewest sockets \
-         (default: threads in turn; the io_uring path ignores it)\n\
-         -io: the runtime's I/O path; auto (default) takes io_uring when built with the uring feature \
-         on Linux and available, else poll; uring fails to start without io_uring\n\
+         (default: threads in turn)\n\
          -buffer-size: bytes of one buffer, a power of two (default: the runtime's)\n\
          -buffer-memory: bytes of buffer memory per thread (default: the runtime's)"
     );
     std::process::exit(2)
 }
 
-// Reads the `-pair` value `LISTEN=TARGET[@SHARE]` as (listen address, target address, share). The share must be
-// in the range the library accepts, and if not given it equals the default group's initial share. `None` if the
-// value does not match.
-fn pair_arg(value: &str) -> Option<(String, String, u32)> {
-    let (pair, share) = match value.rsplit_once('@') {
-        Some((pair, share)) => (pair, share.parse().ok()),
-        None => (value, Some(DEFAULT_SHARE)),
-    };
-    match (pair.split_once('='), share) {
-        (Some((listen, target)), Some(share))
-            if !listen.is_empty() && !target.is_empty() && (1..=MAX_SHARE).contains(&share) =>
-        {
-            Some((listen.to_string(), target.to_string(), share))
+// Reads the `-pair` value `LISTEN=TARGET` as (listen address, target address). `None` if the value does not
+// match.
+fn pair_arg(value: &str) -> Option<(String, String)> {
+    match value.split_once('=') {
+        Some((listen, target)) if !listen.is_empty() && !target.is_empty() => {
+            Some((listen.to_string(), target.to_string()))
         }
         _ => None,
     }
@@ -1093,7 +1053,6 @@ fn parse() -> Args {
     let (mut backend_tls, mut backend_ca, mut backend_name) = (false, None, None);
     let mut placement = Placement::Unpinned;
     let mut balance = Balance::RoundRobin;
-    let mut io = Io::Auto;
     let (mut buffer_size, mut buffer_memory) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1118,14 +1077,6 @@ fn parse() -> Args {
                 Some("fewest") => balance = Balance::FewestSources,
                 _ => usage(),
             },
-            "-io" => {
-                io = match args.next().as_deref() {
-                    Some("auto") => Io::Auto,
-                    Some("uring") => Io::Uring,
-                    Some("poll") => Io::Poll,
-                    _ => usage(),
-                }
-            }
             "-buffer-size" => buffer_size = Some(number(args.next()) as usize),
             "-buffer-memory" => buffer_memory = Some(number(args.next()) as usize),
             _ => usage(),
@@ -1155,7 +1106,6 @@ fn parse() -> Args {
             backend_tls,
             placement,
             balance,
-            io,
             buffer_size,
             buffer_memory,
         },
@@ -1240,9 +1190,8 @@ fn backend_name(target: &str, name: Option<&str>) -> io::Result<ServerName<'stat
     ServerName::try_from(host.to_string()).map_err(|e| invalid(host, e))
 }
 
-// Creates the proxy of one thread. For each target (`-pair`), creates a group with its share on this thread.
+// Creates the proxy of one thread.
 fn relay(
-    cx: &mut Context<'_, ()>,
     targets: &Arc<[Target]>,
     client_tls: &Option<Arc<ServerConfig>>,
     counters: &Arc<[Counters]>,
@@ -1251,11 +1200,6 @@ fn relay(
     stats: bool,
 ) -> Relay {
     Relay {
-        // The share's range was checked when the arguments were read.
-        groups: targets
-            .iter()
-            .map(|target| cx.create_group(target.share).expect("share in range"))
-            .collect(),
         targets: Arc::clone(targets),
         client_tls: client_tls.clone(),
         counters: Arc::clone(counters),
@@ -1281,8 +1225,7 @@ fn main() -> io::Result<()> {
     let mut builder = Builder::new()
         .threads(args.threads)
         .placement(args.placement.clone())
-        .balance(args.balance)
-        .io(args.io);
+        .balance(args.balance);
     if let Some(bytes) = args.buffer_size {
         builder = builder.buffer_size(bytes);
     }
@@ -1290,15 +1233,14 @@ fn main() -> io::Result<()> {
         builder = builder.buffer_memory(bytes);
     }
     let mut targets = Vec::with_capacity(args.pairs.len());
-    for (listen, target, share) in &args.pairs {
+    for (listen, target) in &args.pairs {
         builder = builder.listen(resolve(listen)?);
         let tls = match &backend_tls {
             Some((config, name)) => Some((Arc::clone(config), backend_name(target, *name)?)),
             None => None,
         };
         let addr = resolve(target)?;
-        let share = *share;
-        targets.push(Target { addr, share, tls });
+        targets.push(Target { addr, tls });
     }
     let targets: Arc<[Target]> = targets.into();
     let counters: Arc<[Counters]> = (0..args.threads)
@@ -1308,9 +1250,8 @@ fn main() -> io::Result<()> {
         let (targets, counters) = (Arc::clone(&targets), Arc::clone(&counters));
         let (connect_timeout, idle_timeout, stats) =
             (args.connect_timeout, args.idle_timeout, args.stats);
-        builder.start(move |cx| {
+        builder.start(move |_cx| {
             relay(
-                cx,
                 &targets,
                 &client_tls,
                 &counters,
@@ -1322,17 +1263,15 @@ fn main() -> io::Result<()> {
     };
     for (addr, target) in runtime.local_addrs().iter().zip(targets.iter()) {
         eprintln!(
-            "redis_relay threads={} listen={addr} target={} share={} \
-             connect_timeout={:?} idle_timeout={:?} client_tls={} backend_tls={} io={:?} cpus={} \
+            "redis_relay threads={} listen={addr} target={} \
+             connect_timeout={:?} idle_timeout={:?} client_tls={} backend_tls={} cpus={} \
              balance={:?} buffer_size={} buffer_memory={}",
             args.threads,
             target.addr,
-            target.share,
             args.connect_timeout,
             args.idle_timeout,
             args.tls.is_some(),
             target.tls.is_some(),
-            runtime.io(),
             pinned(runtime.cpus()),
             args.balance,
             bytes_or_default(args.buffer_size),
@@ -1367,18 +1306,14 @@ mod tests {
     }
 
     fn start_on(target: SocketAddr, threads: usize) -> corgio::Runtime<()> {
-        start_pairs(&[(target, DEFAULT_SHARE)], threads)
+        start_pairs(&[target], threads)
     }
 
-    // Starts with (target, share) per `-pair`. The same as what main builds, with `-stats` off.
-    fn start_pairs(pairs: &[(SocketAddr, u32)], threads: usize) -> corgio::Runtime<()> {
+    // Starts with one target per `-pair`. The same as what main builds, with `-stats` off.
+    fn start_pairs(pairs: &[SocketAddr], threads: usize) -> corgio::Runtime<()> {
         let targets: Vec<Target> = pairs
             .iter()
-            .map(|&(addr, share)| Target {
-                addr,
-                share,
-                tls: None,
-            })
+            .map(|&addr| Target { addr, tls: None })
             .collect();
         start_targets(targets, None, threads)
     }
@@ -1392,29 +1327,13 @@ mod tests {
         let targets: Arc<[Target]> = targets.into();
         let counters: Arc<[Counters]> =
             (0..threads).map(|_| Counters::new(targets.len())).collect();
-        // The path is chosen with `CORGIO_TEST_IO` (`poll`, `uring`, `auto`; `auto` if unset) (the same as
-        // `builder` in the corgio tests).
-        let io = match std::env::var("CORGIO_TEST_IO").as_deref() {
-            Err(_) | Ok("auto") => Io::Auto,
-            Ok("poll") => Io::Poll,
-            Ok("uring") => Io::Uring,
-            Ok(other) => panic!("CORGIO_TEST_IO must be poll, uring or auto, not {other:?}"),
-        };
-        let mut builder = Builder::new().threads(threads).io(io);
+        let mut builder = Builder::new().threads(threads);
         for _ in targets.iter() {
             builder = builder.listen("127.0.0.1:0".parse().unwrap());
         }
-        let runtime = builder
-            .start(move |cx| relay(cx, &targets, &client_tls, &counters, TIMEOUT, None, false))
-            .unwrap();
-        // Checks that it runs on the path the test requires (the same as `check_io` in the corgio tests).
-        if std::env::var("CORGIO_TEST_REQUIRE_URING").as_deref() == Ok("1") {
-            assert_eq!(runtime.io(), Io::Uring, "CORGIO_TEST_REQUIRE_URING=1");
-        }
-        if io == Io::Poll {
-            assert_eq!(runtime.io(), Io::Poll, "CORGIO_TEST_IO=poll");
-        }
-        runtime
+        builder
+            .start(move |_cx| relay(&targets, &client_tls, &counters, TIMEOUT, None, false))
+            .unwrap()
     }
 
     fn value(len: usize) -> Vec<u8> {
@@ -1689,11 +1608,7 @@ mod tests {
                 backend_name(&addr.to_string(), Some("localhost")).unwrap(),
             )
         });
-        let target = Target {
-            addr,
-            share: DEFAULT_SHARE,
-            tls,
-        };
+        let target = Target { addr, tls };
         let accepting =
             client_tls.then(|| server_config(&path(&pem.cert), &path(&pem.key)).unwrap());
         let runtime = start_targets(vec![target], accepting, 2);
@@ -1916,27 +1831,12 @@ mod tests {
         runtime.join().unwrap();
     }
 
-    // `@SHARE` in a `-pair` value: `DEFAULT_SHARE` if absent, and only 1~`MAX_SHARE` is accepted.
+    // A `-pair` value needs a listen address and a target.
     #[test]
-    fn a_pair_takes_an_optional_share_in_range() {
-        let pair = |listen: &str, target: &str, share| {
-            Some((listen.to_string(), target.to_string(), share))
-        };
-        assert_eq!(pair_arg("a:1=b:2"), pair("a:1", "b:2", DEFAULT_SHARE));
-        assert_eq!(pair_arg("a:1=b:2@300"), pair("a:1", "b:2", 300));
-        assert_eq!(
-            pair_arg(&format!("a:1=b:2@{MAX_SHARE}")),
-            pair("a:1", "b:2", MAX_SHARE)
-        );
-        for refused in [
-            "a:1=b:2@0",
-            &format!("a:1=b:2@{}", MAX_SHARE + 1),
-            "a:1=b:2@x",
-            "a:1=b:2@",
-            "a:1=",
-            "=b:2@100",
-            "a:1",
-        ] {
+    fn a_pair_needs_a_listen_and_a_target() {
+        let pair = |listen: &str, target: &str| Some((listen.to_string(), target.to_string()));
+        assert_eq!(pair_arg("a:1=b:2"), pair("a:1", "b:2"));
+        for refused in ["a:1=", "=b:2", "a:1"] {
             assert_eq!(pair_arg(refused), None, "{refused}");
         }
     }
@@ -1960,15 +1860,14 @@ mod tests {
         addr
     }
 
-    // Puts two `-pair`s with different shares on one thread, and connections to both targets move bytes at the
-    // same time. Even when receives are armed in both groups and it runs on the path that splits by share, each
-    // connection reaches its own `-pair`'s target and not one byte is lost.
+    // Puts two `-pair`s on one thread, and connections to both targets move bytes at the same time. Each connection
+    // reaches its own `-pair`'s target and not one byte is lost.
     // There is one connection per `-pair`. This process uses four fds per connection, and the test above, running
     // at the same time, uses close to macOS's default fd limit (256).
     #[test]
-    fn two_pairs_with_shares_reach_their_own_targets_and_keep_every_byte() {
+    fn two_pairs_reach_their_own_targets_and_keep_every_byte() {
         const LEN: usize = 8 * 1024 * 1024;
-        let pairs = [(tagged_backend(b'a'), 100), (tagged_backend(b'b'), 300)];
+        let pairs = [tagged_backend(b'a'), tagged_backend(b'b')];
         let runtime = start_pairs(&pairs, 1);
         let clients: Vec<_> = runtime
             .local_addrs()

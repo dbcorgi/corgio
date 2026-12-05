@@ -1,9 +1,9 @@
-//! The buffer pool of the poll path: the memory of `Sizes::count` buffers and a stack of free buffers (the buffer
-//! returned last is reused first).
+//! The buffer pool: the memory of `Sizes::count` buffers and a stack of free buffers (the buffer returned last is
+//! reused first).
 //!
-//! The memory differs by OS. On Linux and macOS it is `mem::BufMem`, the same as on the io_uring path (one
-//! anonymous mmap; real memory is attached on use). On Windows it is a `Box<[u8]>` per buffer, created when the
-//! buffer is first taken. Either way, a thread that holds few buffers at a time uses only that much memory.
+//! The memory differs by OS. On Linux and macOS it is `mem::BufMem` (one anonymous mmap; real memory is attached
+//! on use). On Windows it is a `Box<[u8]>` per buffer, created when the buffer is first taken. Either way, a
+//! thread that holds few buffers at a time uses only that much memory.
 //!
 //! The stack of free buffers is [`FreeBufs`], which releases unused memory. When releasing, Linux and macOS
 //! release that buffer's range with `BufMem::release` (taking a buffer without memory again calls
@@ -12,7 +12,8 @@
 //! It panics only when the same buffer is borrowed overlappingly ("Borrowing" in `Buffers`). Two different
 //! buffers can be borrowed together.
 
-use crate::buf::{Buf, BufState, GroupBufs, Sizes};
+use crate::buf::{Buf, BufState, RecvBufs, Sizes};
+use crate::engine::BufferStore;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::mem::{self, BufMem};
 use crate::release::FreeBufs;
@@ -34,8 +35,8 @@ struct Inner {
     state: BufState,
     // Free buffers. Taken from the end and put at the end.
     free: FreeBufs,
-    // The per-group accounting of receive buffers.
-    groups: GroupBufs,
+    // The accounting of receive buffers.
+    recv_bufs: RecvBufs,
 }
 
 impl Pool {
@@ -55,45 +56,15 @@ impl Pool {
             inner: RefCell::new(Inner {
                 state: BufState::new(sizes.count),
                 free: FreeBufs::new(sizes, releases),
-                groups: GroupBufs::new(sizes.count),
+                recv_bufs: RecvBufs::new(sizes.count),
             }),
         })
     }
 
-    pub(crate) fn sizes(&self) -> Sizes {
-        self.sizes
-    }
-
-    /// The per-group accounting of receive buffers. Records the buffers handed out by receives (`received`),
-    /// reports how many are held, and counts deferred receives.
-    pub(crate) fn groups(&self) -> RefMut<'_, GroupBufs> {
-        RefMut::map(self.inner.borrow_mut(), |inner| &mut inner.groups)
-    }
-
-    /// Takes one remaining buffer. `None` if there is none.
-    pub(crate) fn take(&self) -> Option<u16> {
-        let (bid, cold) = {
-            let mut inner = self.inner.borrow_mut();
-            let (bid, cold) = inner.free.pop()?;
-            inner.state.take(bid);
-            (bid, cold)
-        };
-        self.attach(bid, cold);
-        Some(bid)
-    }
-
-    /// Returns a buffer to the free stack. If it was handed out by a receive, lowers its group's held count.
-    pub(crate) fn give(&self, bid: u16) {
-        // As on the io_uring path, returning a buffer while holding a borrow panics on the spot.
-        assert!(self.unborrowed(bid), "buffer {bid} released while borrowed");
-        let mut inner = self.inner.borrow_mut();
-        inner.state.give(bid);
-        inner.groups.released(bid);
-        inner.free.push(bid);
-    }
-
-    pub(crate) fn free(&self) -> usize {
-        self.inner.borrow().free.len()
+    /// The accounting of receive buffers. Records the buffers handed out by receives (`received`), reports how
+    /// many are held, and counts deferred receives.
+    pub(crate) fn recv_bufs(&self) -> RefMut<'_, RecvBufs> {
+        RefMut::map(self.inner.borrow_mut(), |inner| &mut inner.recv_bufs)
     }
 
     /// The earliest time the loop must read the clock and call [`release_due`](Pool::release_due). `None` if the
@@ -124,14 +95,44 @@ impl Pool {
     pub(crate) fn end_send(&self, bid: u16) {
         self.inner.borrow_mut().state.end_send(bid);
     }
+}
 
-    pub(crate) fn bytes(&self, buf: &Buf) -> Ref<'_, [u8]> {
+impl BufferStore for Pool {
+    fn sizes(&self) -> Sizes {
+        self.sizes
+    }
+
+    fn take(&self) -> Option<u16> {
+        let (bid, cold) = {
+            let mut inner = self.inner.borrow_mut();
+            let (bid, cold) = inner.free.pop()?;
+            inner.state.take(bid);
+            (bid, cold)
+        };
+        self.attach(bid, cold);
+        Some(bid)
+    }
+
+    fn give(&self, bid: u16) {
+        // Returning a buffer while holding a borrow panics on the spot.
+        assert!(self.unborrowed(bid), "buffer {bid} released while borrowed");
+        let mut inner = self.inner.borrow_mut();
+        inner.state.give(bid);
+        inner.recv_bufs.released(bid);
+        inner.free.push(bid);
+    }
+
+    fn free(&self) -> usize {
+        self.inner.borrow().free.len()
+    }
+
+    fn bytes(&self, buf: &Buf) -> Ref<'_, [u8]> {
         self.inner.borrow().state.check(buf.bid);
         let (start, end) = (buf.start as usize, buf.end as usize);
         Ref::map(self.whole(buf.bid), |bytes| &bytes[start..end])
     }
 
-    pub(crate) fn spare(&self, buf: &mut Buf) -> RefMut<'_, [u8]> {
+    fn spare(&self, buf: &mut Buf) -> RefMut<'_, [u8]> {
         self.inner.borrow().state.check(buf.bid);
         let (end, cap) = (buf.end as usize, buf.cap());
         RefMut::map(self.whole_mut(buf.bid), |bytes| &mut bytes[end..cap])
@@ -161,12 +162,12 @@ impl Pool {
 
     /// Borrows one whole buffer to read it. The runtime uses this when sending.
     pub(crate) fn whole(&self, bid: u16) -> Ref<'_, [u8]> {
-        self.mem.get(bid, 0, self.sizes.buffer)
+        self.mem.get(bid)
     }
 
     /// Borrows one whole buffer to write it. The runtime uses this when reading in.
     pub(crate) fn whole_mut(&self, bid: u16) -> RefMut<'_, [u8]> {
-        self.mem.get_mut(bid, 0, self.sizes.buffer)
+        self.mem.get_mut(bid)
     }
 
     /// The bytes of buffer memory with real memory attached (Linux test builds).

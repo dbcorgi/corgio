@@ -13,7 +13,7 @@ use corgio::tls::rustls::{
 };
 use corgio::tls::{Progress, StartError, TlsStream};
 use corgio::{Buf, Completion, Context, Handler, Sock};
-use corgio::{Builder, Io, Runtime};
+use corgio::{Builder, Runtime};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
 use socket2::{Domain, SockRef, Socket, Type};
 use std::collections::HashMap;
@@ -26,29 +26,6 @@ use std::time::{Duration, Instant};
 
 /// The time limit that makes a test fail instead of hanging when the peer does not answer.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
-
-/// A [`Builder`] set to the path the test chose. The path is chosen with `CORGIO_TEST_IO` (`poll`, `uring`,
-/// `auto`; `auto` if unset). The same as the function of the same name in `tests/runtime/common`.
-pub fn builder() -> Builder {
-    let io = match std::env::var("CORGIO_TEST_IO").as_deref() {
-        Err(_) | Ok("auto") => Io::Auto,
-        Ok("poll") => Io::Poll,
-        Ok("uring") => Io::Uring,
-        Ok(other) => panic!("CORGIO_TEST_IO must be poll, uring or auto, not {other:?}"),
-    };
-    Builder::new().io(io)
-}
-
-/// Asserts that the runtime runs on the path the test requires (the io_uring path with
-/// `CORGIO_TEST_REQUIRE_URING=1`, the poll path with `CORGIO_TEST_IO=poll`).
-pub fn check_io<M>(runtime: &Runtime<M>) {
-    if std::env::var("CORGIO_TEST_REQUIRE_URING").as_deref() == Ok("1") {
-        assert_eq!(runtime.io(), Io::Uring, "CORGIO_TEST_REQUIRE_URING=1");
-    }
-    if std::env::var("CORGIO_TEST_IO").as_deref() == Ok("poll") {
-        assert_eq!(runtime.io(), Io::Poll, "CORGIO_TEST_IO=poll");
-    }
-}
 
 /// The receive buffer size of the blocking peer's socket. It must be kept small so that, even over loopback, the
 /// runtime's send finishes having sent less.
@@ -256,6 +233,7 @@ impl Conn {
                 self.apply(cx, progress);
             }
             Completion::Done(result) => self.done = Some(tls.on_done(cx, result)),
+            other => panic!("unexpected completion: {other:?}"),
         }
     }
 
@@ -481,18 +459,7 @@ pub struct Server(Option<Runtime<Job>>);
 impl Server {
     /// Starts a runtime that handles accepted connections according to `server`.
     pub fn start(server: Option<(Arc<ServerConfig>, Policy)>) -> Server {
-        let started = Server::launch(builder(), server);
-        check_io(started.runtime());
-        started
-    }
-
-    /// Starts on the poll path. Used by poll-only tests that rely on what differs by path.
-    pub fn start_poll(server: Option<(Arc<ServerConfig>, Policy)>) -> Server {
-        Server::launch(Builder::new().io(Io::Poll), server)
-    }
-
-    fn launch(builder: Builder, server: Option<(Arc<ServerConfig>, Policy)>) -> Server {
-        let runtime = builder
+        let runtime = Builder::new()
             .threads(1)
             .listen("127.0.0.1:0".parse().unwrap())
             .start(move |_cx| Host {

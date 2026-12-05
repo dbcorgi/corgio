@@ -4,10 +4,10 @@ version = "0.1.0"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
-description = "Thread-per-core event-loop runtime on mio or io_uring: every thread owns its poller and its connections, with optional TLS streams"
+description = "Thread-per-core event-loop runtime on mio: every thread owns its poller and its connections, with optional TLS streams"
 repository = "https://github.com/dbcorgi/corgio"
 readme = "../README.md"
-keywords = ["event-loop", "thread-per-core", "io_uring", "runtime", "tls"]
+keywords = ["event-loop", "thread-per-core", "runtime", "tls"]
 categories = ["asynchronous", "network-programming", "cryptography"]
 
 # No features are on by default. Using only the core needs no C compiler.
@@ -22,9 +22,6 @@ ring = ["tls", "rustls/ring"]
 # TLS 1.2 and logging of rustls. They do not turn on the tls module, and add to rustls only when it is on.
 tls12 = ["rustls?/tls12"]
 logging = ["rustls?/logging"]
-# The io_uring path (Linux 6.1 or later). Turns on the two Linux-only dependencies below. On other OSes it pulls
-# in nothing and the build is the same as one with only the poll path.
-uring = ["dep:io-uring", "dep:socket2"]
 
 [dependencies]
 mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net"] }
@@ -36,11 +33,6 @@ rustls = { version = "0.23.46", default-features = false, features = ["std"], op
 # for ERROR_INSUFFICIENT_BUFFER.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
-# The io_uring path of the uring feature. io-uring handles the ring and requests, and socket2 handles creating
-# SO_REUSEPORT listening sockets and connect sockets. socket2 is the same version as the dev-dependency below,
-# so it is not a new crate in the lock file.
-io-uring = { version = "0.7.17", optional = true }
-socket2 = { version = "0.6", features = ["all"], optional = true }
 
 # Buffer memory on macOS (src/mem.rs: mmap, madvise). The same version as on Linux and already used by mio, so
 # it is not a new crate.
@@ -55,19 +47,19 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_
 # Dev-dependencies cannot be chosen by feature, so `cargo test` without features builds this too (it needs a C
 # compiler).
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
-# The tls tests shrink socket buffers to create cases where writes block, and the tests in src/poll/run.rs and
-# tests/runtime/recv.rs set linger to 0 to cause a peer reset.
+# The tls tests shrink socket buffers to create cases where writes block, and tests/runtime/recv.rs and
+# tests/tls/ending.rs set linger to 0 to cause a peer reset.
 socket2 = "0.6"
 
 [target.'cfg(unix)'.dev-dependencies]
-# Used by the tests in src/listen.rs and src/sock.rs to compare hand-written errno values, by
+# Used by the tests in src/poll/listen.rs and src/sock.rs to compare hand-written errno values, by
 # tests/accept_retry.rs to lower the file descriptor limit, by tests/signal.rs to send signals to threads, and by
 # tests/runtime and tests/tls to compare the error numbers for cancellation (ECANCELED) and buffer shortage
 # (ENOBUFS).
 libc = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]
-# Used by the tests in src/listen.rs and src/sock.rs to compare hand-written error numbers, by
+# Used by the tests in src/poll/listen.rs and src/sock.rs to compare hand-written error numbers, by
 # tests/runtime/placement.rs to check threads' CPU pinning with GetThreadGroupAffinity, and by tests/runtime and
 # tests/tls to compare the error numbers for cancellation and buffer shortage. The same version mio uses.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_SystemInformation", "Win32_System_Threading"] }

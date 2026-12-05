@@ -150,6 +150,8 @@
 //!             Completion::Recv(result, _) => conn.tls.on_recv(cx, result),
 //!             Completion::Sent(result) => Ok(conn.tls.on_sent(cx, result)),
 //!             Completion::Done(result) => conn.tls.on_done(cx, result).map(|()| Progress::default()),
+//!             // A variant this handler never requests.
+//!             _ => return,
 //!         };
 //!         self.step(cx, token, progress);
 //!     }

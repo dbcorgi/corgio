@@ -2,7 +2,9 @@
 //! made while reading, and plaintext left after splitting the stream.
 //! Moved from the old readiness-based TLS tests (`interest`, `midstream`).
 
-use crate::common::{client, finish_handshake, server_name, versions, NAME};
+use crate::common::{client, finish_handshake, versions};
+#[cfg(feature = "tls12")]
+use crate::common::{server_name, NAME};
 use crate::peer::{finish_handshake_in_one_write, Certs, Mode, PeerRuntime};
 use std::io::{ErrorKind, Read, Write};
 

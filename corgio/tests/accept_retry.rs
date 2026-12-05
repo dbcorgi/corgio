@@ -14,11 +14,11 @@
 
 // Unix only. Windows has no socket handle limit a process can lower for itself, so a test cannot create a
 // situation where accepting fails for lack of resources. The pause-and-retry path (the retry timer) is
-// OS-independent code, so this test on Linux and macOS covers it, and the tests in `src/listen.rs` check which
-// errors lead to a pause on Windows.
+// OS-independent code, so this test on Linux and macOS covers it, and the tests in `src/poll/listen.rs` check
+// which errors lead to a pause on Windows.
 #![cfg(unix)]
 
-use corgio::{Buf, Builder, Completion, Context, Handler, Io, Sock};
+use corgio::{Buf, Builder, Completion, Context, Handler, Sock};
 use std::fs::File;
 use std::io::{self, ErrorKind, Read};
 use std::net::{SocketAddr, TcpStream};
@@ -131,11 +131,7 @@ fn outcome(mut client: TcpStream) -> Outcome {
 fn accepting_resumes_after_running_out_of_file_descriptors() {
     let (errors, error_reports) = mpsc::channel();
     let (replies, reply_reports) = mpsc::channel();
-    // Poll only: io_uring's accept reads the file descriptor limit (RLIMIT_NOFILE) when the request is armed
-    // (`accept->nofile` in the kernel's `io_accept_prep`). In this test, which lowers the limit after the runtime
-    // arms the multishot accept, accepting keeps working with the old limit, so EMFILE does not occur.
     let runtime = Builder::new()
-        .io(Io::Poll)
         .threads(1)
         .listen("127.0.0.1:0".parse().unwrap())
         .start(move |_cx| Greeter {
