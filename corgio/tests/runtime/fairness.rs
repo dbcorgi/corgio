@@ -13,10 +13,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-// The window over which byte ratios are measured.
-const WINDOW: Duration = Duration::from_millis(600);
 // The bytes the peer writes at once.
 const CHUNK: usize = 64 * 1024;
+// The receive buffer of the runtime's end of a connection filled before receiving starts.
+const RECV_BUFFER: usize = 1024 * 1024;
+// The bytes `fill` aims to have waiting in each such receive buffer.
+const BACKLOG: u64 = 512 * 1024;
 
 struct Job(Box<Work>);
 
@@ -25,6 +27,8 @@ type Work = dyn for<'a> FnOnce(&mut Split, &mut Context<'a, Job>) + Send;
 // One accepted connection. Its number (its position in `Conns`) is the connection's receive token.
 struct Conn {
     listener: usize,
+    // The bytes received on it.
+    received: u64,
 }
 
 #[derive(Debug)]
@@ -39,12 +43,22 @@ enum Seen {
 
 // A handler for two listening sockets (number 0 and 1). On connections of a listening socket with `arm` on, it
 // arms a continuous receive right away. It returns received buffers right away and counts the bytes received per
-// listening socket.
+// listening socket, and separately in `counted`.
 struct Split {
     arm: [bool; 2],
     conns: Vec<Conn>,
     bytes: Arc<[AtomicU64; 2]>,
+    counted: Arc<Counted>,
     seen: Sender<Seen>,
+}
+
+// The bytes received per listening socket until some connection has received `limit` bytes. While every
+// connection had at least `limit` bytes waiting, none ran out of data in that time.
+struct Counted {
+    limit: AtomicU64,
+    bytes: [AtomicU64; 2],
+    // Some connection has received `limit` bytes.
+    ended: AtomicBool,
 }
 
 impl Handler for Split {
@@ -52,7 +66,10 @@ impl Handler for Split {
 
     fn accepted(&mut self, cx: &mut Context<'_, Job>, listener: usize, sock: Sock) {
         let token = self.conns.len() as u64;
-        self.conns.push(Conn { listener });
+        self.conns.push(Conn {
+            listener,
+            received: 0,
+        });
         if self.arm[listener] {
             cx.recv(sock, token);
         }
@@ -64,12 +81,20 @@ impl Handler for Split {
     fn completed(&mut self, cx: &mut Context<'_, Job>, token: u64, completion: Completion) {
         match completion {
             Completion::Recv(result, more) => {
-                let conn = &self.conns[token as usize];
+                let conn = &mut self.conns[token as usize];
                 let result = result.map(|buf| {
                     buf.map(|buf| {
                         let len = buf.len();
                         cx.release(buf);
                         self.bytes[conn.listener].fetch_add(len as u64, Relaxed);
+                        conn.received += len as u64;
+                        let counted = &self.counted;
+                        if !counted.ended.load(Relaxed) {
+                            counted.bytes[conn.listener].fetch_add(len as u64, Relaxed);
+                            if conn.received >= counted.limit.load(Relaxed) {
+                                counted.ended.store(true, Relaxed);
+                            }
+                        }
                         len
                     })
                 });
@@ -99,12 +124,15 @@ static SERIAL: Mutex<()> = Mutex::new(());
 struct Fixture {
     runtime: Runtime<Job>,
     bytes: Arc<[AtomicU64; 2]>,
+    counted: Arc<Counted>,
     seen: Receiver<Seen>,
     // The flag that stops the peers that write without pause.
     stop: Arc<AtomicBool>,
     writers: Vec<JoinHandle<()>>,
     // Peers that send nothing. They are not closed until the test ends.
     silent: Vec<TcpStream>,
+    // Peers whose socket buffers the test fills (`fill`), non-blocking. They are not closed until the test ends.
+    filled: Vec<TcpStream>,
     // Released after the runtime is dropped first (fields are dropped in declaration order).
     _serial: MutexGuard<'static, ()>,
 }
@@ -116,8 +144,13 @@ fn start(arm: [bool; 2]) -> Fixture {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let bytes = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
+    let counted = Arc::new(Counted {
+        limit: AtomicU64::new(u64::MAX),
+        bytes: [AtomicU64::new(0), AtomicU64::new(0)],
+        ended: AtomicBool::new(false),
+    });
     let (seen, seen_rx) = mpsc::channel();
-    let counted = Arc::clone(&bytes);
+    let (handler_bytes, handler_counted) = (Arc::clone(&bytes), Arc::clone(&counted));
     let any = "127.0.0.1:0".parse().unwrap();
     let runtime = Builder::new()
         .threads(1)
@@ -126,17 +159,20 @@ fn start(arm: [bool; 2]) -> Fixture {
         .start(move |_cx| Split {
             arm,
             conns: Vec::new(),
-            bytes: Arc::clone(&counted),
+            bytes: Arc::clone(&handler_bytes),
+            counted: Arc::clone(&handler_counted),
             seen: seen.clone(),
         })
         .unwrap();
     Fixture {
         runtime,
         bytes,
+        counted,
         seen: seen_rx,
         stop: Arc::new(AtomicBool::new(false)),
         writers: Vec::new(),
         silent: Vec::new(),
+        filled: Vec::new(),
         _serial: serial,
     }
 }
@@ -174,6 +210,73 @@ impl Fixture {
 
     fn received(&self) -> [u64; 2] {
         [self.bytes[0].load(Relaxed), self.bytes[1].load(Relaxed)]
+    }
+
+    // Opens `count` connections to listening socket number `listener` without a receive armed: on the runtime's
+    // end the receive buffer is `RECV_BUFFER` bytes, and on the peer's end the send buffer is small, so what the
+    // peer writes mostly waits in the runtime's end. Returns their numbers and sockets.
+    fn open_unarmed(&mut self, listener: usize, count: usize) -> Vec<(u64, Sock)> {
+        (0..count)
+            .map(|_| {
+                let (client, token, sock) = self.accept(listener);
+                socket2::SockRef::from(&client)
+                    .set_send_buffer_size(CHUNK)
+                    .unwrap();
+                client.set_nonblocking(true).unwrap();
+                self.filled.push(client);
+                // The runtime's end is detached for a moment to set its receive buffer.
+                let sock = self.call(move |_split, cx| {
+                    let stream = cx.detach(sock).unwrap();
+                    socket2::SockRef::from(&stream)
+                        .set_recv_buffer_size(RECV_BUFFER)
+                        .unwrap();
+                    cx.attach(stream).unwrap()
+                });
+                (token, sock)
+            })
+            .collect()
+    }
+
+    // Writes on the peers of `open_unarmed` and returns how many bytes at least wait in the receive buffer of
+    // every runtime's end. A byte the peer has written and that is no longer in its send buffer has been
+    // acknowledged, and so waits in the receiving end (nothing reads yet): at least the bytes written minus the
+    // send buffer size. Writes until that reaches `BACKLOG`, or, if the receive buffers hold less, until nothing
+    // more fits for a while and at least two full reads (`CHUNK` each) wait.
+    fn fill(&mut self) -> u64 {
+        let chunk = vec![7; CHUNK];
+        let mut written = vec![0u64; self.filled.len()];
+        let mut wrote_at = Instant::now();
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            for (client, written) in self.filled.iter_mut().zip(&mut written) {
+                loop {
+                    match client.write(&chunk) {
+                        Ok(n) => {
+                            *written += n as u64;
+                            wrote_at = Instant::now();
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        Err(error) => panic!("filling failed: {error}"),
+                    }
+                }
+            }
+            let waiting = self
+                .filled
+                .iter()
+                .zip(&written)
+                .map(|(client, &written)| {
+                    let send_buffer = socket2::SockRef::from(client).send_buffer_size().unwrap();
+                    written.saturating_sub(send_buffer as u64)
+                })
+                .min()
+                .unwrap();
+            let full = wrote_at.elapsed() >= Duration::from_millis(100);
+            if waiting >= BACKLOG || (full && waiting >= 2 * CHUNK as u64) {
+                return waiting;
+            }
+            assert!(Instant::now() < deadline, "the socket buffers never filled");
+            thread::sleep(Duration::from_millis(5));
+        }
     }
 
     // The bytes received per listening socket during one window after receiving has started.
@@ -222,17 +325,38 @@ fn ratio([a, b]: [u64; 2]) -> f64 {
 
 // The defect this test catches: connections are not read in turn, one read each per round.
 //
-// A has three times as many connections as B.
+// A has three times as many connections as B. Data is put waiting on every connection first, then all receives are
+// armed at once, and the bytes are counted only until some connection has received what was known to wait on each
+// connection, so no connection runs out of data while counting. How fast the peers and the kernel deliver data
+// does not enter into it.
 #[test]
 fn connections_receive_alike() {
-    let mut fixture = start([true; 2]);
-    fixture.pour(0, 48);
-    fixture.pour(1, 16);
-    let got = fixture.received_during(WINDOW, true);
+    let mut fixture = start([false; 2]);
+    let mut conns = fixture.open_unarmed(0, 48);
+    conns.extend(fixture.open_unarmed(1, 16));
+    let waiting = fixture.fill();
+    fixture.counted.limit.store(waiting, Relaxed);
+    fixture.call(move |_split, cx| {
+        for (token, sock) in conns {
+            cx.recv(sock, token);
+        }
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    while !fixture.counted.ended.load(Relaxed) {
+        assert!(
+            Instant::now() < deadline,
+            "no connection received {waiting} bytes"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let got = [
+        fixture.counted.bytes[0].load(Relaxed),
+        fixture.counted.bytes[1].load(Relaxed),
+    ];
     fixture.stop();
     let alike = ratio(got);
 
-    // Each connection gets one read, so it is close to the ratio of connection counts (16 / 48).
+    // Each connection gets one read per round, so it is close to the ratio of connection counts (16 / 48).
     assert!((0.2..0.5).contains(&alike), "B/A = {alike:.2}");
 }
 
@@ -334,8 +458,10 @@ fn stop_is_not_held_up_by_saturated_connections() {
             stop,
             writers,
             bytes: _bytes,
+            counted: _counted,
             seen: _seen,
             silent: _silent,
+            filled: _filled,
             _serial,
         } = saturated();
         let asked = Instant::now();
