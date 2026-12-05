@@ -46,14 +46,8 @@ pub type Versions = &'static [&'static SupportedProtocolVersion];
 /// The enabled versions, one at a time. Tests go through this list and run once per version.
 pub fn versions() -> Vec<Versions> {
     static TLS13: Versions = &[&rustls::version::TLS13];
-    #[cfg(feature = "tls12")]
     static TLS12: Versions = &[&rustls::version::TLS12];
-    let all = [
-        TLS13,
-        #[cfg(feature = "tls12")]
-        TLS12,
-    ];
-    all.to_vec()
+    vec![TLS13, TLS12]
 }
 
 /// One test certificate authority and one certificate for [`NAME`] signed by it.

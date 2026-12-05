@@ -2,9 +2,7 @@
 //! made while reading, and plaintext left after splitting the stream.
 //! Moved from the old readiness-based TLS tests (`interest`, `midstream`).
 
-use crate::common::{client, finish_handshake, versions};
-#[cfg(feature = "tls12")]
-use crate::common::{server_name, NAME};
+use crate::common::{client, finish_handshake, server_name, versions, NAME};
 use crate::peer::{finish_handshake_in_one_write, Certs, Mode, PeerRuntime};
 use std::io::{ErrorKind, Read, Write};
 
@@ -37,7 +35,6 @@ fn plaintext_that_arrives_with_the_handshake_is_read_at_once() {
 // to write. The alert must be sent out by the same `on_recv` that received the request.
 //
 // rustls cannot request renegotiation, so the test extracts the client's keys and builds that record itself.
-#[cfg(feature = "tls12")]
 #[test]
 fn answer_made_while_reading_is_sent_without_a_new_completion() {
     use corgio::tls::rustls::crypto::cipher::{OutboundChunks, OutboundPlainMessage};

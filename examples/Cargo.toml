@@ -6,7 +6,7 @@ rust-version.workspace = true
 publish = false
 
 [dev-dependencies]
-corgio = { path = "../corgio", features = ["aws-lc-rs", "tls12", "logging"] }
+corgio = { path = "../corgio", features = ["aws-lc-rs", "logging"] }
 # The redis_relay tests create a new certificate authority and certificates for each TLS variant of the test. The
 # same version as corgio's dev-dependency.
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }

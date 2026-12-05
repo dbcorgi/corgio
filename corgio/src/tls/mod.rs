@@ -205,7 +205,6 @@
 //!   post-quantum hybrid group `X25519MLKEM768` first.
 //! - `ring`: uses ring as the crypto backend. Building needs a C compiler.
 //!   ring has no ML-KEM, so it does no post-quantum key exchange.
-//! - `tls12`: enables TLS 1.2. Without it only TLS 1.3 remains. This feature alone does not enable this module.
 //! - `logging`: `rustls` logs through the `log` crate. This feature alone does not enable this module.
 //!
 //! `ServerConfig::builder()` and `ClientConfig::builder()` use the process's default crypto backend. If only

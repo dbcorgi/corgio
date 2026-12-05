@@ -728,13 +728,8 @@ mod tests {
 
     fn versions() -> Vec<Versions> {
         static TLS13: Versions = &[&rustls::version::TLS13];
-        #[cfg(feature = "tls12")]
         static TLS12: Versions = &[&rustls::version::TLS12];
-        vec![
-            TLS13,
-            #[cfg(feature = "tls12")]
-            TLS12,
-        ]
+        vec![TLS13, TLS12]
     }
 
     // A server config with a self-signed certificate made fresh for each test, and a client config that trusts

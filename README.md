@@ -297,13 +297,12 @@ examples/        Examples built only on the public API (redis_relay: a Redis rel
 
 ## Features
 
-There is a single crate, `corgio`, and no features are enabled by default. Without features you get only the core runtime used through handlers. Enable what you need in the `corgio` dependency in `Cargo.toml`, as in `features = ["aws-lc-rs", "tls12", "logging"]`. The TLS feature names follow rustls.
+There is a single crate, `corgio`, and no features are enabled by default. Without features you get only the core runtime used through handlers. Enable what you need in the `corgio` dependency in `Cargo.toml`, as in `features = ["aws-lc-rs", "logging"]`. The TLS feature names follow rustls.
 
 | Feature | Enables |
 |---|---|
-| `aws-lc-rs` | `corgio::tls`, with aws-lc-rs as the crypto backend. As in rustls's defaults, TLS 1.3 prefers the post-quantum hybrid key exchange `X25519MLKEM768`. |
+| `aws-lc-rs` | `corgio::tls` (TLS 1.3 and 1.2), with aws-lc-rs as the crypto backend. As in rustls's defaults, TLS 1.3 prefers the post-quantum hybrid key exchange `X25519MLKEM768`. |
 | `ring` | Same as `aws-lc-rs`, with ring as the backend. ring has no ML-KEM, so key exchange is not post-quantum. |
-| `tls12` | Allows TLS 1.2 (TLS 1.3 only when off). Does not enable the TLS module by itself. |
 | `logging` | rustls logging through the `log` crate. Does not enable the TLS module by itself. |
 | `tls` | `corgio::tls` without a backend. The backend features enable it, so it is usually not listed. |
 
@@ -561,7 +560,7 @@ Both backends need a C compiler to build. If only one backend feature (`aws-lc-r
 cargo build --workspace
 cargo test --workspace
 cargo test -p corgio
-cargo test -p corgio --features aws-lc-rs,tls12,logging
+cargo test -p corgio --features aws-lc-rs,logging
 cargo test -p corgio --features ring
 cargo test -p corgio --test runtime -- --ignored stress
 cargo test --release -p corgio --test bench -- --ignored --nocapture
@@ -569,7 +568,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Building with `--workspace` also enables on `corgio` the features the examples enable (`aws-lc-rs`, `tls12`, `logging`). To check each feature combination, pick features with `-p corgio`. The combinations CI runs are in `.github/workflows/ci.yml`.
+Building with `--workspace` also enables on `corgio` the features the examples enable (`aws-lc-rs`, `logging`). To check each feature combination, pick features with `-p corgio`. The combinations CI runs are in `.github/workflows/ci.yml`.
 
 The tests the two `--ignored` commands run are skipped by default. `stress` is a 12-second load test. `bench` (Unix only) prints measurements to stderr; `CORGIO_BENCH_BUFFER` sets the buffer size in bytes (the runtime's default if unset) and `CORGIO_BENCH_HEAVY` the number of heavy connections in `bench_mixed` (32 if unset).
 

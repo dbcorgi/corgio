@@ -11,7 +11,7 @@
 //!
 //! - `aws-lc-rs`, `ring`: Enable the [`tls`] module, a TLS stream, and choose its crypto backend. Enable only
 //!   one of the two.
-//! - `tls12`, `logging`: Enable TLS 1.2 and `rustls` logging. They do not enable the TLS module.
+//! - `logging`: Enables `rustls` logging. It does not enable the TLS module.
 //! - `tls`: Enables only the `tls` module, without a backend. The program sets the backend (see the `tls` module
 //!   documentation).
 //!
