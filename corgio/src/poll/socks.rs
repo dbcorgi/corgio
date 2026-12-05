@@ -25,8 +25,9 @@
 //! Each socket in the read queue is read once per round ([`Socks::read_round`]).
 //!
 //! One read is one buffer, read with `read`. But if the socket's previous read filled the buffer it took, the
-//! next read fills `Sizes::read_bufs` buffers (`read_size / buffer_size`) with one `readv`
-//! ([`Socks::read_one`]). A receive completion is produced for each received buffer, in order.
+//! next read fills up to `Sizes::read_bufs` buffers (`read_size / buffer_size`, fewer if fewer are free): with
+//! one `readv` if that is more than one buffer ([`Socks::read_one`]). A receive completion is produced for
+//! each received buffer, in order.
 //!
 //! A send writes the parts of its request (one per buffer) in order: with `writev` while more than one part is
 //! left, and with `write` when one is left ([`Socks::write`]).
@@ -230,11 +231,9 @@ impl Socks {
         Ok(sock)
     }
 
-    /// Adds an accepted connection. It has never been blocked, so reading and writing count as worth trying. On
-    /// Linux and macOS it already has `TCP_NODELAY` from its listening socket (`listen::Listener::bind`);
-    /// elsewhere it is turned on here.
+    /// Adds an accepted connection and turns on `TCP_NODELAY`. It has never been blocked, so reading and writing
+    /// count as worth trying.
     pub(crate) fn adopt(&mut self, stream: TcpStream) -> io::Result<Sock> {
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         stream.set_nodelay(true)?;
         self.insert(stream, true, None)
     }
@@ -643,9 +642,12 @@ impl Engine for Socks {
         if let Some(connect) = entry.connect.take() {
             self.push(connect, Completion::Done(Err(canceled())));
         }
-        // On Unix the socket is not deregistered before it is closed below. Closing the descriptor removes it
-        // from epoll and kqueue, and on mio's poll(2) and event port backends dropping the stream deregisters
-        // it. An event already fetched for it is rejected by the generation of its key
+        // On Unix the socket is not deregistered before it is closed below. kqueue drops the registration when
+        // the descriptor is closed. epoll drops it when the last descriptor of the connection is closed: while a
+        // duplicate is open elsewhere (a clone of a stream given to `attach`, a child process), the registration
+        // stays and its events carry this socket's dead number. On mio's poll(2) and event port backends
+        // dropping the stream deregisters it. An event for a closed socket, fetched before the close or arriving
+        // after it, is rejected by the generation of its key
         // (`close::event_already_fetched_for_a_closed_sock_is_dropped` in `tests/runtime`). Elsewhere it is
         // deregistered first; even if that fails, closing the socket removes the registration too.
         #[cfg(not(unix))]
@@ -678,5 +680,59 @@ impl Engine for Socks {
             deferred,
             in_use: limit - self.pool.free(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Part, Sending};
+
+    // A send of parts with these lengths, with the empty parts at the front passed over as `start_send` does.
+    fn sending(lens: &[u32]) -> Sending {
+        let mut send = Sending {
+            parts: lens
+                .iter()
+                .map(|&end| Part {
+                    bid: 0,
+                    start: 0,
+                    end,
+                })
+                .collect(),
+            ..Sending::default()
+        };
+        send.advance(0);
+        send
+    }
+
+    // The first part not written whole, the start of each part, and the bytes written.
+    fn state(send: &Sending) -> (usize, Vec<u32>, usize) {
+        (
+            send.at,
+            send.parts.iter().map(|part| part.start).collect(),
+            send.written,
+        )
+    }
+
+    #[test]
+    fn advance_follows_writes_that_end_inside_a_part_at_its_end_and_past_empty_parts() {
+        let mut send = sending(&[0, 5, 0, 16]);
+        assert_eq!(state(&send), (1, vec![0, 0, 0, 0], 0));
+        // Ends inside the second part.
+        send.advance(3);
+        assert_eq!(state(&send), (1, vec![0, 3, 0, 0], 3));
+        // Ends inside the second part again, after the first write.
+        send.advance(1);
+        assert_eq!(state(&send), (1, vec![0, 4, 0, 0], 4));
+        // Ends exactly at the end of the second part: the empty third part is passed over too.
+        send.advance(1);
+        assert_eq!(state(&send), (3, vec![0, 4, 0, 0], 5));
+        // Writes the rest.
+        send.advance(16);
+        assert_eq!(state(&send), (4, vec![0, 4, 0, 0], 21));
+
+        // One write that crosses from the first part into the second.
+        let mut send = sending(&[4, 4]);
+        send.advance(6);
+        assert_eq!(state(&send), (1, vec![0, 2], 6));
     }
 }

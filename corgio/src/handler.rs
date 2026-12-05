@@ -64,9 +64,9 @@ pub trait Handler {
     ///   is, once every 0.5 seconds. What happens to the connection that failed to be accepted depends on the
     ///   OS. When file descriptors run out, Linux leaves the connection in the backlog queue, but macOS drops it.
     ///   What happens on Windows has not been verified.
-    /// - An accepted connection could not be put into this thread's socket table (`TCP_NODELAY`, on systems
-    ///   other than Linux and macOS, or registration failed). It is called on the thread that took the
-    ///   connection, and only that connection is dropped. Accepting does not pause.
+    /// - An accepted connection could not be put into this thread's socket table (`TCP_NODELAY` or registration
+    ///   failed). It is called on the thread that took the connection, and only that connection is dropped.
+    ///   Accepting does not pause.
     ///
     /// It is not called for accept errors that affect only the one connection being accepted (such as a
     /// connection the peer dropped before it was accepted). The runtime skips that connection and accepts the
@@ -172,8 +172,7 @@ impl<M> Context<'_, M> {
         }
     }
 
-    /// Puts an accepted connection into this thread's socket table (`TCP_NODELAY` on systems other than Linux and
-    /// macOS, registration).
+    /// Puts an accepted connection into this thread's socket table (`TCP_NODELAY`, registration).
     ///
     /// This thread's socket count already includes the connection: the accepting thread counts it when it
     /// chooses the thread to take it. So the count is not touched here unless the connection cannot be put in,
@@ -323,9 +322,9 @@ impl<M> Context<'_, M> {
         self.socks.shutdown_write(sock, token);
     }
 
-    /// Closes the socket. It ends every armed request with `ECANCELED`, deregisters, and closes the socket, and
-    /// then `Done(Ok(()))` arrives. Completions arrive in this order. The number dies on the spot. For a dead
-    /// number it is `Done(Err(NotFound))`.
+    /// Closes the socket. It ends every armed request with `ECANCELED` and closes the socket, and then
+    /// `Done(Ok(()))` arrives. Completions arrive in this order. The number dies on the spot. For a dead number it
+    /// is `Done(Err(NotFound))`.
     pub fn close(&mut self, sock: Sock, token: u64) {
         check_token(token);
         if self.socks.close(sock, token) {

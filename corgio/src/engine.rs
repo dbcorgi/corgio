@@ -65,7 +65,7 @@ pub(crate) trait Engine {
 
 /// The store of a thread's buffers.
 pub(crate) trait BufferStore {
-    /// The buffer size and count, and the bytes read at once.
+    /// The buffer size and count, and the number of buffers read at once after a full read.
     fn sizes(&self) -> Sizes;
 
     /// Takes one remaining buffer. `None` if there is none.

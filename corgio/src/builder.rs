@@ -256,9 +256,8 @@ impl Builder {
     /// [`read_size`](Builder::read_size), or [`buffer_memory`](Builder::buffer_memory) breaks its rule (the error
     /// message states the rule).
     /// A failure to pin and a failure to read the CPU layout are not errors.
-    /// If the thread count cannot be determined, Poll cannot be created, the address cannot be bound (on Linux
-    /// and macOS, also when `TCP_NODELAY` cannot be turned on for the listening socket), or a thread cannot be
-    /// spawned, it returns that error. When it returns an error, no threads are left running.
+    /// If the thread count cannot be determined, Poll cannot be created, the address cannot be bound, or a
+    /// thread cannot be spawned, it returns that error. When it returns an error, no threads are left running.
     pub fn start<H, F>(self, factory: F) -> io::Result<Runtime<H::Message>>
     where
         H: Handler + 'static,

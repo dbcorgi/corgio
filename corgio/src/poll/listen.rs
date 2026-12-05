@@ -201,13 +201,12 @@ pub(crate) struct Listener {
 }
 
 impl Listener {
-    /// Binds to the address and starts listening. The socket is non-blocking. On Linux and macOS `TCP_NODELAY`
-    /// is turned on here, and every connection accepted from the socket has it on from the start.
+    /// Binds to the address and starts listening. The socket is non-blocking.
     pub(crate) fn bind(index: usize, addr: SocketAddr) -> io::Result<Listener> {
-        let inner = TcpListener::bind(addr)?;
-        #[cfg(any(target_os = "linux", target_os = "macos"))]
-        set_nodelay(&inner)?;
-        Ok(Listener { index, inner })
+        Ok(Listener {
+            index,
+            inner: TcpListener::bind(addr)?,
+        })
     }
 
     pub(crate) fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -283,32 +282,6 @@ impl Listener {
     }
 }
 
-/// Turns on `TCP_NODELAY` on a listening socket. Linux and macOS give it to every connection accepted from it
-/// (`tests::accepted_connection_inherits_nodelay`), so `Socks::adopt` does not set it per connection there.
-/// `mio::net::TcpListener` has no setter for it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-#[allow(unsafe_code)]
-fn set_nodelay(listener: &TcpListener) -> io::Result<()> {
-    use std::os::fd::AsRawFd;
-
-    let on: libc::c_int = 1;
-    // SAFETY: the descriptor is the listener's open socket, and `on` lives during the call with its size passed
-    // as is. The kernel only reads it.
-    let result = unsafe {
-        libc::setsockopt(
-            listener.as_raw_fd(),
-            libc::IPPROTO_TCP,
-            libc::TCP_NODELAY,
-            (&on as *const libc::c_int).cast(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        )
-    };
-    if result == -1 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Puts an accepted connection into the message queue of thread number `thread`. When socket counts are tracked,
 /// [`Listener::accept_one`] already added it to that thread's count, so a connection the receiving thread has
 /// not taken out yet still counts when the next connection's thread is picked. If the target thread has already
@@ -362,33 +335,6 @@ mod tests {
     fn fewest_with_one_thread_is_that_thread() {
         assert_eq!(pick(&[0], 0), 0);
         assert_eq!(pick(&[7], 0), 0);
-    }
-
-    // A connection accepted from a listening socket with `TCP_NODELAY` on has it on without setting it, and one
-    // accepted from a listening socket without it has it off.
-    #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn accepted_connection_inherits_nodelay() {
-        // Connects to the listening socket and accepts that connection.
-        fn accept(listener: &TcpListener) -> TcpStream {
-            let _client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
-            loop {
-                match listener.accept() {
-                    Ok((stream, _)) => return stream,
-                    Err(error) if error.kind() == ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(1))
-                    }
-                    Err(error) => panic!("{error}"),
-                }
-            }
-        }
-
-        let plain = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        set_nodelay(&listener).unwrap();
-
-        assert!(accept(&listener).nodelay().unwrap());
-        assert!(!accept(&plain).nodelay().unwrap());
     }
 
     // The hand-written numbers must match this platform's values.
