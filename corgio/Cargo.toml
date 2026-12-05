@@ -74,5 +74,11 @@ name = "tls"
 path = "tests/tls/main.rs"
 required-features = ["tls"]
 
+# The TLS measurements (ignored unless run with --ignored). They share tests/tls/common.rs.
+[[test]]
+name = "bench_tls"
+path = "tests/bench_tls.rs"
+required-features = ["tls"]
+
 [package.metadata.docs.rs]
 features = ["aws-lc-rs", "logging"]
