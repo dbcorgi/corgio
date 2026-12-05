@@ -276,7 +276,7 @@ On a two-socket AWS c7i.48xlarge (192 vCPU, one NUMA node per socket), we also m
 | **mio** | The public API has no mio types. The runtime owns the sockets and the handler holds only their numbers (`corgio::Sock`). So corgio's public API stays the same even when mio's major version changes |
 | **CI** | Format check, static analysis (clippy), tests on Linux, macOS, and Windows, TLS tests with two crypto providers (aws-lc-rs, ring), and a documentation check that the public API has no mio types |
 
-The full list of OS-specific behavior is in "Platform" in the `corgio` crate documentation.
+The full list of OS-specific behavior is the "Platform" section of the crate's doc comment at the top of `corgio/src/lib.rs`; `cargo doc -p corgio --open` shows it as a page.
 
 | | Linux | macOS | Windows |
 |---|---|---|---|
@@ -411,7 +411,11 @@ Each thread has its own pool of runtime buffers. Three `Builder` settings shape 
 | `buffer_memory(bytes)` | 128 MiB | `buffer_memory / buffer_size` buffers, from 64 to 65536 | a buffer number is 16 bits |
 
 - A buffer takes memory when it is first used. On Linux and macOS `buffer_memory` reserves that much address space per thread up front (memory is attached on use); if it cannot be reserved, `start` returns the OS error. On Windows each buffer is allocated when it is first used.
-- Unused buffer memory goes back to the OS: each thread keeps its peak use over the last 10 seconds plus 10% (at least 4 MiB) and returns the rest of its free buffers, oldest first. How it is returned on each OS is in the documentation of `Builder::buffer_memory`.
+- Unused buffer memory goes back to the OS: each thread keeps its peak use over the last 10 seconds plus 10% (at least 4 MiB) and returns the rest of its free buffers, oldest first.
+  - Linux: `madvise(MADV_DONTNEED)` on the buffer's pages.
+  - macOS: `madvise(MADV_FREE_REUSABLE)`, or `MADV_DONTNEED` if that fails. What shrinks is the memory Activity Monitor shows (phys_footprint); the RSS in `ps` does not.
+  - Windows: the buffers are dropped; whether that memory goes back to the OS was not measured.
+  - A thread whose page is larger than its buffer (for example, 16 KiB buffers on a kernel with 64 KiB pages) does not return memory, and a thread on which returning fails (for example, in a process locked with `mlockall`) stops returning.
 - A socket whose last read filled its buffers reads `read_size / buffer_size` buffers with one `readv` next time, and each buffer arrives as its own `Recv` completion.
 
 ## Timers
@@ -526,7 +530,7 @@ TLS errors (`rustls::Error`) come wrapped in an `io::Error` of kind `InvalidData
 
 TLS 1.3 0-RTT data (data the client sends before the handshake completes) is not accepted. If you pass a configuration that accepts 0-RTT data (one where `ServerConfig::max_early_data_size` is not 0), `TlsStream::server` does not create the stream and returns an `InvalidInput` error.
 
-A complete compiling example is at the top of the `corgio::tls` module documentation (`cargo doc -p corgio --features aws-lc-rs --open`), and a relay server using TLS on both sides is in `examples/redis_relay.rs`.
+A complete compiling example is in the doc comment at the top of `corgio/src/tls/mod.rs` (`cargo doc -p corgio --features aws-lc-rs --open` shows it as the page of `corgio::tls`), and a relay server using TLS on both sides is in `examples/redis_relay.rs`.
 
 ### rustls and crypto backends
 
