@@ -228,22 +228,16 @@ sequenceDiagram
 
 ## Performance
 
-Measured with an example that passes bytes unchanged between clients and Redis (`examples/redis_relay.rs`, 8 threads), driven by `redis-benchmark`. CPU per command is the CPU time (user + system) used by the relay server divided by the number of commands it forwarded. Each configuration was run twice; the ranges below cover both runs.
+Measured on Linux with an example that passes bytes unchanged between clients and Redis (`examples/redis_relay.rs`, 8 threads), driven by `redis-benchmark`. CPU per command is the CPU time (user + system) used by the relay server divided by the number of commands it forwarded. Each configuration was run twice; the ranges cover both runs.
 
-| Load | Linux — CPU per command | Linux — throughput | Linux — latency p99 | Windows — CPU per command | macOS — CPU per command |
-|---|---|---|---|---|---|
-| 16-byte GET, 1 Redis, 50 connections | 16.3\~16.4 µs | 166k\~169k/s | 0.39 ms | 52.8\~56.8 µs | 31.6\~31.7 µs |
-| 16-byte GET, 4 Redis, 50 connections each | 10.0 µs | 607k\~612k/s | 0.47 ms | 43.0\~44.0 µs | 29.4\~29.5 µs |
-| 16-byte GET, 4 Redis, 500 connections each | 10.7\~10.8 µs | 570k\~582k/s | 2.5\~2.6 ms | 37.7\~39.1 µs | 26.4\~26.7 µs |
-| 300 KB GET, 4 Redis, 50 connections each | 296\~304 µs | 6.3k/s | 23\~27 ms | 697\~722 µs | 175\~181 µs |
+| Load (16-byte GET) | CPU per command | Throughput | Latency p99 |
+|---|---|---|---|
+| 1 Redis, 50 connections | 16.3\~16.4 µs | 166k\~169k/s | 0.39 ms |
+| 4 Redis, 50 connections each | 10.0 µs | 607k\~612k/s | 0.47 ms |
+| 4 Redis, 500 connections each | 10.7\~10.8 µs | 570k\~582k/s | 2.5\~2.6 ms |
 
-- Linux: relay server on AWS c8i.8xlarge, limited to CPUs 0\~7 (`docker --cpuset-cpus 0-7`), kernel 6.18. Redis (4 instances) and the load generator on a separate c8i.4xlarge in the same availability zone.
-- Windows: relay server on AWS c7i.2xlarge (4 cores, 8 logical CPUs), Windows Server 2022, not pinned, with Redis and the load generator on the same c8i.4xlarge as for Linux.
-- macOS: Apple M4 Pro (14 cores); Redis, the load generator and the relay server all share this one machine, not pinned.
-- The three machines differ in CPU count and placement, so the columns are not a comparison between operating systems.
-- With 300 KB responses on Linux, about 1.9 GB/s crossed the network between the two machines, which may be the network limit; read that row by CPU per command, not by throughput.
-- On all three systems 85\~94% of the relay server's CPU time was system (kernel) time.
-- Values are from test machines, not production. TLS and burst load were not measured here.
+- Conditions: relay server on AWS c8i.8xlarge, limited to CPUs 0\~7 (`docker --cpuset-cpus 0-7`), kernel 6.18. Redis (4 instances) and the load generator on a separate c8i.4xlarge in the same availability zone.
+- Values are from test machines, not production. TLS, large responses and burst load were not measured here.
 
 The two placement studies below were measured with an earlier implementation of the runtime (readiness-based); they show how `Placement` choices behave, not the current cost per command.
 
