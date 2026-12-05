@@ -15,7 +15,7 @@
 //! connections; on macOS their client ports stay unusable for 30 seconds, so runs started back to back can fail
 //! with "connect failed: Can't assign requested address".
 
-use crate::common::{is_canceled, is_no_buffers};
+use crate::common::is_canceled;
 use corgio::{Buf, Builder, Completion, Context, Handler, Sock, TimerId};
 use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
@@ -83,7 +83,6 @@ struct Stress {
     next_id: u64,
     rng: Rng,
     held: Vec<(Buf, u64, u64)>,
-    starved: Vec<u64>,
     // The bytes received by connections (by peer port) that received to the end.
     finished: Arc<Mutex<HashMap<u64, u64>>>,
     dropped: Dropped,
@@ -265,9 +264,6 @@ impl Handler for Stress {
                 conn.recv_on = false;
                 if is_canceled(&error) {
                     // Re-arming happens at the cancel's `Done`.
-                } else if is_no_buffers(&error) {
-                    self.starved.push(id);
-                    self.release_held(cx, 0);
                 } else if conn.doomed {
                     self.close(cx, id);
                 } else {
@@ -316,14 +312,8 @@ impl Handler for Stress {
     }
 
     fn timer(&mut self, cx: &mut Context<'_, Query>, _timer: TimerId, _data: usize) {
+        // Receives waiting for the buffers held here read once they are back.
         self.release_held(cx, 0);
-        if cx.free_buffers() > 0 {
-            for id in std::mem::take(&mut self.starved) {
-                if self.conns.contains_key(&id) {
-                    self.arm(cx, id);
-                }
-            }
-        }
         cx.set_timer_after(Duration::from_millis(3), 0);
     }
 }
@@ -455,7 +445,6 @@ fn run(threads: usize, buffers: usize, load: Duration) {
             next_id: 0,
             rng: Rng(0x9E37_79B9 + cx.thread() as u64),
             held: Vec::new(),
-            starved: Vec::new(),
             finished: Arc::clone(&map),
             dropped: Arc::clone(&set),
             timer: false,

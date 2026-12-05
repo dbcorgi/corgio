@@ -230,8 +230,8 @@ impl Builder {
     /// example, in a process locked with `mlockall`), that thread stops releasing (with the `logging` feature on,
     /// it prints one line to standard error).
     ///
-    /// When the buffers run out, receives end with `ENOBUFS`. If that happens, raise this value (item 2 of
-    /// "Receiving" in [`Context`]).
+    /// When the buffers run out, receives wait for buffers. If that happens while the handler returns its
+    /// buffers, raise this value (item 2 of "Receiving" in [`Context`]).
     pub fn buffer_memory(mut self, bytes: usize) -> Builder {
         self.buffer_memory = bytes;
         self

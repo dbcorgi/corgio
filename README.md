@@ -503,9 +503,10 @@ fn main() -> std::io::Result<()> {
 ## Receiving
 
 - The runtime reads each socket with a receive pending once in each round: one buffer, or `read_size / buffer_size` buffers after a read that filled its buffers.
-- Receives and `cx.alloc()` take buffers from the same pool. Only an empty pool ends a receive, with `ENOBUFS`. `cx.buffer_stats()` reports the thread's `held`, `limit`, `deferred` (receives that ended with `ENOBUFS`) and `in_use` (buffers not free, whoever has them; a value that does not come back down when the thread is idle counts buffers the handler still holds or dropped without `release`).
+- Receives and `cx.alloc()` take buffers from the same pool. `cx.buffer_stats()` reports the thread's `held`, `limit`, `deferred` (times a receive went into the wait queue), `waiting` (receives waiting now) and `in_use` (buffers not free, whoever has them; a value that does not come back down when the thread is idle counts buffers the handler still holds or dropped without `release`).
+- A receive that finds no buffer, or only the last 4 buffers that receives leave to `cx.alloc()`, stays armed and waits in the thread's queue until buffers come back. Such a stall is noticed only from a timer, by reading `waiting` from `cx.buffer_stats()`. Buffers held with `cx.alloc()` can use up that reserve too, so to get out, release held buffers or close connections.
 
-**Do not hold received buffers while waiting for the rest of a message.** Copy a large message into application memory and release each `Buf` right away. A handler that keeps its buffers empties the pool, and its receives end with `ENOBUFS`; a growing `deferred` shows this state. If the pool is too small for your messages, raise `buffer_memory`.
+**Do not hold received buffers while waiting for the rest of a message.** Copy a large message into application memory and release each `Buf` right away. A handler that keeps its buffers empties the pool, and its receives wait; a `waiting` that stays above 0 shows this state. If the pool is too small for your messages, raise `buffer_memory`.
 
 ### Delivery guarantees
 
@@ -523,7 +524,7 @@ fn main() -> std::io::Result<()> {
 | `start(cx)` | Sends the first flight and puts the first receive. Call it once after creating the stream (for `client` on a `connect`ed socket, after its `Done(Ok)`). |
 | `on_recv(cx, result)` / `on_sent(cx, result)` / `on_done(cx, result)` | Hand over the `Recv`, `Sent`, and `Done` completions that came with the stream's token. The handshake advances inside them. `on_recv` and `on_sent` return `Progress` (`established_now`, `readable`, `needs_buffers`); `on_done` returns the result of the write shutdown. |
 | `read(buf)` | Reads plaintext. `Ok(0)` once the peer sent `close_notify`; `WouldBlock` when the session has no plaintext. |
-| `resume(cx)` | Puts the next receive (and feeds held ciphertext) after `read` returned `WouldBlock`, or retries work deferred for lack of buffers. |
+| `resume(cx)` | Puts the next receive (and feeds held ciphertext) after `read` returned `WouldBlock`, or retries sends deferred for lack of buffers. |
 | `write(cx, buf)` / `flush(cx)` | Writes plaintext and sends the ciphertext. `write` returns `WouldBlock` when the session's pending ciphertext reaches the buffer limit (64 KiB by default, `set_buffer_limit`). |
 | `close_write(cx)` | Ends sending. TCP FIN goes out after the preceding ciphertext and `close_notify` (the TLS alert saying there is no more data to send) have all gone out; the result comes through `on_done`. |
 | `in_flight()` | Requests with the stream's token whose last completion has not come yet. |
@@ -538,7 +539,7 @@ Handlers must follow these four rules.
 1. **Start and hand over completions.** Call `start` once after creating the stream. Hand each completion that came with the stream's token to `on_recv`, `on_sent`, or `on_done` by its kind. The stream has no timeout, so the handler must set one with a timer. If `server` or `client` fails, take the `Sock` out of the `StartError` and close it (propagating it with `?` leaves the socket open).
 2. **Read and write where the handshake completes.** When `Progress::established_now` is set, `read` and do the deferred `write` right there. Plaintext that arrived with the last handshake message may already be in the session.
 3. **Read until `WouldBlock`, then `resume`.** When `Progress::readable` is set, `read` until `WouldBlock` (or the end or an error) and call `resume`. The stream puts the next receive only when the session's plaintext is empty and it holds no ciphertext, so stopping earlier means no receive completion comes again. If you stop earlier for your own budget, call `request_turn`, read the rest in `after_completions`, and then call `resume`.
-4. **`resume` after buffers come back.** When `Progress::needs_buffers` is set (or `write`, `flush`, or `close_write` returns `ENOBUFS`), call `resume` after buffers come back (for example in `after_completions` when `free_buffers() > 0`). Retrying right away with `request_turn` spins.
+4. **`resume` after buffers come back.** Receives wait for buffers by themselves, but sends take theirs with `alloc`. When `Progress::needs_buffers` is set (a send was deferred) or `write`, `flush`, or `close_write` returns `ENOBUFS`, call `resume` after buffers come back (for example in `after_completions` when `free_buffers() > 0`). Retrying right away with `request_turn` spins.
 
 To finish, the handler closes the socket with a token other than the stream's, keeps handing over the completions (cancellations) that come with the stream's token, and once `in_flight()` is 0, takes the held ciphertext `Buf` out with `into_parts` and releases it.
 
@@ -585,7 +586,7 @@ cargo run --release -p corgio-examples --example redis_relay -- \
 - `-threads N`: The thread count. Required.
 - `-connect-timeout-ms MS`: Target connect timeout. Default 5000.
 - `-idle-timeout-s S`: Time before closing a connection with no bytes flowing in either direction. Default 0 (never close).
-- `-stats`: Prints to stderr every second the thread count, the connection count per thread, forwards per second, handler time per `-pair` (`handler_ms`: milliseconds summed across all threads, `handler_pct`: its ratio), and the receive buffers summed across all threads (`buffers`: held/limit/deferred). Handler time is measured by the example itself; the runtime does not measure it.
+- `-stats`: Prints to stderr every second the thread count, the connection count per thread, forwards per second, handler time per `-pair` (`handler_ms`: milliseconds summed across all threads, `handler_pct`: its ratio), and the receive buffers summed across all threads (`buffers`: held/limit/deferred/waiting). Handler time is measured by the example itself; the runtime does not measure it.
 - `-tls-cert FILE -tls-key FILE`: Accepts TLS from clients (certificate chain and private key PEM, both together). Plaintext if omitted.
 - `-backend-tls -backend-ca FILE [-backend-name NAME]`: Connects to the target over TLS. `-backend-ca` (PEM of trusted CAs) is required, and `-backend-name` is the name to verify in the certificate (default: the host of `TARGET`).
 - `-cpus LIST` / `-auto fill|interleave`: Pins thread i to the ith CPU of `LIST`, or to CPUs chosen from the machine's NUMA layout (`Placement::Auto`).

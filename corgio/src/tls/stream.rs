@@ -36,8 +36,7 @@ pub struct Progress {
     /// error). True only after the handshake has finished. Call `read` until
     /// [`WouldBlock`](ErrorKind::WouldBlock), then call [`resume`](TlsStream::resume).
     pub readable: bool,
-    /// A receive or send was deferred for lack of buffers. Call [`resume`](TlsStream::resume) after buffers come
-    /// back.
+    /// A send was deferred for lack of buffers. Call [`resume`](TlsStream::resume) after buffers come back.
     pub needs_buffers: bool,
 }
 
@@ -103,10 +102,10 @@ enum Sending {
 ///
 /// Other errors are reported late.
 ///
-/// - **Receiving side**: receive errors (except `ENOBUFS`), and the TCP stream ending without `close_notify`
-///   ([`UnexpectedEof`](ErrorKind::UnexpectedEof)). [`read`](TlsStream::read) returns them after yielding all
-///   remaining plaintext. A receive error or TCP end before the handshake finishes cannot be reported through
-///   `read`, so `on_recv` returns it right away.
+/// - **Receiving side**: receive errors, and the TCP stream ending without `close_notify`
+///   ([`UnexpectedEof`](ErrorKind::UnexpectedEof)). [`read`](TlsStream::read) returns them after yielding
+///   all remaining plaintext. A receive error or TCP end before the handshake finishes cannot be reported
+///   through `read`, so `on_recv` returns it right away.
 /// - **Sending side**: send errors. The next [`write`](TlsStream::write), [`flush`](TlsStream::flush), or
 ///   [`close_write`](TlsStream::close_write) returns them. `read` does not. So the plaintext and `close_notify`
 ///   the peer sent before disconnecting can all be read first.
@@ -159,8 +158,6 @@ pub struct TlsStream {
     // The end of receiving (EOF, an error, bytes after the peer's close_notify, a TLS error) was seen. No more
     // receiving.
     recv_ended: bool,
-    // A receive ended for lack of buffers. resume re-arms it.
-    starved: bool,
     sending: Sending,
     // A receiving-side error not yet reported.
     recv_error: Option<io::Error>,
@@ -254,7 +251,6 @@ impl TlsStream {
             receiving: false,
             shutting: false,
             recv_ended: false,
-            starved: false,
             sending: Sending::Open,
             recv_error: None,
             send_error: None,
@@ -294,9 +290,7 @@ impl TlsStream {
     /// Passes in the result of a [`Recv`](crate::Completion::Recv) completion that came with the stream token.
     ///
     /// Feeds the received ciphertext to the session, sends the replies, and arms the next receive if the
-    /// conditions hold. EOF (`Ok(None)`) tells the session that the TCP stream ended. A receive that ended with
-    /// `ENOBUFS` is not an error. It reports [`Progress::needs_buffers`], and the [`resume`](TlsStream::resume)
-    /// after buffers come back re-arms it.
+    /// conditions hold. EOF (`Ok(None)`) tells the session that the TCP stream ended.
     ///
     /// # Errors
     ///
@@ -326,7 +320,6 @@ impl TlsStream {
                     ));
                 }
             }
-            Err(error) if is_no_buffers(&error) => self.starved = true,
             Err(error) => {
                 self.recv_ended = true;
                 if handshaking {
@@ -426,7 +419,6 @@ impl TlsStream {
     /// If the held ciphertext causes a TLS error, the same as [`on_recv`](TlsStream::on_recv).
     pub fn resume<M>(&mut self, cx: &mut Context<'_, M>) -> io::Result<Progress> {
         let handshaking = self.session.is_handshaking();
-        self.starved = false;
         if let Some(buf) = self.held.take() {
             self.feed(cx, buf)?;
         }
@@ -654,7 +646,7 @@ impl TlsStream {
 
     // Tries the deferred send, arms a receive if the conditions hold, and builds the progress.
     fn progress<M>(&mut self, cx: &mut Context<'_, M>, was_handshaking: bool) -> Progress {
-        let needs_buffers = self.send(cx) | self.starved;
+        let needs_buffers = self.send(cx);
         self.arm(cx);
         let established = !self.session.is_handshaking();
         Progress {
@@ -697,12 +689,7 @@ impl TlsStream {
     // Arms a receive if no ciphertext is held, no receive is armed, the session wants to receive more, and the
     // end of receiving has not been seen.
     fn arm<M>(&mut self, cx: &mut Context<'_, M>) {
-        if self.held.is_none()
-            && !self.receiving
-            && !self.recv_ended
-            && !self.starved
-            && self.session.wants_read()
-        {
+        if self.held.is_none() && !self.receiving && !self.recv_ended && self.session.wants_read() {
             #[cfg(test)]
             if self.held.is_some() {
                 count(&TLS_RECV_WHILE_HELD);
@@ -711,11 +698,6 @@ impl TlsStream {
             self.receiving = true;
         }
     }
-}
-
-// Whether this is the error of a receive that ended for lack of buffers.
-fn is_no_buffers(error: &io::Error) -> bool {
-    error.raw_os_error().is_some() && error.raw_os_error() == no_buffers().raw_os_error()
 }
 
 // Wraps a TLS error in an io::Error. Uses the same kind as rustls's `complete_io` (InvalidData).

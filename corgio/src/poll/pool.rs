@@ -62,7 +62,7 @@ impl Pool {
     }
 
     /// The accounting of receive buffers. Records the buffers handed out by receives (`received`), reports how
-    /// many are held, and counts deferred receives.
+    /// many are held, and counts how many times a receive went into the wait queue.
     pub(crate) fn recv_bufs(&self) -> RefMut<'_, RecvBufs> {
         RefMut::map(self.inner.borrow_mut(), |inner| &mut inner.recv_bufs)
     }

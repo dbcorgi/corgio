@@ -97,10 +97,11 @@ fn without_resume_nothing_more_arrives_and_with_it_everything_does() {
     }
 }
 
-// The defects this test catches: treating a receive that ended with `ENOBUFS` as a connection error; not
-// re-arming after buffers come back. The peer sends while the handler holds all of the thread's buffers.
+// The defects this test catches: a receive without buffers ending the connection or losing bytes; the stream's
+// receive not reading once buffers come back. The peer sends while the handler holds all of the thread's buffers,
+// so the stream's receive waits for buffers.
 #[test]
-fn running_out_of_buffers_then_resuming_keeps_every_byte() {
+fn running_out_of_buffers_then_returning_them_keeps_every_byte() {
     let pki = Pki::new();
     let data = payload(LEN);
     for versions in versions() {
@@ -125,14 +126,21 @@ fn running_out_of_buffers_then_resuming_keeps_every_byte() {
             client.flush().unwrap();
             client
         });
-        server.wait("needs_buffers", move |host| host.conn(id).needs_buffers > 0);
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while server.call(|_host, cx| cx.buffer_stats().waiting) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the receive never waited"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
         let (got, ended) = server.call(move |host, _cx| {
             let conn = host.conn(id);
             (conn.got.len(), conn.end.is_some() || conn.failed.is_some())
         });
         assert_eq!(got, 0, "plaintext arrived without a buffer");
         assert!(!ended, "running out of buffers ended the connection");
-        // Returns the buffers. after_completions in that round calls resume.
+        // Returns the buffers. The waiting receive reads in the next round without `resume`.
         server.call(|host, cx| {
             for buf in host.held.drain(..) {
                 cx.release(buf);
@@ -145,6 +153,48 @@ fn running_out_of_buffers_then_resuming_keeps_every_byte() {
         let got = server.call(move |host, _cx| host.conn(id).got.clone());
         assert!(got == data, "the plaintext differs");
         drop(writer.join().unwrap());
+        server.stop();
+    }
+}
+
+// The defects this test catches: a send deferred for lack of buffers not being reported (`needs_buffers`), or
+// `resume` after buffers come back not sending it. `close_write` finds no buffer, so `close_notify` stays in the
+// session, and the peer sees the end only after the `resume` with buffers.
+#[test]
+fn a_send_deferred_for_lack_of_buffers_goes_out_on_resume() {
+    use std::io::Read;
+    let pki = Pki::new();
+    for versions in versions() {
+        let server = Server::start(Some((pki.server_config(versions), Policy::COLLECT)));
+        let mut client = client(server.addr(), pki.client_config(versions));
+        finish_handshake(&mut client).unwrap();
+        let id = server.first_conn();
+        server.wait("the handshake", move |host| host.conn(id).established);
+        server.wait("the last flight", move |host| {
+            host.conn(id).tls().in_flight() == 1
+        });
+        let (closed, deferred) = server.call(move |host, cx| {
+            while let Some(buf) = cx.alloc() {
+                host.held.push(buf);
+            }
+            let tls = host.conn(id).tls();
+            let closed = tls.close_write(cx).map_err(|e| is_no_buffers(&e));
+            (closed, tls.resume(cx).unwrap().needs_buffers)
+        });
+        assert_eq!(closed, Err(true), "close_write without a buffer");
+        assert!(deferred, "the deferred send was not reported");
+        let deferred = server.call(move |host, cx| {
+            for buf in host.held.drain(..) {
+                cx.release(buf);
+            }
+            host.conn(id).tls().resume(cx).unwrap().needs_buffers
+        });
+        assert!(!deferred, "a send was deferred with buffers free");
+        // `close_notify`, then the end of the TCP stream.
+        let mut rest = Vec::new();
+        client.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+        server.wait("on_done", move |host| host.conn(id).done.is_some());
         server.stop();
     }
 }

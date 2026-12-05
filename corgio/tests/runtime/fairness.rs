@@ -239,8 +239,8 @@ fn connections_receive_alike() {
 // The defect this test catches: reading more in a round than the runtime delivers in a round.
 //
 // 80 connections pour, and the handler returns every buffer right away. If the completions the
-// runtime has read but not yet delivered pile up, they hold the whole pool and receives end with `ENOBUFS`
-// although the handler holds nothing. No receive may end.
+// runtime has read but not yet delivered pile up, they hold the whole pool, although the handler holds nothing,
+// and receives wait for buffers. No receive may end or wait.
 #[test]
 fn many_pouring_connections_keep_their_receives() {
     let mut fixture = start([true; 2]);
@@ -255,8 +255,15 @@ fn many_pouring_connections_keep_their_receives() {
             _ => None,
         })
         .collect();
+    let (reply, deferred) = mpsc::channel();
+    let ask = Job(Box::new(move |_split, cx| {
+        reply.send(cx.buffer_stats().deferred).unwrap()
+    }));
+    assert!(fixture.runtime.handle().send(0, ask).is_ok());
+    let deferred = deferred.recv_timeout(TIMEOUT).unwrap();
     fixture.stop();
     assert!(ended.is_empty(), "receives ended: {ended:?}");
+    assert_eq!(deferred, 0, "receives waited for buffers");
 }
 
 // The fraction of all received bytes that listening socket 1 received.

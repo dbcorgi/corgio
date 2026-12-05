@@ -44,9 +44,9 @@
 //! Receives and [`Context::alloc`] use the same shared pool, and [`Context::free_buffers`] is the number of free
 //! buffers in the shared pool.
 //!
-//! The error of a cancelled request is the OS's `ECANCELED` (`ERROR_OPERATION_ABORTED` on Windows), and the
-//! error of a receive that ended for lack of buffers is `ENOBUFS` (`WSAENOBUFS` on Windows). Compare them with
-//! [`std::io::Error::raw_os_error`]. A request on a closed or detached [`Sock`] does not panic; it ends with
+//! The error of a cancelled request is the OS's `ECANCELED` (`ERROR_OPERATION_ABORTED` on Windows). Compare it
+//! with [`std::io::Error::raw_os_error`]. A receive that finds no buffer waits for one instead of ending
+//! ([`Context`], "Receiving", item 2). A request on a closed or detached [`Sock`] does not panic; it ends with
 //! [`NotFound`](std::io::ErrorKind::NotFound).
 //!
 //! # Usage

@@ -1,44 +1,137 @@
-//! Receiving: a receive that ended for lack of buffers receives when re-armed even without new data, EOF always
+//! Receiving: a receive without buffers waits for them in order and leaves the last 4 to `alloc`, EOF always
 //! comes after the data once the peer finishes sending, and a reset ends with an error. One-shot receive and
 //! receive cancellation.
 
 use crate::common::*;
+use corgio::{BufferStats, Sock};
 use std::io::{ErrorKind, Write};
 use std::net::Shutdown;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+// The free buffers receives leave to `alloc`.
+const RESERVED: usize = 4;
+
+// Waits until `waiting` receives wait for buffers on thread 0, and returns the thread's buffer metrics then.
+fn wait_for_waiting(server: &Server, waiting: usize) -> BufferStats {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let stats = server.call(0, |_t, cx| cx.buffer_stats());
+        if stats.waiting == waiting {
+            return stats;
+        }
+        assert!(Instant::now() < deadline, "{stats:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+// Takes every free buffer of the thread into `held`.
+fn hold_all(t: &mut Tester, cx: &mut corgio::Context<'_, Job>) {
+    while let Some(buf) = cx.alloc() {
+        t.held.push(buf);
+    }
+}
+
+/// Defects caught: a receive without buffers ending instead of waiting, reading into the reserve, or not reading
+/// once buffers come back; wrong `waiting` and `deferred`.
 #[test]
-fn a_receive_rearmed_after_enobufs_reads_without_new_data() {
+fn a_receive_without_buffers_waits_and_reads_once_buffers_come_back() {
     let server = Server::start(1);
     let (mut client, sock) = server.accept();
     client.write_all(b"data").unwrap();
     thread::sleep(Duration::from_millis(50));
 
-    // Arming a receive while holding every buffer ends it for lack of buffers.
-    server.post(0, move |t, cx| {
-        while let Some(buf) = cx.alloc() {
-            t.held.push(buf);
-        }
-        assert_eq!(cx.free_buffers(), 0);
+    // A receive armed while every buffer is held waits.
+    server.call(0, move |t, cx| {
+        hold_all(t, cx);
         cx.recv(sock, 1);
     });
-    match server.next() {
-        Seen::Recv(1, Err(error), false) => assert!(is_no_buffers(&error), "{error}"),
-        other => panic!("{other:?}"),
+    let stats = wait_for_waiting(&server, 1);
+    assert_eq!(stats.deferred, 1);
+    assert!(server.quiet(Duration::from_millis(100)).is_none());
+
+    // Returning only the reserve does not wake it.
+    server.call(0, |t, cx| {
+        for buf in t.held.drain(..RESERVED) {
+            cx.release(buf);
+        }
+    });
+    if let Some(seen) = server.quiet(Duration::from_millis(100)) {
+        panic!("read into the reserve: {seen:?}");
     }
 
-    // Re-arming after returning the buffers receives the remaining data even if nothing new arrived meanwhile.
-    server.post(0, move |t, cx| {
+    // One buffer more, and it reads the data that was waiting, still armed.
+    server.call(0, |t, cx| cx.release(t.held.pop().unwrap()));
+    match server.next() {
+        Seen::Recv(1, Ok(Some(bytes)), true) => assert_eq!(bytes, b"data"),
+        other => panic!("{other:?}"),
+    }
+    let stats = server.call(0, |t, cx| {
         for buf in t.held.drain(..) {
             cx.release(buf);
         }
-        cx.recv(sock, 2);
+        cx.buffer_stats()
     });
-    match server.next() {
-        Seen::Recv(2, Ok(Some(bytes)), true) => assert_eq!(bytes, b"data"),
-        other => panic!("{other:?}"),
+    assert_eq!((stats.waiting, stats.deferred), (0, 1));
+}
+
+/// Defects caught: waiting receives reading out of order, a receive armed while others wait reading before
+/// them although buffers came back, or the thread going to sleep with receives waiting although a completion
+/// callback returned buffers. With 64 buffers (1 MiB), the pool never wakes the thread to release memory, so
+/// nothing else wakes it.
+#[test]
+fn waiting_receives_read_in_order_and_a_new_receive_does_not_overtake_them() {
+    let server = Server::with(
+        corgio::Builder::new()
+            .threads(1)
+            .buffer_memory(64 * 16 * 1024)
+            .listen("127.0.0.1:0".parse().unwrap()),
+    );
+    let mut clients = Vec::new();
+    let mut socks: Vec<Sock> = Vec::new();
+    for byte in b"abcd" {
+        let (mut client, sock) = server.accept();
+        client.write_all(&[*byte]).unwrap();
+        clients.push(client);
+        socks.push(sock);
     }
+    thread::sleep(Duration::from_millis(50));
+    let armed = socks.clone();
+    server.call(0, move |t, cx| {
+        hold_all(t, cx);
+        for (at, &sock) in armed[..3].iter().enumerate() {
+            cx.recv(sock, at as u64 + 1);
+        }
+    });
+    let stats = wait_for_waiting(&server, 3);
+    assert_eq!(stats.deferred, 3);
+
+    // Enough buffers for one read come back, and a fourth receive is armed in the same round.
+    let last = socks[3];
+    server.call(0, move |t, cx| {
+        for buf in t.held.drain(..=RESERVED) {
+            cx.release(buf);
+        }
+        cx.recv(last, 4);
+    });
+    let mut order = Vec::new();
+    while order.len() < 4 {
+        match server.next() {
+            Seen::Recv(token, Ok(Some(bytes)), true) => {
+                assert_eq!(bytes, [b'a' + token as u8 - 1]);
+                order.push(token);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(order, [1, 2, 3, 4]);
+    wait_for_waiting(&server, 0);
+    server.call(0, |t, cx| {
+        for buf in t.held.drain(..) {
+            cx.release(buf);
+        }
+    });
+    drop(clients);
 }
 
 #[test]
@@ -288,10 +381,10 @@ fn a_reset_racing_a_cancel_ends_the_old_receive_with_the_reset() {
     drop(client_x);
 }
 
-/// Defect caught: the handler holds every received buffer and the shared pool is exhausted, but the receive is
-/// silently deferred and the handler waits forever. An exhausted shared pool gives `ENOBUFS`.
+/// Defects caught: a receive reading the last buffers so that `alloc` finds none, or not reading again once the
+/// handler returns what it held. The handler holds every received buffer while the peer keeps sending.
 #[test]
-fn receiving_until_the_pool_is_empty_ends_with_enobufs() {
+fn receives_stop_at_the_reserve_and_alloc_still_gets_it() {
     // Starts with 64 buffers (1 MiB) so that they run out quickly.
     let server = Server::with(
         corgio::Builder::new()
@@ -308,66 +401,178 @@ fn receiving_until_the_pool_is_empty_ends_with_enobufs() {
         let _ = client.write_all(&vec![7; 4 << 20]);
         client
     });
-    loop {
-        match server.next() {
-            Seen::Recv(1, Ok(Some(_)), true) => {}
-            Seen::Recv(1, Err(error), false) => {
-                assert!(is_no_buffers(&error), "{error}");
-                break;
-            }
+    let stats = wait_for_waiting(&server, 1);
+    assert_eq!((stats.held, stats.in_use), (64 - RESERVED, 64 - RESERVED));
+    let mut received = 0;
+    for seen in server.seen.try_iter() {
+        match seen {
+            Seen::Recv(1, Ok(Some(_)), true) => received += 1,
             other => panic!("{other:?}"),
         }
     }
-    let free = server.call(0, |t, cx| {
+    assert_eq!(received, 64 - RESERVED);
+
+    // `alloc` gets the reserve.
+    let (free, allocated) = server.call(0, |t, cx| {
+        let free = cx.free_buffers();
+        let mut allocated = 0;
+        while let Some(buf) = cx.alloc() {
+            t.held.push(buf);
+            allocated += 1;
+        }
+        (free, allocated)
+    });
+    assert_eq!((free, allocated), (RESERVED, RESERVED));
+
+    // Once the held buffers come back, the waiting receive reads again.
+    server.call(0, |t, cx| {
         t.keep = None;
         for buf in t.held.drain(..) {
             cx.release(buf);
         }
-        cx.free_buffers()
     });
-    assert_eq!(free, 64);
+    match server.next() {
+        Seen::Recv(1, Ok(Some(_)), true) => {}
+        other => panic!("{other:?}"),
+    }
     drop(writer);
 }
 
-/// Defect caught: with the shared pool exhausted, the `ENOBUFS` of a receive armed right after a `cancel_recv`
-/// overtakes the cancelled receive's `ECANCELED` and the cancel's `Done`.
+/// Defects caught: a receive that read once after waiting not being read again although its socket has more
+/// (it must go back to the read queue as an armed receive does), or staying marked as waiting. The peer sends
+/// 64 KiB once and nothing after, so no new event comes for the rest.
 #[test]
-fn enobufs_of_a_rearmed_receive_comes_after_the_cancel() {
-    let server = Server::with(
-        corgio::Builder::new()
-            .threads(1)
-            .buffer_memory(64 * 16 * 1024)
-            .listen("127.0.0.1:0".parse().unwrap()),
-    );
-    let (client, sock) = server.accept();
+fn a_receive_that_waited_reads_everything_left_without_new_data() {
+    const LEN: usize = 64 * 1024;
+    let server = Server::start(1);
+    let (mut client, sock) = server.accept();
+    client.write_all(&vec![7; LEN]).unwrap();
+    thread::sleep(Duration::from_millis(50));
     server.call(0, move |t, cx| {
-        while let Some(buf) = cx.alloc() {
-            t.held.push(buf);
-        }
+        hold_all(t, cx);
         cx.recv(sock, 1);
-        cx.cancel_recv(sock, 2);
-        cx.recv(sock, 3);
     });
-    let mut order = Vec::new();
-    while order.len() < 3 {
-        match server.next() {
-            Seen::Recv(1, Err(error), false) => {
-                assert!(is_canceled(&error), "{error}");
-                order.push(1);
-            }
-            Seen::Done(2, Ok(())) => order.push(2),
-            Seen::Recv(3, Err(error), false) => {
-                assert!(is_no_buffers(&error), "{error}");
-                order.push(3);
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-    assert_eq!(order, [1, 2, 3]);
+    wait_for_waiting(&server, 1);
     server.call(0, |t, cx| {
         for buf in t.held.drain(..) {
             cx.release(buf);
         }
     });
+    let mut received = 0;
+    while received < LEN {
+        match server.next() {
+            Seen::Recv(1, Ok(Some(bytes)), true) => received += bytes.len(),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(received, LEN);
+    // The receive is an armed one again: it can be cancelled.
+    server.call(0, move |_t, cx| cx.cancel_recv(sock, 2));
+    match server.next() {
+        Seen::Recv(1, Err(error), false) => assert!(is_canceled(&error), "{error}"),
+        other => panic!("{other:?}"),
+    }
+    match server.next() {
+        Seen::Done(2, Ok(())) => {}
+        other => panic!("{other:?}"),
+    }
     drop(client);
+}
+
+/// Defect caught: a read that may fill several buffers taking buffers out of the reserve. With seven buffers
+/// free and 64 KiB to read, the first read takes one buffer and fills it, so the next read may fill four; it
+/// must take only the two above the reserve.
+#[test]
+fn a_read_of_several_buffers_leaves_the_reserve() {
+    let server = Server::start(1);
+    let (mut client, sock) = server.accept();
+    client.write_all(&vec![7; 64 * 1024]).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    server.call(0, move |t, cx| {
+        hold_all(t, cx);
+        for buf in t.held.drain(..RESERVED + 3) {
+            cx.release(buf);
+        }
+        t.keep = Some(1);
+        cx.recv(sock, 1);
+    });
+    let deadline = Instant::now() + TIMEOUT;
+    let (stats, free) = loop {
+        let now = server.call(0, |_t, cx| (cx.buffer_stats(), cx.free_buffers()));
+        if now.0.held >= 3 {
+            break now;
+        }
+        assert!(Instant::now() < deadline, "{now:?}");
+        thread::sleep(Duration::from_millis(5));
+    };
+    assert_eq!((stats.held, free), (3, RESERVED));
+    wait_for_waiting(&server, 1);
+    server.call(0, |t, cx| {
+        t.keep = None;
+        for buf in t.held.drain(..) {
+            cx.release(buf);
+        }
+    });
+    drop(client);
+}
+
+// Arms receive 1 on a fresh connection, then checks `detach`, cancels it, arms receive 3, and closes the socket
+// with token 4. With `hold`, every buffer is held first, so both receives wait for buffers. Returns what the
+// handler saw.
+fn end_a_receive(hold: bool) -> Vec<Seen> {
+    let server = Server::start(1);
+    let (client, sock) = server.accept();
+    server.call(0, move |t, cx| {
+        if hold {
+            hold_all(t, cx);
+        }
+        cx.recv(sock, 1);
+    });
+    let waiting = usize::from(hold);
+    wait_for_waiting(&server, waiting);
+    let detached = server.call(0, move |_t, cx| {
+        cx.detach(sock).map(drop).map_err(|e| e.kind())
+    });
+    assert_eq!(detached, Err(ErrorKind::ResourceBusy));
+    let mut seen = Vec::new();
+    server.call(0, move |_t, cx| cx.cancel_recv(sock, 2));
+    seen.extend([server.next(), server.next()]);
+    assert_eq!(server.call(0, |_t, cx| cx.buffer_stats().waiting), 0);
+    server.call(0, move |_t, cx| cx.recv(sock, 3));
+    wait_for_waiting(&server, waiting);
+    server.call(0, move |_t, cx| {
+        cx.close(sock, 4);
+    });
+    seen.extend([server.next(), server.next()]);
+    let stats = server.call(0, |t, cx| {
+        for buf in t.held.drain(..) {
+            cx.release(buf);
+        }
+        cx.buffer_stats()
+    });
+    assert_eq!(stats.waiting, 0);
+    drop(client);
+    seen
+}
+
+/// Defects caught: `cancel_recv` or `close` of a receive waiting for buffers giving other completions, or in
+/// another order, than for an armed receive, leaving it in the wait queue, or `detach` taking its socket.
+#[test]
+fn cancel_close_and_detach_of_a_waiting_receive_match_an_armed_one() {
+    let waiting = end_a_receive(true);
+    let armed = end_a_receive(false);
+    assert_eq!(format!("{waiting:?}"), format!("{armed:?}"));
+    let [first, second, third, fourth] = &waiting[..] else {
+        panic!("{waiting:?}");
+    };
+    assert!(
+        matches!(first, Seen::Recv(1, Err(e), false) if is_canceled(e)),
+        "{first:?}"
+    );
+    assert!(matches!(second, Seen::Done(2, Ok(()))), "{second:?}");
+    assert!(
+        matches!(third, Seen::Recv(3, Err(e), false) if is_canceled(e)),
+        "{third:?}"
+    );
+    assert!(matches!(fourth, Seen::Done(4, Ok(()))), "{fourth:?}");
 }

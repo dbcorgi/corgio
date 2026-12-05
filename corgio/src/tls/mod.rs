@@ -27,10 +27,11 @@
 //!    and it holds no ciphertext, so if the handler stops before that, no further receive completion comes. If it
 //!    stops before that because of a budget, call [`request_turn`](crate::Context::request_turn), finish
 //!    reading in [`after_completions`](crate::Handler::after_completions), then call `resume`.
-//! 4. **`resume` after buffers come back.** On [`Progress::needs_buffers`] (or when `write`, `flush`, or
-//!    `close_write` returns `ENOBUFS`), call `resume` after buffers come back (for example, in
-//!    `after_completions` when [`free_buffers`](crate::Context::free_buffers)` > 0`). Retrying right away with
-//!    `request_turn` only spins.
+//! 4. **`resume` after buffers come back.** Receives wait for buffers by themselves, but sends take theirs with
+//!    [`alloc`](crate::Context::alloc). On [`Progress::needs_buffers`] (a send of handshake messages, alerts, or
+//!    ciphertext was deferred) or when `write`, `flush`, or `close_write` returns `ENOBUFS`, call `resume`
+//!    after buffers come back (for example, in `after_completions` when
+//!    [`free_buffers`](crate::Context::free_buffers)` > 0`). Retrying right away with `request_turn` only spins.
 //!
 //! To shut down, the handler `close`s the socket with a token other than the stream token, keeps passing on the
 //! completions (cancellations) that then come with the stream token, and once [`in_flight`](TlsStream::in_flight)
@@ -57,7 +58,7 @@
 //! struct Conn {
 //!     tls: TlsStream,
 //!     received: usize,
-//!     // Some work was deferred for lack of buffers (rule 4).
+//!     // A send was deferred for lack of buffers (rule 4).
 //!     starved: bool,
 //!     // The socket is closing.
 //!     closing: bool,
@@ -157,7 +158,7 @@
 //!     }
 //!
 //!     fn after_completions(&mut self, cx: &mut Context<'_, ()>) {
-//!         // Rule 4: once buffers are back, finish the deferred work with `resume`.
+//!         // Rule 4: once buffers are back, finish the deferred sends with `resume`.
 //!         let starved: Vec<u64> = self
 //!             .conns
 //!             .iter()

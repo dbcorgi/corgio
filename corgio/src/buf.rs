@@ -29,13 +29,19 @@ pub(crate) const MAX_BUFFER_SIZE: usize = 512 * 1024;
 const MIN_BUFFER_COUNT: usize = 64;
 const MAX_BUFFER_COUNT: usize = 1 << 16;
 
+/// The number of free buffers receives leave to [`Context::alloc`](crate::Context::alloc): a receive reads only
+/// while more than this many buffers are free, and otherwise waits. A thread always has more buffers than this.
+pub(crate) const RESERVED_BUFS: usize = 4;
+
+const _: () = assert!(MIN_BUFFER_COUNT > RESERVED_BUFS);
+
 /// The buffer size and count per thread, and the number of buffers read at once after a full read. They are
 /// validated and set when the runtime starts ([`Sizes::new`]) and do not change while the thread runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Sizes {
     /// The bytes of one buffer. One receive completion carries at most this much.
     pub(crate) buffer: usize,
-    /// The buffer count per thread. If it is too small, receives end with `ENOBUFS` and [`Context::alloc`]
+    /// The buffer count per thread. If it is too small, receives wait for buffers and [`Context::alloc`]
     /// returns `None`, but nothing goes wrong.
     ///
     /// [`Context::alloc`]: crate::Context::alloc
@@ -220,8 +226,8 @@ impl BufState {
     }
 }
 
-/// Buffer metrics of the whole thread: the receive buffer count, its limit, the deferred receive count, and the
-/// count of buffers in use. Given by [`Context::buffer_stats`](crate::Context::buffer_stats).
+/// Buffer metrics of the whole thread: the receive buffer count, its limit, the receives waiting for buffers,
+/// and the count of buffers in use. Given by [`Context::buffer_stats`](crate::Context::buffer_stats).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferStats {
@@ -230,9 +236,14 @@ pub struct BufferStats {
     pub held: usize,
     /// The limit on `held`: the thread's buffer count.
     pub limit: usize,
-    /// The number of times a receive was deferred for lack of buffers: the shared pool ran out and the receive
-    /// ended with `ENOBUFS`.
+    /// The number of times a receive went into the thread's wait queue for buffers: it was about to read when
+    /// only the reserve (4 buffers) or fewer were free.
     pub deferred: u64,
+    /// The number of receives waiting for buffers now. They read, in the order they started waiting, once more
+    /// than the reserve (4 buffers) is free. A value that stays above 0 while the thread is idle means the
+    /// handler holds the buffers those receives wait for, or dropped them without
+    /// [`Context::release`](crate::Context::release).
+    pub waiting: usize,
     /// The number of the thread's buffers that are not free right now, whoever has them: handed out by a
     /// receive, taken with [`Context::alloc`](crate::Context::alloc), or being sent. It is the thread's buffer
     /// count minus the free count. A value that does not come back down when the thread is idle counts buffers
@@ -241,13 +252,13 @@ pub struct BufferStats {
 }
 
 /// The receive buffer accounting of the thread: which buffers were handed over by receives, how many of them are
-/// held, and how many receives were deferred.
+/// held, and how many times a receive went into the wait queue.
 pub(crate) struct RecvBufs {
     // For each buffer, whether it was handed over by a receive and not returned.
     received: Box<[bool]>,
     // The total of buffers handed over by receives and not returned.
     held: usize,
-    // The total of deferred receives.
+    // The number of times a receive went into the wait queue.
     deferred: u64,
 }
 
@@ -274,12 +285,13 @@ impl RecvBufs {
         }
     }
 
-    /// A receive was deferred for lack of buffers (it ended with `ENOBUFS`).
+    /// A receive went into the wait queue for buffers.
     pub(crate) fn defer(&mut self) {
         self.deferred += 1;
     }
 
-    /// The total of buffers handed over by receives and not returned, and the total of deferred receives.
+    /// The total of buffers handed over by receives and not returned, and the number of times a receive went
+    /// into the wait queue.
     pub(crate) fn totals(&self) -> (usize, u64) {
         (self.held, self.deferred)
     }
@@ -306,8 +318,9 @@ pub struct Buffers {
 }
 
 impl Buffers {
-    /// Takes an empty buffer to hold bytes to send. `None` if no buffers are left. In that case, retry after the
-    /// next completion arrives (usually `Sent`, or after returning a received buffer).
+    /// Takes an empty buffer to hold bytes to send. It may take the last buffers, which receives leave free
+    /// ([`Context`](crate::Context), "Receiving", item 2). `None` if no buffers are left. In that case, retry
+    /// after the next completion arrives (usually `Sent`, or after returning a received buffer).
     pub fn alloc(&self) -> Option<Buf> {
         self.pool
             .take()
@@ -339,7 +352,7 @@ impl Buffers {
     }
 
     /// The number of free buffers in the shared pool. Receives and [`alloc`](Buffers::alloc) share this pool. If
-    /// it is 0, a receive can end with `ENOBUFS`.
+    /// it is 4 or less, receives wait for buffers.
     pub fn free(&self) -> usize {
         self.pool.free()
     }

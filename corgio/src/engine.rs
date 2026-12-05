@@ -24,11 +24,13 @@ pub(crate) trait Engine {
     fn detach(&mut self, sock: Sock) -> (io::Result<std::net::TcpStream>, bool);
 
     /// Arms a receive on the socket. Each received buffer arrives as `Recv`; with `once`, the receive ends after
-    /// one buffer. For a dead number it is `Recv(Err(NotFound), false)`. Panics if a receive is already pending.
+    /// one buffer. Without buffers to read into, it waits for them. For a dead number it is
+    /// `Recv(Err(NotFound), false)`. Panics if a receive is already pending.
     fn recv(&mut self, sock: Sock, token: u64, once: bool);
 
-    /// Cancels the receive pending on the socket: it ends with `Recv(Err(ECANCELED), false)`, and this request with
-    /// `Done(Ok(()))`. If no receive is pending, or for a dead number, this request ends with `Done(Err(NotFound))`.
+    /// Cancels the receive pending (armed or waiting for buffers) on the socket: it ends with
+    /// `Recv(Err(ECANCELED), false)`, and this request with `Done(Ok(()))`. If no receive is pending, or for a dead
+    /// number, this request ends with `Done(Err(NotFound))`.
     fn cancel_recv(&mut self, sock: Sock, token: u64);
 
     /// Sends the used range of `buf`. The result arrives as `Sent`, and until then the buffer is sending. For a

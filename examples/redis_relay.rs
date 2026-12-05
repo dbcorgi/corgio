@@ -20,8 +20,7 @@
 //! held buffers have all been sent in turn, the receive is re-armed. A cancelled receive is not an error. So the
 //! buffers each direction holds are only the one being sent and those received before the cancel took effect.
 //!
-//! A direction whose receive ended for lack of buffers (`ENOBUFS`) is re-armed in `after_completions` of the round
-//! in which buffers came back.
+//! A receive that finds no buffer waits for one in the runtime and needs nothing from the handler.
 //!
 //! TLS is enabled per side. With `-tls-cert` and `-tls-key`, the client's TLS is terminated here; with
 //! `-backend-tls`, the proxy connects to the target over TLS. A side without TLS stays plaintext. On a TLS side,
@@ -30,7 +29,7 @@
 //! passed to the stream by kind (`Recv`/`Sent`/`Done`). There are four differences.
 //! - The direction receiving from a TLS side reads the plaintext the stream reports into an `alloc`ed buffer and
 //!   passes it to the other side like a received buffer. If the direction holds buffers, reading stops. If there
-//!   is no buffer, it is handled like a direction stopped for lack of buffers.
+//!   is no buffer, the connection is tried again in `after_completions` once buffers come back.
 //! - The direction sending to a TLS side writes the buffer's bytes into the stream and returns buffers fully
 //!   accepted. If the stream accepts no more (`WouldBlock`), the buffer is held, the direction's receive stops,
 //!   and the rest is written when that stream's send finishes.
@@ -78,6 +77,11 @@ const CONNECT: u64 = 2;
 // Close, write shutdown, receive cancel.
 const OTHER: u64 = 3;
 
+// The data of a thread's stats timer (`-stats`). A connection's timer carries its slot, which is below 2^24.
+const STATS_TIMER: usize = usize::MAX;
+// How often a thread records its buffer stats.
+const STATS_PERIOD: Duration = Duration::from_secs(1);
+
 const SLOT_BITS: u32 = 24;
 const GENERATION_BITS: u32 = 21;
 
@@ -106,9 +110,9 @@ struct Counters {
     // Per `-pair`, the time this thread spent running that `-pair`'s connections (nanoseconds). Measured only with
     // `-stats`.
     pair_nanos: Box<[AtomicU64]>,
-    // The last value of this thread's receive buffer stats (`Context::buffer_stats`): held count, limit, and number
-    // of deferred receives. Recorded only with `-stats`.
-    buffers: [AtomicU64; 3],
+    // The last value of this thread's receive buffer stats (`Context::buffer_stats`): held count, limit, how many
+    // times a receive went into the wait queue, and receives waiting now. Recorded only with `-stats`.
+    buffers: [AtomicU64; 4],
 }
 
 impl Counters {
@@ -193,9 +197,9 @@ struct Relay {
     slots: Vec<Slot>,
     // Free slots.
     free: Vec<usize>,
-    // (slot, generation, side) stopped for lack of buffers: a plaintext side whose receive ended, or a connection
-    // whose stream is to `resume` when buffers come back.
-    starved: Vec<(usize, u32, usize)>,
+    // (slot, generation) of a connection to run again when buffers come back: its TLS stream deferred a send for
+    // lack of buffers, or no buffer could be `alloc`ed to read plaintext from it.
+    starved: Vec<(usize, u32)>,
     connect_timeout: Duration,
     idle_timeout: Option<Duration>,
     stats: bool,
@@ -288,7 +292,7 @@ impl Relay {
         (slot, generation): (usize, u32),
         s: usize,
         buf: Buf,
-        starved: &mut Vec<(usize, u32, usize)>,
+        starved: &mut Vec<(usize, u32)>,
     ) {
         if conn.tls[1 - s].is_some() {
             conn.dirs[s].waiting.push_back(buf);
@@ -308,7 +312,7 @@ impl Relay {
         conn: &mut Conn,
         (slot, generation): (usize, u32),
         s: usize,
-        starved: &mut Vec<(usize, u32, usize)>,
+        starved: &mut Vec<(usize, u32)>,
     ) {
         let Some(tls) = conn.tls[1 - s].as_mut() else {
             return;
@@ -329,7 +333,7 @@ impl Relay {
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => return,
-                Err(e) if is_no_buffers(&e) => return starved.push((slot, generation, s)),
+                Err(e) if is_no_buffers(&e) => return starved.push((slot, generation)),
                 Err(_) => return conn.broken = true,
             }
         }
@@ -343,7 +347,7 @@ impl Relay {
         conn: &mut Conn,
         (slot, generation): (usize, u32),
         s: usize,
-        starved: &mut Vec<(usize, u32, usize)>,
+        starved: &mut Vec<(usize, u32)>,
     ) {
         let dir = &mut conn.dirs[s];
         if dir.eof && !dir.done && dir.sending.is_none() && dir.waiting.is_empty() {
@@ -351,7 +355,7 @@ impl Relay {
             match conn.tls[1 - s].as_mut() {
                 Some(tls) => match tls.close_write(cx) {
                     Ok(()) => {}
-                    Err(e) if is_no_buffers(&e) => starved.push((slot, generation, s)),
+                    Err(e) if is_no_buffers(&e) => starved.push((slot, generation)),
                     Err(_) => conn.broken = true,
                 },
                 None => {
@@ -470,7 +474,6 @@ impl Relay {
                         Relay::finish(cx, conn, (slot, generation), s, starved);
                     }
                     Err(e) if conn.closing || e.kind() == ErrorKind::NotFound => {}
-                    Err(e) if is_no_buffers(&e) => starved.push((slot, generation, s)),
                     // A receive we cancelled because of held buffers. If the held buffers have all been sent in
                     // the meantime, it is re-armed here; otherwise the `Sent` that finishes sending them re-arms
                     // it.
@@ -565,7 +568,7 @@ impl Relay {
                     Err(e) => e.kind() != ErrorKind::WouldBlock,
                 });
         if short {
-            self.starved.push((slot, generation, CLIENT));
+            self.starved.push((slot, generation));
         }
         if conn.broken || finished {
             return self.close(cx, slot, generation);
@@ -674,7 +677,7 @@ impl Relay {
         progress: Progress,
     ) {
         if progress.needs_buffers {
-            self.starved.push((slot, generation, s));
+            self.starved.push((slot, generation));
         }
         if progress.established_now {
             self.ready(cx, slot, generation);
@@ -734,7 +737,7 @@ impl Relay {
                 return;
             };
             let Some(mut buf) = cx.alloc() else {
-                return self.starved.push((slot, generation, s));
+                return self.starved.push((slot, generation));
             };
             let read = tls.read(&mut buffers.spare(&mut buf));
             match read {
@@ -754,7 +757,7 @@ impl Relay {
                     match tls.resume(cx) {
                         Ok(progress) => {
                             if progress.needs_buffers {
-                                self.starved.push((slot, generation, s));
+                                self.starved.push((slot, generation));
                             }
                             if !progress.readable {
                                 return;
@@ -795,8 +798,8 @@ impl Relay {
         }
     }
 
-    // Buffers came back. Lets the TLS streams do the work they deferred for lack of buffers (receive, send) and
-    // runs both directions again.
+    // Buffers came back. Lets the TLS streams do the work they deferred for lack of buffers (sends) and runs both
+    // directions again.
     fn revive(&mut self, cx: &mut Context<'_, ()>, slot: usize, generation: u32) {
         for s in [CLIENT, BACKEND] {
             let Some(conn) = live(&mut self.slots, slot, generation) else {
@@ -815,7 +818,7 @@ impl Relay {
     }
 }
 
-// Whether a receive ended for lack of buffers (`ENOBUFS`, `WSAENOBUFS` on Windows).
+// Whether a TLS stream's `write`, `flush`, or `close_write` found no buffer (`ENOBUFS`, `WSAENOBUFS` on Windows).
 fn is_no_buffers(error: &io::Error) -> bool {
     #[cfg(unix)]
     let code = libc::ENOBUFS;
@@ -859,39 +862,40 @@ impl Handler for Relay {
         }
     }
 
-    // Re-arms receives stopped for lack of buffers if there are buffers. For a connection with a TLS side,
-    // `resume`s the stream and runs both directions again. If there are no buffers, checks again in the next round
-    // (after buffers come back).
+    // If there are buffers, `resume`s the TLS streams that deferred work for lack of buffers and runs both
+    // directions again. If there are no buffers, checks again in the next round (after buffers come back).
     fn after_completions(&mut self, cx: &mut Context<'_, ()>) {
-        if self.stats {
-            let counters = &self.counters[cx.thread()];
-            let stats = cx.buffer_stats();
-            let values = [stats.held as u64, stats.limit as u64, stats.deferred];
-            for (slot, value) in counters.buffers.iter().zip(values) {
-                slot.store(value, Relaxed);
-            }
-        }
         while cx.free_buffers() > 0 {
-            let Some((slot, generation, s)) = self.starved.pop() else {
+            let Some((slot, generation)) = self.starved.pop() else {
                 return;
             };
-            let Some(conn) = live(&mut self.slots, slot, generation) else {
+            if live(&mut self.slots, slot, generation).is_none() {
                 continue;
-            };
-            if conn.tls.iter().any(Option::is_some) {
-                self.revive(cx, slot, generation);
-            } else {
-                let dir = &conn.dirs[s];
-                if !dir.receiving && !dir.eof && dir.waiting.is_empty() {
-                    Relay::recv(cx, conn, slot, generation, s);
-                }
             }
+            self.revive(cx, slot, generation);
             self.check(cx, slot, generation);
         }
     }
 
-    // A connection's timer fired. `slot` is the connection slot attached when the timer was set.
+    // A connection's timer fired; `slot` is the connection slot attached when the timer was set. Or, with `-stats`,
+    // the thread's stats timer fired: it records the buffer stats. Receives waiting for buffers call nothing in
+    // the handler, so only a timer sees them while nothing else happens on the thread.
     fn timer(&mut self, cx: &mut Context<'_, ()>, timer: TimerId, slot: usize) {
+        if slot == STATS_TIMER {
+            let stats = cx.buffer_stats();
+            let values = [
+                stats.held as u64,
+                stats.limit as u64,
+                stats.deferred,
+                stats.waiting as u64,
+            ];
+            let counters = &self.counters[cx.thread()];
+            for (slot, value) in counters.buffers.iter().zip(values) {
+                slot.store(value, Relaxed);
+            }
+            cx.set_timer_after(STATS_PERIOD, STATS_TIMER);
+            return;
+        }
         let Some(entry) = self.slots.get(slot) else {
             return;
         };
@@ -927,7 +931,8 @@ impl Handler for Relay {
 
 // Every second, prints the thread count, the connection count per thread, the number of forwards in that second,
 // and the time spent per `-pair`. These are values the handler measured on its own calls. It also prints the
-// receive buffer stats summed over all threads (held count, limit, number of deferred receives).
+// receive buffer stats summed over all threads (held count, limit, times a receive went into the wait queue,
+// receives waiting now).
 fn stats(counters: &[Counters]) -> ! {
     let pairs = counters[0].pair_nanos.len();
     loop {
@@ -954,14 +959,15 @@ fn stats(counters: &[Counters]) -> ! {
             .iter()
             .map(|&nanos| format!("{:.1}", nanos as f64 * 100.0 / total))
             .collect();
-        let [held, limit, deferred] = [0, 1, 2].map(|at| {
+        let [held, limit, deferred, waiting] = [0, 1, 2, 3].map(|at| {
             counters
                 .iter()
                 .map(|c| c.buffers[at].load(Relaxed))
                 .sum::<u64>()
         });
         eprintln!(
-            "stats threads={} conns={} forwards={} handler_ms={} handler_pct={} buffers={held}/{limit}/{deferred}",
+            "stats threads={} conns={} forwards={} handler_ms={} handler_pct={} \
+             buffers={held}/{limit}/{deferred}/{waiting}",
             counters.len(),
             conns.join(","),
             forwards,
@@ -999,7 +1005,7 @@ fn usage() -> ! {
          [-buffer-size BYTES] [-buffer-memory BYTES]\n\
          -stats: every second, per -pair in the order given, handler_ms = time the handler spent on \
          that pair's connections summed over all threads, handler_pct = its part of the total, \
-         buffers = held/limit/deferred receive buffers summed over all threads\n\
+         buffers = held/limit/deferred/waiting receive buffers summed over all threads\n\
          -cpus: comma-separated CPU numbers (e.g. 0,1,2,3); thread i is pinned to the i-th CPU\n\
          -auto: pin threads on CPUs chosen from the machine topology, NUMA nodes filled one by one \
          (fill) or taken in turn (interleave)\n\
@@ -1250,7 +1256,10 @@ fn main() -> io::Result<()> {
         let (targets, counters) = (Arc::clone(&targets), Arc::clone(&counters));
         let (connect_timeout, idle_timeout, stats) =
             (args.connect_timeout, args.idle_timeout, args.stats);
-        builder.start(move |_cx| {
+        builder.start(move |cx| {
+            if stats {
+                cx.set_timer_after(STATS_PERIOD, STATS_TIMER);
+            }
             relay(
                 &targets,
                 &client_tls,

@@ -54,14 +54,15 @@ socket2 = "0.6"
 [target.'cfg(unix)'.dev-dependencies]
 # Used by the tests in src/poll/listen.rs and src/sock.rs to compare hand-written errno values, by
 # tests/accept_retry.rs to lower the file descriptor limit, by tests/signal.rs to send signals to threads, and by
-# tests/runtime and tests/tls to compare the error numbers for cancellation (ECANCELED) and buffer shortage
-# (ENOBUFS).
+# tests/runtime and tests/tls to compare the error numbers for cancellation (ECANCELED) and, in tests/tls, buffer
+# shortage (ENOBUFS).
 libc = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]
 # Used by the tests in src/poll/listen.rs and src/sock.rs to compare hand-written error numbers, by
 # tests/runtime/placement.rs to check threads' CPU pinning with GetThreadGroupAffinity, and by tests/runtime and
-# tests/tls to compare the error numbers for cancellation and buffer shortage. The same version mio uses.
+# tests/tls to compare the error numbers for cancellation and, in tests/tls, buffer shortage. The same version mio
+# uses.
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinSock", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
 # The two test directories are each one binary with submodules. They are skipped if a needed feature is off.

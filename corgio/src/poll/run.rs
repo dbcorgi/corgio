@@ -1,11 +1,12 @@
 //! The event loop. Each thread uses its own Poll alone.
 //!
 //! One round goes like this: get a batch of events from Poll (without waiting if completions to deliver, sockets
-//! to read, a requested turn, messages, or connections to accept remain), check the run state (end on stop; close
-//! the listening sockets once on a request to stop listening), fire due timers, mark sockets from the events to
-//! move pending requests forward, accept on the listening sockets, take messages up to the limit, read each socket
-//! with a receive armed once, deliver completions up to the limit, and then call `after_completions` if anything
-//! was delivered to the handler in that round.
+//! to read, receives waiting while buffers are free, a requested turn, messages, or connections to accept
+//! remain), check the run state (end on stop; close the listening sockets once on a request to stop listening),
+//! fire due timers, mark sockets from the events to move pending requests forward, accept on the listening
+//! sockets, take messages up to the limit, read the receives waiting for buffers while buffers are free and then
+//! each socket with a receive armed once, deliver completions up to the limit, and then call `after_completions`
+//! if anything was delivered to the handler in that round.
 //!
 //! Waiting and the message limit come from `wait` (`wait::wait`, `wait::poll_timeout`, `INBOX_BATCH`). The run
 //! state is loaded once per round, only right after returning from Poll.
@@ -495,8 +496,8 @@ mod tests {
     }
 
     // The loop does not spin even with the pool emptied and a connection with a receive armed. When data
-    // arrives, that receive ends for lack of buffers (the handler does not re-arm it), and the loop does not spin
-    // after that either. Re-arming after returning the buffers receives that data.
+    // arrives, that receive waits for buffers, and the loop sleeps while it waits. Returning the buffers, with no
+    // new request, receives that data.
     #[test]
     fn running_out_of_buffers_with_a_receive_pending_does_not_spin() {
         let (runtime, seen) = start(
@@ -531,12 +532,12 @@ mod tests {
             seen.try_recv().is_err(),
             "nothing is received without a buffer"
         );
+        assert_eq!(call(&runtime, 0, |_probe, cx| cx.buffer_stats().waiting), 1);
 
         call(&runtime, 0, |probe, cx| {
             for buf in probe.held.drain(..) {
                 cx.release(buf);
             }
-            cx.recv(probe.socks[0], 0);
         });
         assert_eq!(seen.recv_timeout(TIMEOUT).unwrap(), b"x");
 

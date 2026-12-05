@@ -92,7 +92,7 @@ pub trait Handler {
 
     /// Called once at the end of a round of the loop if that round delivered anything to the handler
     /// (completions, accepts, messages, timers) or there was a [`Context::request_turn`]. Do work that is needed
-    /// only once per round here (processing batched work, re-arming receives that were waiting for buffers).
+    /// only once per round here (processing batched work, retrying sends that found no buffer with `alloc`).
     ///
     /// The default implementation does nothing.
     fn after_completions(&mut self, cx: &mut Context<'_, Self::Message>) {
@@ -140,13 +140,18 @@ pub trait Handler {
 ///
 ///    The handler gets at most 256 completions per round; the rest are delivered first in the next round.
 ///    Sends, timers, messages, and accepts are not held back by receiving.
-/// 2. **Out of buffers.** Receives and [`alloc`](Context::alloc) take buffers from the thread's shared pool. A
-///    receive ends with `Recv(Err(ENOBUFS), false)` when the shared pool runs out.
-///    [`buffer_stats`](Context::buffer_stats) gives the thread's `held`, `limit`, `deferred`, and `in_use`.
+/// 2. **Out of buffers.** Receives and [`alloc`](Context::alloc) take buffers from the thread's shared pool.
+///    Receives leave the last 4 buffers to `alloc` (a thread has at least 64). A receive about to read when 4 or
+///    fewer buffers are free stays armed and goes to the back of the thread's wait queue. Once more than 4
+///    buffers are free, waiting receives read in the order they started waiting, at the round's reading step. A
+///    waiting receive sees the peer's end or a reset only once a buffer comes back and it reads. A thread whose
+///    receives all wait sleeps until buffers come back. [`buffer_stats`](Context::buffer_stats) gives the
+///    thread's `held`, `limit`, `deferred`, `waiting`, and `in_use`.
 ///
 ///    **Do not hold a received [`Buf`] while waiting for the rest of a message.** Copy large messages into
 ///    application memory and return the `Buf` right away. If you wait while holding buffers, the pool runs out
-///    and receives end with `ENOBUFS`. A growing `deferred` means this state. If the pool is not enough, raise
+///    and receives wait without end. A `waiting` that stays above 0 means this state; only the handler can end it
+///    by returning buffers or closing connections. If the pool is not enough, raise
 ///    [`Builder::buffer_memory`](crate::Builder::buffer_memory).
 pub struct Context<'a, M> {
     pub(crate) socks: &'a mut Socks,
@@ -210,9 +215,8 @@ impl<M> Context<'_, M> {
     /// once per round of the loop (one buffer, or several buffers up to `read_size` if the previous read was
     /// full, one completion per received buffer) ([`Context`], "Receiving", item 1).
     ///
-    /// If the shared pool has no buffers left at read time, it ends with `Recv(Err(ENOBUFS), false)`. The runtime
-    /// keeps the mark that the socket has data left to read, so re-arming after buffers come back receives right
-    /// away even if no new data arrives. Re-arming right away with no buffers spins on `ENOBUFS` every round.
+    /// If no buffers are left for receives at read time, the receive stays armed and waits for buffers
+    /// ([`Context`], "Receiving", item 2).
     ///
     /// # Panics
     ///
@@ -234,9 +238,9 @@ impl<M> Context<'_, M> {
         self.socks.recv(sock, token, true);
     }
 
-    /// Cancels the receive armed on the socket. The armed receive ends with `Recv(Err(ECANCELED), false)`, and
-    /// this request ends with `Done(Ok(()))`. If no receive is armed, this request ends with
-    /// `Done(Err(NotFound))`.
+    /// Cancels the receive armed on the socket, waiting for buffers or not. The armed receive ends with
+    /// `Recv(Err(ECANCELED), false)`, and this request ends with `Done(Ok(()))`. If no receive is armed, this
+    /// request ends with `Done(Err(NotFound))`.
     ///
     /// A receive can be re-armed on the same socket right after this request.
     ///
@@ -370,8 +374,9 @@ impl<M> Context<'_, M> {
     }
 
     /// The buffer metrics of the whole thread: the number of buffers held for receiving (`held`), the thread's
-    /// buffer count (`limit`), the number of receives that ended with `ENOBUFS` (`deferred`), and the number of
-    /// buffers not free (`in_use`). [`Context`], "Receiving", item 2.
+    /// buffer count (`limit`), the number of times a receive went into the wait queue for buffers (`deferred`),
+    /// the number of receives waiting now (`waiting`), and the number of buffers not free (`in_use`).
+    /// [`Context`], "Receiving", item 2.
     pub fn buffer_stats(&self) -> BufferStats {
         self.socks.buffer_stats()
     }
@@ -398,9 +403,9 @@ impl<M> Context<'_, M> {
     /// # Errors
     ///
     /// [`NotFound`](io::ErrorKind::NotFound) for a dead number, and
-    /// [`ResourceBusy`](io::ErrorKind::ResourceBusy) if requests are armed (receive, send, a connection being
-    /// established); nothing is changed. If deregistration fails, the socket is closed, the number dies, and
-    /// that error is returned.
+    /// [`ResourceBusy`](io::ErrorKind::ResourceBusy) if requests are armed (receive, including one waiting for
+    /// buffers, send, a connection being established); nothing is changed. If deregistration fails, the socket is
+    /// closed, the number dies, and that error is returned.
     ///
     /// [`cancel_recv`](Context::cancel_recv) disarms the receive on the spot, and
     /// [`shutdown_write`](Context::shutdown_write) leaves nothing armed, so the socket can be detached right after

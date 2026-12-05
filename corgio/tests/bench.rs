@@ -1,13 +1,14 @@
 //! Measurements, not checks: one runtime thread under four loads, each printing one line that starts with
-//! `BENCH`. Nothing is asserted; a failed connection, or a receive that ends with EOF or an error other than
-//! `ENOBUFS` before the measurement ends, panics. Run them on a release build:
+//! `BENCH`. Nothing is asserted; a failed connection, or a receive that ends with EOF or an error before the
+//! measurement ends, panics. Run them on a release build:
 //! `cargo test --release -p corgio --test bench -- --ignored --nocapture`.
 //!
 //! The buffer size is `CORGIO_BENCH_BUFFER` bytes (the runtime's default if unset); the read size is the default,
 //! which the runtime raises to the buffer size if the buffer is larger. Listening socket 0 takes connections
 //! whose received bytes are counted and released (`pour`), and listening socket 1 takes connections whose
-//! received bytes are sent back unchanged (`echo`, `relay`). A receive that ends with `ENOBUFS` is counted and
-//! re-armed in `after_completions`.
+//! received bytes are sent back unchanged (`echo`, `relay`). A receive that finds no buffer waits for one; the
+//! line reports how many times receives went into the wait queue in the window (`deferred`) and how many wait
+//! at its end (`waiting`), from `buffer_stats`.
 //!
 //! An echo connection queues the buffers it receives and has one send at a time; after a partial send it sends
 //! the rest. With `CORGIO_BENCH_SENDV=1` it sends the buffers waiting when the previous send ends with one
@@ -15,7 +16,8 @@
 //!
 //! The start and the end of the window are read on the runtime thread, in one message each: the time, the
 //! thread's CPU time, the bytes received per pouring connection, the clients' count (round trips, or bytes read
-//! back by the relay clients), and the `ENOBUFS` count. Rates are divided by the time measured between the two.
+//! back by the relay clients), and the thread's `deferred` and `waiting`. Rates are divided by the time measured
+//! between the two.
 //!
 //! `part_min` and `part_max` are the smallest and the largest part of the bytes that one pouring connection
 //! received in the window.
@@ -61,7 +63,8 @@ struct Snap {
     cpu: Duration,
     poured: Vec<u64>,
     ops: u64,
-    enobufs: u64,
+    deferred: u64,
+    waiting: usize,
 }
 
 // A request for a [`Snap`]. If `last`, the measurement ends with it: receives that end afterwards are ignored.
@@ -84,13 +87,11 @@ struct Bench {
     poured: Arc<Vec<AtomicU64>>,
     // What the clients count: the round trips the echo clients finished, or the bytes the relay clients read back.
     ops: Arc<AtomicU64>,
-    pouring: Vec<Sock>,
+    // The number of pouring connections accepted so far.
+    pouring: usize,
     echoes: Vec<Echo>,
     // Echo connections send with `send_vectored` (`CORGIO_BENCH_SENDV=1`).
     sendv: bool,
-    // Receives that ended with `ENOBUFS`: their count, and the tokens to re-arm in `after_completions`.
-    enobufs: u64,
-    rearm: Vec<u64>,
     // The measurement has ended.
     ended: bool,
 }
@@ -121,14 +122,6 @@ impl Bench {
         }
         echo.pending = true;
     }
-
-    fn sock(&self, token: u64) -> Sock {
-        if token < ECHO {
-            self.pouring[token as usize]
-        } else {
-            self.echoes[(token - ECHO) as usize].sock
-        }
-    }
 }
 
 impl Handler for Bench {
@@ -136,8 +129,8 @@ impl Handler for Bench {
 
     fn accepted(&mut self, cx: &mut Context<'_, Query>, listener: usize, sock: Sock) {
         if listener == 0 {
-            cx.recv(sock, self.pouring.len() as u64);
-            self.pouring.push(sock);
+            cx.recv(sock, self.pouring as u64);
+            self.pouring += 1;
         } else {
             cx.recv(sock, ECHO + self.echoes.len() as u64);
             self.echoes.push(Echo {
@@ -159,10 +152,6 @@ impl Handler for Bench {
                 let at = (token - ECHO) as usize;
                 self.echoes[at].waiting.push_back(buf);
                 self.send_next(cx, at);
-            }
-            Completion::Recv(Err(error), false) if error.raw_os_error() == Some(libc::ENOBUFS) => {
-                self.enobufs += 1;
-                self.rearm.push(token);
             }
             Completion::Recv(result, _) => {
                 assert!(
@@ -195,13 +184,8 @@ impl Handler for Bench {
         }
     }
 
-    fn after_completions(&mut self, cx: &mut Context<'_, Query>) {
-        for token in std::mem::take(&mut self.rearm) {
-            cx.recv(self.sock(token), token);
-        }
-    }
-
-    fn message(&mut self, _cx: &mut Context<'_, Query>, query: Query) {
+    fn message(&mut self, cx: &mut Context<'_, Query>, query: Query) {
+        let stats = cx.buffer_stats();
         let snap = Snap {
             at: Instant::now(),
             cpu: thread_cpu(),
@@ -211,7 +195,8 @@ impl Handler for Bench {
                 .map(|count| count.load(Relaxed))
                 .collect(),
             ops: self.ops.load(Relaxed),
-            enobufs: self.enobufs,
+            deferred: stats.deferred,
+            waiting: stats.waiting,
         };
         self.ended |= query.last;
         let _ = query.reply.send(snap);
@@ -256,11 +241,9 @@ fn start(
         .start(move |_cx| Bench {
             poured: Arc::clone(&counts),
             ops: Arc::clone(&ops),
-            pouring: Vec::new(),
+            pouring: 0,
             echoes: Vec::new(),
             sendv: sendv(),
-            enobufs: 0,
-            rearm: Vec::new(),
             ended: false,
         })
         .unwrap();
@@ -383,7 +366,9 @@ struct Window {
     cpu_s: f64,
     bytes: u64,
     ops: u64,
-    enobufs: u64,
+    // How many times receives went into the wait queue in the window, and how many wait at its end.
+    deferred: u64,
+    waiting: usize,
     // The smallest and the largest part of the bytes received in the window that one connection received.
     part_min: f64,
     part_max: f64,
@@ -404,7 +389,8 @@ impl Window {
             cpu_s: (end.cpu - start.cpu).as_secs_f64(),
             bytes,
             ops: end.ops - start.ops,
-            enobufs: end.enobufs - start.enobufs,
+            deferred: end.deferred - start.deferred,
+            waiting: end.waiting,
             part_min: got.iter().min().map_or(0.0, |&least| least as f64 / sum),
             part_max: got.iter().max().map_or(0.0, |&most| most as f64 / sum),
         }
@@ -435,13 +421,14 @@ fn bench_stream() {
     let w = Window::new(&start, &snap(&runtime, true));
     stop.store(true, Relaxed);
     eprintln!(
-        "BENCH stream buffer={} conns={CONNS} secs {:.3} MiB/s {:.0} cpu_s {:.3} enobufs={} part_min {:.3} \
-         part_max {:.3}",
+        "BENCH stream buffer={} conns={CONNS} secs {:.3} MiB/s {:.0} cpu_s {:.3} deferred={} waiting={} \
+         part_min {:.3} part_max {:.3}",
         buffer_name(buffer),
         w.secs,
         w.mib_per_s(),
         w.cpu_s,
-        w.enobufs,
+        w.deferred,
+        w.waiting,
         w.part_min,
         w.part_max,
     );
@@ -469,13 +456,14 @@ fn bench_relay() {
     let w = Window::new(&start, &snap(&runtime, true));
     stop.store(true, Relaxed);
     eprintln!(
-        "BENCH relay buffer={} sendv={} conns={CONNS} secs {:.3} MiB/s {:.0} cpu_s {:.3} enobufs={}",
+        "BENCH relay buffer={} sendv={} conns={CONNS} secs {:.3} MiB/s {:.0} cpu_s {:.3} deferred={} waiting={}",
         buffer_name(buffer),
         u8::from(sendv()),
         w.secs,
         w.ops as f64 / w.secs / (1024.0 * 1024.0),
         w.cpu_s,
-        w.enobufs,
+        w.deferred,
+        w.waiting,
     );
     runtime.stop();
     runtime.join().unwrap();
@@ -501,12 +489,13 @@ fn bench_echo() {
     let w = Window::new(&start, &snap(&runtime, true));
     stop.store(true, Relaxed);
     eprintln!(
-        "BENCH echo buffer={} clients={CLIENTS} secs {:.3} ops/s {:.0} cpu_s {:.3} enobufs={}",
+        "BENCH echo buffer={} clients={CLIENTS} secs {:.3} ops/s {:.0} cpu_s {:.3} deferred={} waiting={}",
         buffer_name(buffer),
         w.secs,
         w.ops_per_s(),
         w.cpu_s,
-        w.enobufs,
+        w.deferred,
+        w.waiting,
     );
     for client in clients {
         client.join().unwrap();
@@ -551,7 +540,8 @@ fn bench_mixed() {
     };
     eprintln!(
         "BENCH mixed buffer={} heavy={heavy} short={SHORT} secs {:.3} heavy_MiB/s {:.0} short_ops/s {:.0} \
-         short_p50_ms {:.3} short_p99_ms {:.3} cpu_s {:.3} enobufs={} heavy_part_min {:.3} heavy_part_max {:.3}",
+         short_p50_ms {:.3} short_p99_ms {:.3} cpu_s {:.3} deferred={} waiting={} heavy_part_min {:.3} \
+         heavy_part_max {:.3}",
         buffer_name(buffer),
         w.secs,
         w.mib_per_s(),
@@ -559,7 +549,8 @@ fn bench_mixed() {
         at(0.50),
         at(0.99),
         w.cpu_s,
-        w.enobufs,
+        w.deferred,
+        w.waiting,
         w.part_min,
         w.part_max,
     );

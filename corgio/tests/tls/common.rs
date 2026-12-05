@@ -166,8 +166,6 @@ pub struct Conn {
     /// How many times `close_write` was called, and its results.
     pub closed_write: Vec<io::Result<()>>,
     pub write_error: Option<io::Error>,
-    /// How many times `needs_buffers` was received.
-    pub needs_buffers: usize,
     /// Calls `resume` when a buffer comes back.
     pub starved: bool,
     /// Reads more on the next turn.
@@ -192,7 +190,6 @@ impl Conn {
             close_when_drained: false,
             closed_write: Vec::new(),
             write_error: None,
-            needs_buffers: 0,
             starved: false,
             more: false,
             done: None,
@@ -239,7 +236,6 @@ impl Conn {
 
     pub fn apply(&mut self, cx: &mut Context<'_, Job>, progress: Progress) {
         if progress.needs_buffers {
-            self.needs_buffers += 1;
             self.starved = true;
         }
         if progress.established_now {
@@ -283,7 +279,6 @@ impl Conn {
                     match tls.resume(cx) {
                         Ok(progress) => {
                             if progress.needs_buffers {
-                                self.needs_buffers += 1;
                                 self.starved = true;
                             }
                             if !progress.readable {

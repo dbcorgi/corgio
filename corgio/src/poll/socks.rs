@@ -24,21 +24,28 @@
 //!
 //! Each socket in the read queue is read once per round ([`Socks::read_round`]).
 //!
+//! A read takes buffers only while more than [`RESERVED_BUFS`] are free; the rest are left to `alloc`. A socket
+//! about to read when no more are free goes to the back of the wait queue (`waiting`) and leaves the read queue.
+//! At the start of each round's reading, the sockets at the front of the wait queue are read, in order, while
+//! more than `RESERVED_BUFS` buffers are free. So buffers returned before the reading step (timers, messages,
+//! accepts) are read into in the same round, and those returned after it (completions, `after_completions`) in
+//! the next round, which runs without waiting ([`Socks::busy`]). A thread whose receives all wait sleeps in Poll.
+//!
 //! One read is one buffer, read with `read`. But if the socket's previous read filled the buffer it took, the
-//! next read fills up to `Sizes::read_bufs` buffers (`read_size / buffer_size`, fewer if fewer are free): with
-//! one `readv` if that is more than one buffer ([`Socks::read_one`]). A receive completion is produced for
-//! each received buffer, in order.
+//! next read fills up to `Sizes::read_bufs` buffers (`read_size / buffer_size`, fewer if fewer are free above
+//! `RESERVED_BUFS`): with one `readv` if that is more than one buffer ([`Socks::read_one`]). A receive
+//! completion is produced for each received buffer, in order.
 //!
 //! A send writes the parts of its request (one per buffer) in order: with `writev` while more than one part is
 //! left, and with `write` when one is left ([`Socks::write`]).
 
-use crate::buf::{Buf, BufferStats, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE};
+use crate::buf::{Buf, BufferStats, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE, RESERVED_BUFS};
 use crate::engine::{BufferStore, Engine};
 use crate::handler::Completion;
 use crate::poll::pool::Pool;
 use crate::poll::run::COMPLETION_BATCH;
 use crate::slab::Slab;
-use crate::sock::{canceled, no_buffers, not_found, Sock, MAX_SEND_BUFS};
+use crate::sock::{canceled, not_found, Sock, MAX_SEND_BUFS};
 use mio::event::Event;
 use mio::net::TcpStream;
 use mio::{Interest, Registry};
@@ -116,6 +123,8 @@ struct Entry {
     read_closed: bool,
     // In the read queue (`reads`), only once.
     queued: bool,
+    // In the wait queue (`waiting`). A waiting socket is not put in the read queue.
+    waiting: bool,
     // The previous read filled the buffer it took. The next read fills several buffers.
     full: bool,
     // The token of a connect waiting to be established.
@@ -127,7 +136,7 @@ struct Entry {
 impl Entry {
     // If a receive is armed and the socket is worth trying to read, puts it in the read queue `reads`.
     fn queue_read(&mut self, sock: Sock, reads: &mut Vec<Sock>) {
-        if self.recv.is_some() && self.readable && !self.queued {
+        if self.recv.is_some() && self.readable && !self.queued && !self.waiting {
             self.queued = true;
             reads.push(sock);
         }
@@ -154,6 +163,8 @@ pub(crate) struct Socks {
     // The queue being read in this round. It is swapped with `reads` and kept empty, so that it is not allocated
     // every round.
     reading: Vec<Sock>,
+    // Sockets whose receive waits for buffers, in the order they started waiting.
+    waiting: VecDeque<Sock>,
     // request_turn was called.
     turn: bool,
 }
@@ -167,14 +178,18 @@ impl Socks {
             finished: VecDeque::new(),
             reads: Vec::new(),
             reading: Vec::new(),
+            waiting: VecDeque::new(),
             turn: false,
         }
     }
 
-    /// Whether the next round must run without waiting: completions to deliver or sockets to read remain, or a
-    /// turn was requested.
+    /// Whether the next round must run without waiting: completions to deliver or sockets to read remain, receives
+    /// wait while more than [`RESERVED_BUFS`] buffers are free, or a turn was requested.
     pub(crate) fn busy(&self) -> bool {
-        self.turn || !self.finished.is_empty() || !self.reads.is_empty()
+        self.turn
+            || !self.finished.is_empty()
+            || !self.reads.is_empty()
+            || (!self.waiting.is_empty() && self.pool.free() > RESERVED_BUFS)
     }
 
     /// Takes out the turn requested in the last round.
@@ -212,6 +227,7 @@ impl Socks {
             writable: ready,
             read_closed: false,
             queued: false,
+            waiting: false,
             full: false,
             connect,
             recv: None,
@@ -374,18 +390,45 @@ impl Socks {
         }
     }
 
-    /// This round's receiving. Each socket in the read queue is read once (one buffer, or `read_size` worth if
-    /// the previous read was full). A socket whose receive continues and that is still worth trying to read is put
-    /// back in the next round's queue.
+    // Takes the socket out of the wait queue if it is there. The search is linear in the number of waiting
+    // sockets; a socket at the front is found at once.
+    fn stop_waiting(&mut self, sock: Sock, entry_waiting: bool) {
+        if entry_waiting {
+            let at = self.waiting.iter().position(|&s| s == sock);
+            self.waiting
+                .remove(at.expect("a waiting socket is in the wait queue"));
+        }
+    }
+
+    /// This round's receiving. First the sockets at the front of the wait queue are read, in order, while more
+    /// than [`RESERVED_BUFS`] buffers are free. Then each socket in the read queue is read once (one buffer, or
+    /// `read_size` worth if the previous read was full), or goes to the back of the wait queue if no more than
+    /// `RESERVED_BUFS` buffers are free. Sockets are left waiting only then (or when the round is full), so a
+    /// socket never reads ahead of waiting ones. A socket whose receive continues and that is still worth trying
+    /// to read is put back in the next round's queue.
     ///
     /// Reading stops once a round's worth of completions ([`COMPLETION_BATCH`]) waits to be delivered: the
-    /// sockets not read stay at the front of the queue for the next round. Otherwise reads would outrun
+    /// sockets not read stay at the front of their queue for the next round. Otherwise reads would outrun
     /// delivery, and the completions waiting for delivery would hold every buffer of the pool.
     pub(crate) fn read_round(&mut self) {
         std::mem::swap(&mut self.reads, &mut self.reading);
         // `queue_read` pushes to `self.reads` during the loop, so the queue is taken out for a while. An empty
         // `Vec` does not allocate.
         let mut reading = std::mem::take(&mut self.reading);
+        // Sockets read here and still worth reading go to `self.reads`, the next round's queue, not `reading`.
+        while self.pool.free() > RESERVED_BUFS && self.finished.len() < COMPLETION_BATCH {
+            let Some(sock) = self.waiting.pop_front() else {
+                break;
+            };
+            let entry = self
+                .table
+                .get_mut(sock.key())
+                .expect("a waiting socket is live");
+            entry.waiting = false;
+            // A socket waits only with a receive armed and worth trying to read, and only a read clears either.
+            Self::read_one(entry, &self.pool, &mut self.finished);
+            entry.queue_read(sock, &mut self.reads);
+        }
         for (at, &sock) in reading.iter().enumerate() {
             if self.finished.len() >= COMPLETION_BATCH {
                 // The rest keep their `queued` flag and go before the sockets read in this round.
@@ -399,6 +442,14 @@ impl Socks {
             if entry.recv.is_none() || !entry.readable {
                 continue;
             }
+            // Sockets still wait only when no more than the reserve is free (or the round is full, ended above), so
+            // this socket goes behind them whenever any wait.
+            if self.pool.free() <= RESERVED_BUFS {
+                entry.waiting = true;
+                self.waiting.push_back(sock);
+                self.pool.recv_bufs().defer();
+                continue;
+            }
             Self::read_one(entry, &self.pool, &mut self.finished);
             entry.queue_read(sock, &mut self.reads);
         }
@@ -406,32 +457,23 @@ impl Socks {
         self.reading = reading;
     }
 
-    /// Reads the socket of `entry` once, and puts the completions in `finished`.
+    /// Reads the socket of `entry` once, and puts the completions in `finished`. More than [`RESERVED_BUFS`]
+    /// buffers must be free.
     ///
     /// The number of buffers to fill is `Sizes::read_bufs` if the previous read was full, and one otherwise
-    /// (also for one-shot receive). That number is reduced to the number of free buffers in the shared pool (if
-    /// the pool is empty, it tries to take one and ends with `ENOBUFS`). One buffer is read with `read`, several
-    /// with `read_vectored`. The result is turned into completions by [`Socks::received`].
+    /// (also for one-shot receive). That number is reduced to the number of free buffers above `RESERVED_BUFS`.
+    /// One buffer is read with `read`, several with `read_vectored`. The result is turned into completions by
+    /// [`Socks::received`].
     fn read_one(entry: &mut Entry, pool: &Pool, finished: &mut VecDeque<Finished>) {
         let sizes = pool.sizes();
         let once = entry.recv.as_ref().expect("pending receive").once;
+        let spare = pool.free() - RESERVED_BUFS;
         let want = if entry.full && !once {
-            sizes.read_bufs.min(pool.free()).max(1)
+            sizes.read_bufs.min(spare)
         } else {
             1
         };
-        let Some(first) = pool.take() else {
-            // The "worth trying to read" flag stays as it is. When re-armed after buffers come back, it reads
-            // right away.
-            pool.recv_bufs().defer();
-            let recv = entry.recv.take().expect("pending receive");
-            push(
-                finished,
-                recv.token,
-                Completion::Recv(Err(no_buffers()), false),
-            );
-            return;
-        };
+        let first = pool.take().expect("a free buffer above the reserve");
         if want == 1 {
             // The borrow of the buffer lives only during the read.
             let read = (&entry.stream).read(&mut pool.whole_mut(first));
@@ -553,6 +595,7 @@ impl Engine for Socks {
         let Some(entry) = self.table.get(sock.key()) else {
             return (Err(not_found()), false);
         };
+        // A waiting receive is a pending receive.
         if entry.recv.is_some() || entry.send.pending || entry.connect.is_some() {
             let busy = io::Error::new(ErrorKind::ResourceBusy, "socket has a pending request");
             return (Err(busy), false);
@@ -584,8 +627,10 @@ impl Engine for Socks {
         let Some(entry) = self.table.get_mut(sock.key()) else {
             return self.push(token, Completion::Done(Err(not_found())));
         };
+        let waiting = std::mem::take(&mut entry.waiting);
         match entry.recv.take() {
             Some(recv) => {
+                self.stop_waiting(sock, waiting);
                 self.push(recv.token, Completion::Recv(Err(canceled()), false));
                 self.push(token, Completion::Done(Ok(())));
             }
@@ -627,6 +672,7 @@ impl Engine for Socks {
             self.push(token, Completion::Done(Err(not_found())));
             return false;
         };
+        self.stop_waiting(sock, entry.waiting);
         if let Some(recv) = entry.recv.take() {
             self.push(recv.token, Completion::Recv(Err(canceled()), false));
         }
@@ -678,6 +724,7 @@ impl Engine for Socks {
             held,
             limit,
             deferred,
+            waiting: self.waiting.len(),
             in_use: limit - self.pool.free(),
         }
     }
