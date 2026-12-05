@@ -1,8 +1,11 @@
-//! The TLS stream handlers use (`tls` feature).
+//! The TLS stream handlers use (a rustls or OpenSSL engine feature).
 //!
-//! [`TlsStream`] binds the number of one runtime-owned socket ([`Sock`](crate::Sock)) to one [`rustls`]
-//! session. The server side (accepting a client's TLS) and the client side (connecting to a peer server over
-//! TLS) are the same type.
+//! [`TlsStream`] binds the number of one runtime-owned socket ([`Sock`](crate::Sock)) to one TLS session of one
+//! of two engines: rustls (`TlsStream::server`, `TlsStream::client`) or OpenSSL
+//! (`TlsStream::openssl_server`, `TlsStream::openssl_client`). The server side (accepting a client's TLS) and
+//! the client side (connecting to a peer server over TLS) on either engine are the same type, and everything
+//! below applies to both. The handler picks the engine for each connection by the constructor it calls, so one
+//! program can serve current clients with rustls and old ones with OpenSSL ("Engines" below).
 //! The stream does not read or write the socket directly. It feeds received [`Buf`](crate::Buf)s to the session,
 //! and puts the ciphertext the session produces into a `Buf` and sends it with
 //! [`Context::send`](crate::Context::send). The stream puts in the socket's receive
@@ -15,8 +18,8 @@
 //! 1. **Start, and pass completions on.** After creating the stream, call [`start`](TlsStream::start) once. Pass
 //!    completions that come with the stream token on by kind: `Recv` to [`on_recv`](TlsStream::on_recv), `Sent`
 //!    to [`on_sent`](TlsStream::on_sent), `Done` to [`on_done`](TlsStream::on_done). The handshake makes progress
-//!    inside them. The handler sets the timeout with a timer. If [`server`](TlsStream::server) or
-//!    [`client`](TlsStream::client) fails, take the `Sock` out of the [`StartError`] and
+//!    inside them. The handler sets the timeout with a timer. If `server` or
+//!    `client` fails, take the `Sock` out of the [`StartError`] and
 //!    [`close`](crate::Context::close) it (propagating it with `?` leaves the socket open).
 //! 2. **Read and write right when established.** On [`Progress::established_now`], call
 //!    [`read`](TlsStream::read) and any deferred [`write`](TlsStream::write) right there. Plaintext that came with
@@ -41,9 +44,11 @@
 //! # Example
 //!
 //! Below is a server that counts and discards the bytes it receives over TLS. Reading certificates to build a
-//! [`rustls::ServerConfig`] is up to the user (`examples/redis_relay.rs` has an example that reads PEM files).
+//! `rustls::ServerConfig` is up to the user (`examples/redis_relay.rs` has an example that reads PEM files).
 //!
 //! ```
+//! # #[cfg(feature = "rustls")]
+//! # mod example {
 //! use corgio::tls::rustls::ServerConfig;
 //! use corgio::tls::{Progress, TlsStream};
 //! use corgio::{Builder, Completion, Context, Handler, Runtime, Sock};
@@ -184,20 +189,35 @@
 //!         conns: HashMap::new(),
 //!     })
 //! }
-//! # let _ = serve;
+//! # }
+//! # fn main() {}
 //! ```
+//!
+//! # Engines
+//!
+//! The features are off by default and can be enabled together. This module exists when at least one engine is
+//! enabled.
+//!
+//! - `rustls`: the rustls engine without a crypto backend. Usually enabled through `aws-lc-rs` or `ring`.
+//! - `aws-lc-rs`, `ring`: the rustls engine and its crypto backend (below).
+//! - `openssl`: the OpenSSL engine, linked to the OpenSSL installed on the system.
+//! - `openssl-vendored`: the OpenSSL engine with OpenSSL built from source, including algorithms old peers may
+//!   need (SEED, Camellia, IDEA, weak ciphers, SSLv3, the legacy provider). Building them in does not enable
+//!   them.
+//! - `logging`: `rustls` logs through the `log` crate. This feature alone does not enable this module.
+//!
+//! [`connection`](TlsStream::connection) and [`into_parts`](TlsStream::into_parts) return the session as
+//! [`SessionRef`] and [`Session`], with one variant per enabled engine.
 //!
 //! # rustls and crypto backends
 //!
-//! The `rustls` that `corgio` uses is re-exported as [`rustls`]. Configs ([`rustls::ServerConfig`],
-//! [`rustls::ClientConfig`]), names ([`rustls::pki_types::ServerName`]), and sessions ([`rustls::Connection`])
+//! The `rustls` that `corgio` uses is re-exported as `rustls`. Configs (`rustls::ServerConfig`,
+//! `rustls::ClientConfig`), names (`rustls::pki_types::ServerName`), and sessions (`rustls::Connection`)
 //! must come from this version. These types are part of the public API, so a breaking version change of
 //! `rustls` is a breaking change for `corgio` too.
 //!
-//! The feature names follow those of `rustls`. All are off by default.
+//! The backend feature names follow those of `rustls`.
 //!
-//! - `tls`: enables this module. The crypto backend features below enable it too, so it is usually not listed
-//!   separately.
 //! - `aws-lc-rs`: uses aws-lc-rs as the crypto backend. Building needs a C compiler. On Windows (x86-64)
 //!   aws-lc-rs also uses the NASM assembler, but it builds without it. This `rustls` feature turns on
 //!   aws-lc-rs's `prebuilt-nasm`, so without NASM the prebuilt object files shipped in the crate are used.
@@ -205,23 +225,67 @@
 //!   post-quantum hybrid group `X25519MLKEM768` first.
 //! - `ring`: uses ring as the crypto backend. Building needs a C compiler.
 //!   ring has no ML-KEM, so it does no post-quantum key exchange.
-//! - `logging`: `rustls` logs through the `log` crate. This feature alone does not enable this module.
 //!
 //! `ServerConfig::builder()` and `ClientConfig::builder()` use the process's default crypto backend. If only
 //! one crypto backend feature is enabled, that is the default crypto backend. If both or neither are enabled,
-//! the program must set one with [`rustls::crypto::CryptoProvider::install_default`]; otherwise `builder()`
+//! the program must set one with `rustls::crypto::CryptoProvider::install_default`; otherwise `builder()`
 //! panics.
+//!
+//! # OpenSSL
+//!
+//! The `openssl` crate `corgio` uses is re-exported as `openssl`; `Ssl` and `SslContext` must come from it.
+//! The application builds its own `SslContext` and gives each stream an `Ssl` made from it. `corgio` sets no
+//! protocol versions, cipher suites, or security level.
+//!
+//! For old peers (TLS 1.0 and 1.1, RSA key exchange, CBC suites), build the context with
+//! `SslContext::builder(SslMethod::tls())` (or `tls_server()` / `tls_client()`), call
+//! `set_min_proto_version(Some(SslVersion::TLS1))` and `set_security_level(0)` (or put `@SECLEVEL=0` in the
+//! cipher list; OpenSSL 3.1 and later refuse TLS 1.0 and 1.1 above level 0, and 3.0 does in most cases), and
+//! give a cipher list that includes them: `"ALL:!aNULL:!eNULL:@SECLEVEL=0"` has every suite the library has
+//! except anonymous and unencrypted ones.
+//! A list that starts from `DEFAULT` cannot add 3DES or SEED back, because `DEFAULT` removes them with `!`. Use
+//! such contexts only on the listeners and backends meant for old peers: a server context with minimum TLS 1.0
+//! and level 0 accepts any client at TLS 1.0.
+//!
+//! The `openssl` crate's presets do not fit old peers. `SslConnector::builder` drops 3DES, DES, RC4, IDEA, and
+//! SEED from its cipher list; `SslAcceptor::mozilla_intermediate_v5` and `mozilla_modern_v5` turn off TLS 1.0
+//! and 1.1 and keep only forward-secret suites; none of them lowers the security level, so TLS 1.0 and 1.1 still
+//! fail on OpenSSL 3.1 and later (above level 0).
+//!
+//! `SslContext::builder` verifies nothing by default: a client context made with it accepts any server
+//! certificate. A client context needs `set_verify(SslVerifyMode::PEER)` and trust roots
+//! (`set_default_verify_paths()`, `set_ca_file`, or `cert_store_mut().add_cert`); the name set on the `Ssl` with
+//! `param_mut().set_host` is checked only then.
+//!
+//! With `openssl`, the algorithms available are those the system's OpenSSL was built with, and its
+//! `openssl.cnf` (distribution crypto policies included) is read when a context is made; values the application
+//! sets afterwards win. RHEL's OpenSSL also blocks SHA-1 signatures in the library, beyond what the context can
+//! change. `openssl-vendored` does not read the distribution's `openssl.cnf` (it looks in `/usr/local/ssl`, and
+//! at `OPENSSL_CONF` if that is set). SEED, IDEA, and RC4 live in OpenSSL's legacy provider: load it with
+//! `Provider::try_load(None, "legacy", true)` before `SslContext::builder` creates the context (the context
+//! looks up its ciphers in the providers loaded at that moment), and keep the provider alive.
 
 #![forbid(unsafe_code)]
 
+mod engine;
 mod error;
+#[cfg(feature = "openssl")]
+mod openssl_engine;
 mod stream;
 
+pub use engine::{Session, SessionRef};
 pub use error::StartError;
+#[cfg(feature = "openssl")]
+pub use openssl_engine::OpensslSession;
 pub use stream::{Progress, TlsStream};
 
 /// The buffer limit set when a [`TlsStream`] is created (64 KiB). Change it with [`TlsStream::set_buffer_limit`].
 pub const DEFAULT_BUFFER_LIMIT: usize = 64 * 1024;
 
 /// The `rustls` that `corgio` uses. Config and session types must come from this version.
+#[cfg(feature = "rustls")]
 pub use rustls;
+
+/// The `openssl` that `corgio` uses. `Ssl` and `SslContext` must come from this version.
+#[cfg(feature = "openssl")]
+pub use openssl;

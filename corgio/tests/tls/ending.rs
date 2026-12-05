@@ -33,8 +33,8 @@ fn ended(server: &Server, id: u64) -> (Vec<u8>, Result<(), ErrorKind>) {
 fn bytes_after_close_notify_are_dropped_after_the_plaintext() {
     let pki = Pki::new();
     for aligned in [false, true] {
-        for versions in versions() {
-            let server = Server::start(Some((pki.server_config(versions), Policy::COLLECT)));
+        for (engine, versions) in matrix() {
+            let server = Server::start(Some((pki.accept(engine, versions), Policy::COLLECT)));
             let mut client = client(server.addr(), pki.client_config(versions));
             finish_handshake(&mut client).unwrap();
             let (wire, plain) = close_notify_then_junk(&mut client.conn, aligned);
@@ -53,8 +53,8 @@ fn bytes_after_close_notify_are_dropped_after_the_plaintext() {
 #[test]
 fn a_tcp_close_without_close_notify_is_unexpected_eof() {
     let pki = Pki::new();
-    for versions in versions() {
-        let server = Server::start(Some((pki.server_config(versions), Policy::COLLECT)));
+    for (engine, versions) in matrix() {
+        let server = Server::start(Some((pki.accept(engine, versions), Policy::COLLECT)));
         let mut client = client(server.addr(), pki.client_config(versions));
         let plain = payload(10_000);
         client.write_all(&plain).unwrap();
@@ -79,8 +79,8 @@ fn a_tcp_close_without_close_notify_is_unexpected_eof() {
 fn a_send_error_does_not_hide_what_was_received() {
     const WORDS: &[u8] = b"last words";
     let pki = Pki::new();
-    for versions in versions() {
-        let server = Server::start(Some((pki.server_config(versions), Policy::MANUAL)));
+    for (engine, versions) in matrix() {
+        let server = Server::start(Some((pki.accept(engine, versions), Policy::MANUAL)));
         let mut client = client(server.addr(), pki.client_config(versions));
         finish_handshake(&mut client).unwrap();
         // Sends the plaintext and close_notify in one write so that they arrive together in one receive.
@@ -143,8 +143,8 @@ fn a_send_error_does_not_hide_what_was_received() {
 fn close_write_sends_close_notify_once_after_the_data_and_then_fin() {
     let pki = Pki::new();
     let data = payload(300 * 1024);
-    for versions in versions() {
-        let server = Server::start(Some((pki.server_config(versions), Policy::COLLECT)));
+    for (engine, versions) in matrix() {
+        let server = Server::start(Some((pki.accept(engine, versions), Policy::COLLECT)));
         let mut client = client(server.addr(), pki.client_config(versions));
         finish_handshake(&mut client).unwrap();
         let id = server.first_conn();

@@ -23,8 +23,8 @@ fn a_full_plaintext_line_holds_the_buffer_and_keeps_every_byte() {
         ..Policy::COLLECT
     };
     let data = payload(LEN);
-    for versions in versions() {
-        let server = Server::start(Some((pki.server_config(versions), policy)));
+    for (engine, versions) in matrix() {
+        let server = Server::start(Some((pki.accept(engine, versions), policy)));
         let mut client = client(server.addr(), pki.client_config(versions));
         client.write_all(&data).unwrap();
         client.flush().unwrap();
@@ -58,8 +58,8 @@ fn without_resume_nothing_more_arrives_and_with_it_everything_does() {
         ..Policy::COLLECT
     };
     let data = payload(LEN);
-    for versions in versions() {
-        let server = Server::start(Some((pki.server_config(versions), policy)));
+    for (engine, versions) in matrix() {
+        let server = Server::start(Some((pki.accept(engine, versions), policy)));
         let mut client = client(server.addr(), pki.client_config(versions));
         finish_handshake(&mut client).unwrap();
         let sent = data.clone();
@@ -104,8 +104,8 @@ fn without_resume_nothing_more_arrives_and_with_it_everything_does() {
 fn running_out_of_buffers_then_returning_them_keeps_every_byte() {
     let pki = Pki::new();
     let data = payload(LEN);
-    for versions in versions() {
-        let server = Server::start(Some((pki.server_config(versions), Policy::COLLECT)));
+    for (engine, versions) in matrix() {
+        let server = Server::start(Some((pki.accept(engine, versions), Policy::COLLECT)));
         let mut client = client(server.addr(), pki.client_config(versions));
         finish_handshake(&mut client).unwrap();
         let id = server.first_conn();
@@ -164,8 +164,8 @@ fn running_out_of_buffers_then_returning_them_keeps_every_byte() {
 fn a_send_deferred_for_lack_of_buffers_goes_out_on_resume() {
     use std::io::Read;
     let pki = Pki::new();
-    for versions in versions() {
-        let server = Server::start(Some((pki.server_config(versions), Policy::COLLECT)));
+    for (engine, versions) in matrix() {
+        let server = Server::start(Some((pki.accept(engine, versions), Policy::COLLECT)));
         let mut client = client(server.addr(), pki.client_config(versions));
         finish_handshake(&mut client).unwrap();
         let id = server.first_conn();
@@ -203,18 +203,19 @@ fn a_send_deferred_for_lack_of_buffers_goes_out_on_resume() {
 // does not read, `write` becomes `WouldBlock`, and the ciphertext piled up in the session is then about the limit
 // (64 KiB) (the same bound as `pending_ciphertext_is_bounded_by_the_buffer_limit` in the old readiness-based
 // `tests/tls/direct.rs`). The amount piled up is measured by closing the socket to end the send, then splitting
-// the stream and taking it directly from the session.
+// the stream and taking it directly from the session. rustls counts the limit in plaintext, the OpenSSL engine
+// in ciphertext; both stay within one record's overhead of it.
 #[test]
 fn a_peer_that_does_not_read_bounds_what_write_takes() {
     // The limit counts plaintext bytes, so it can be exceeded by the header and authentication tag of the last
     // record taken in.
     const RECORD_OVERHEAD: usize = 64;
     let pki = Pki::new();
-    for versions in versions() {
+    for (engine, versions) in matrix() {
         let server = Server::start(None);
         let mut client = client(server.addr(), pki.client_config(versions));
         let sock = server.accepted();
-        let config = pki.server_config(versions);
+        let accept = pki.accept(engine, versions);
         // Shrinks the send buffer of the runtime-side socket so the socket soon stops accepting. It detaches the
         // socket, shrinks the buffer, and attaches it again.
         let id = server.call(move |host, cx| {
@@ -223,7 +224,7 @@ fn a_peer_that_does_not_read_bounds_what_write_takes() {
                 .set_send_buffer_size(SOCKET_BUFFER)
                 .unwrap();
             let sock = cx.attach(stream).unwrap();
-            host.serve(cx, sock, config, &[], Policy::MANUAL).unwrap()
+            host.serve(cx, sock, &accept, &[], Policy::MANUAL).unwrap()
         });
         finish_handshake(&mut client).unwrap();
         server.wait("the handshake", move |host| host.conn(id).established);
@@ -253,15 +254,11 @@ fn a_peer_that_does_not_read_bounds_what_write_takes() {
         });
         let pending = server.call(move |host, cx| {
             let tls = host.conn(id).tls.take().unwrap();
-            let (_sock, mut session, held) = tls.into_parts();
+            let (_sock, session, held) = tls.into_parts();
             if let Some(buf) = held {
                 cx.release(buf);
             }
-            let mut pending = Vec::new();
-            while session.wants_write() {
-                session.write_tls(&mut pending).unwrap();
-            }
-            pending.len()
+            pending_ciphertext(session)
         });
         assert!(pending > 0, "nothing was pending");
         assert!(

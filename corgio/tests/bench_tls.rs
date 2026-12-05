@@ -225,7 +225,7 @@ impl Handler for TlsBench {
                 .map(|conn| if send { conn.sent } else { conn.got })
                 .collect(),
             suite: self.conns.first().and_then(|conn| {
-                let suite = conn.tls.connection().negotiated_cipher_suite();
+                let suite = conn.tls.connection().rustls()?.negotiated_cipher_suite();
                 suite.map(|suite| suite.suite())
             }),
             deferred: stats.deferred,

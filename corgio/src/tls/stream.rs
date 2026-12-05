@@ -1,14 +1,22 @@
 //! The TLS stream on runtime buffers, [`TlsStream`], and the progress reported to the handler, [`Progress`].
 
 use crate::sock::{no_buffers, Sock};
+#[cfg(feature = "rustls")]
+use crate::tls::engine::tls_error;
+use crate::tls::engine::{Engine, Session, SessionRef, Take};
 use crate::tls::error::StartError;
+#[cfg(feature = "openssl")]
+use crate::tls::openssl::ssl::Ssl;
+#[cfg(feature = "openssl")]
+use crate::tls::openssl_engine::OpensslSession;
+#[cfg(feature = "rustls")]
 use crate::tls::rustls::pki_types::ServerName;
-use crate::tls::rustls::{
-    self, ClientConfig, ClientConnection, Connection, ServerConfig, ServerConnection,
-};
+#[cfg(feature = "rustls")]
+use crate::tls::rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection};
 use crate::tls::DEFAULT_BUFFER_LIMIT;
 use crate::{Buf, Context};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, ErrorKind};
+#[cfg(feature = "rustls")]
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -51,8 +59,11 @@ enum Sending {
     Closed,
 }
 
-/// A TLS stream on one runtime socket. The server side ([`server`](TlsStream::server)) and the client side
-/// ([`client`](TlsStream::client)) are the same type.
+/// A TLS stream on one runtime socket. The server side and the client side, on rustls
+/// (`server`, `client`) or on OpenSSL
+/// (`openssl_server`, `openssl_client`), are all the
+/// same type, and every other method behaves the same for both engines. The differences that remain are noted
+/// where they apply.
 ///
 /// The stream puts only receives ([`recv_once`](Context::recv_once)), sends ([`send`](Context::send)), and
 /// write shutdowns ([`shutdown_write`](Context::shutdown_write)) on its socket, all carrying the token given at
@@ -72,14 +83,14 @@ enum Sending {
 ///   received, and during the handshake, the ciphertext to send is empty).
 /// - The end of receiving (EOF, an error) has not been seen yet.
 ///
-/// Received ciphertext is fed to the session and processed. If the session's plaintext queue (16 KiB) is full
-/// and takes no more, the stream holds the remaining `Buf` and reports [`Progress::readable`]. The
+/// Received ciphertext is fed to the session and processed. If the session's plaintext queue (16 KiB for both
+/// engines) is full and takes no more, the stream holds the remaining `Buf` and reports [`Progress::readable`]. The
 /// [`resume`](TlsStream::resume) the handler calls after taking out the plaintext feeds in the rest of what is
 /// held. Replies to what was received (handshake messages, alerts, replies to KeyUpdate) are sent right where
 /// they were received.
 ///
-/// Bytes that come after the peer's `close_notify` are silently discarded, as rustls does (RFC 8446 6.1: data
-/// after `close_notify` is ignored). No further receive is armed after that.
+/// Bytes that come after the peer's `close_notify` are silently discarded, as rustls and OpenSSL do (RFC 8446
+/// 6.1: data after `close_notify` is ignored). No further receive is armed after that.
 ///
 /// # Sending
 ///
@@ -94,8 +105,9 @@ enum Sending {
 ///
 /// # Errors
 ///
-/// TLS errors ([`rustls::Error`]) come wrapped in [`InvalidData`](ErrorKind::InvalidData). When received bytes
-/// cause a TLS error, the stream makes one attempt to send the alert rustls queued, and
+/// TLS errors come wrapped in [`InvalidData`](ErrorKind::InvalidData): a `rustls::Error` from the rustls engine,
+/// an `openssl::ssl::Error` from the OpenSSL engine. When received bytes cause a TLS error, the stream makes one
+/// attempt to send the alert the engine queued, and
 /// [`on_recv`](TlsStream::on_recv) or [`resume`](TlsStream::resume) returns the error right away. Plaintext in
 /// the same receive is not yielded. Handshake failures come here too. The socket is still alive, so the handler
 /// closes it.
@@ -136,12 +148,12 @@ enum Sending {
 ///
 /// # Not covered
 ///
-/// TLS 1.3 0-RTT data is not accepted. With a config that accepts 0-RTT data, [`server`](TlsStream::server)
-/// does not start.
+/// TLS 1.3 0-RTT data is not accepted. With a config that accepts 0-RTT data, `server`
+/// does not start. The OpenSSL engine does not read early data either (it never calls `SSL_read_early_data`).
 #[derive(Debug)]
 pub struct TlsStream {
     sock: Sock,
-    session: Connection,
+    session: Engine,
     token: u64,
     // The number of plaintext bytes the session has decrypted and holds.
     plaintext: usize,
@@ -190,6 +202,7 @@ impl TlsStream {
     /// - A session could not be created from `config`, or `prefix` does not read as TLS:
     ///   [`InvalidData`](ErrorKind::InvalidData).
     /// - The session does not take all of `prefix`: [`InvalidData`](ErrorKind::InvalidData).
+    #[cfg(feature = "rustls")]
     pub fn server(
         sock: Sock,
         config: Arc<ServerConfig>,
@@ -204,7 +217,7 @@ impl TlsStream {
             return Err(StartError::new(error, sock));
         }
         match ServerConnection::new(config) {
-            Ok(session) => TlsStream::new(sock, session.into(), prefix, token),
+            Ok(session) => TlsStream::new(sock, Engine::Rustls(session.into()), prefix, token),
             Err(error) => Err(StartError::new(tls_error(error), sock)),
         }
     }
@@ -220,6 +233,7 @@ impl TlsStream {
     /// # Errors
     ///
     /// The same as [`server`](TlsStream::server), except that the 0-RTT data case does not apply.
+    #[cfg(feature = "rustls")]
     pub fn client(
         sock: Sock,
         config: Arc<ClientConfig>,
@@ -228,18 +242,75 @@ impl TlsStream {
         token: u64,
     ) -> Result<TlsStream, StartError> {
         match ClientConnection::new(config, name) {
-            Ok(session) => TlsStream::new(sock, session.into(), prefix, token),
+            Ok(session) => TlsStream::new(sock, Engine::Rustls(session.into()), prefix, token),
             Err(error) => Err(StartError::new(tls_error(error), sock)),
+        }
+    }
+
+    /// Creates the TLS server side on the accepted connection `sock` with OpenSSL. This call puts no requests on
+    /// the socket. After creating it, call [`start`](TlsStream::start).
+    ///
+    /// `ssl` is made by the application from its own `SslContext` (`Ssl::new(&context)`). This crate sets no
+    /// versions, cipher suites, or security level on it; it only puts it in the server state. `prefix` and
+    /// `token` are the same as for `server`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StartError`] holding `sock` when OpenSSL could not set the session up or `prefix` does not
+    /// read as TLS ([`InvalidData`](ErrorKind::InvalidData), wrapping an OpenSSL error), or when the session
+    /// does not take all of `prefix` ([`InvalidData`](ErrorKind::InvalidData)).
+    #[cfg(feature = "openssl")]
+    pub fn openssl_server(
+        sock: Sock,
+        ssl: Ssl,
+        prefix: &[u8],
+        token: u64,
+    ) -> Result<TlsStream, StartError> {
+        match OpensslSession::new(ssl, true) {
+            Ok(session) => TlsStream::new(sock, Engine::Openssl(session), prefix, token),
+            Err(error) => Err(StartError::new(error, sock)),
+        }
+    }
+
+    /// Creates the TLS client side on socket `sock` with OpenSSL. This call puts no requests on the socket.
+    ///
+    /// `ssl` is made by the application from its own `SslContext`, with the name to send as SNI
+    /// (`set_hostname`) and the name to verify (`param_mut().set_host`) set on it if they are wanted. This crate
+    /// only puts it in the client state. `prefix` and `token` are the same as for `server`.
+    ///
+    /// The certificate is checked only as the context says. `SslContext::builder` verifies nothing by default, so
+    /// such a client accepts any server; the context needs `set_verify(SslVerifyMode::PEER)` and trust roots
+    /// (`set_default_verify_paths()`, `set_ca_file`, or `cert_store_mut().add_cert`), and `set_host` matters only
+    /// with those.
+    /// The ClientHello is made here and sent by [`start`](TlsStream::start).
+    ///
+    /// For a socket made with [`Context::connect`], call [`start`](TlsStream::start) after receiving its
+    /// `Done(Ok)`.
+    ///
+    /// # Errors
+    ///
+    /// The same as `openssl_server`; a context OpenSSL cannot make a ClientHello
+    /// from (for example, no usable cipher suite) fails here too.
+    #[cfg(feature = "openssl")]
+    pub fn openssl_client(
+        sock: Sock,
+        ssl: Ssl,
+        prefix: &[u8],
+        token: u64,
+    ) -> Result<TlsStream, StartError> {
+        match OpensslSession::new(ssl, false) {
+            Ok(session) => TlsStream::new(sock, Engine::Openssl(session), prefix, token),
+            Err(error) => Err(StartError::new(error, sock)),
         }
     }
 
     fn new(
         sock: Sock,
-        mut session: Connection,
+        mut session: Engine,
         prefix: &[u8],
         token: u64,
     ) -> Result<TlsStream, StartError> {
-        session.set_buffer_limit(Some(DEFAULT_BUFFER_LIMIT));
+        session.set_buffer_limit(DEFAULT_BUFFER_LIMIT);
         let mut stream = TlsStream {
             sock,
             session,
@@ -259,19 +330,27 @@ impl TlsStream {
         // The session takes only a little at a time, so this feeds and processes until everything is in.
         let mut rest = prefix;
         while !rest.is_empty() {
-            let fed = match stream.session.read_tls(&mut rest) {
-                // After receiving the peer's close_notify, the session takes no more bytes. Do not loop waiting
-                // for it to take them.
-                Ok(0) => Err(io::Error::new(
+            let fed = match stream.session.take(rest) {
+                Ok(Take::Took(n)) => {
+                    rest = &rest[n..];
+                    stream.process()
+                }
+                // After receiving the peer's close_notify, or with a full plaintext queue, the session takes no
+                // more bytes. Do not loop waiting for it to take them.
+                Ok(Take::Closed | Take::Full) => Err(io::Error::new(
                     ErrorKind::InvalidData,
                     "the TLS session accepts no more of the prefix",
                 )),
-                Ok(_) => stream.process(),
                 Err(error) => Err(error),
             };
             if let Err(error) = fed {
                 return Err(StartError::new(error, stream.sock));
             }
+        }
+        // Processing once more makes the first flight: OpenSSL makes the ClientHello only when it processes.
+        // For rustls, it has nothing new to process.
+        if let Err(error) = stream.process() {
+            return Err(StartError::new(error, stream.sock));
         }
         Ok(stream)
     }
@@ -295,7 +374,7 @@ impl TlsStream {
     /// # Errors
     ///
     /// If the received bytes cause a TLS error (handshake failures included), makes one attempt to send the alert
-    /// and returns the [`rustls::Error`] wrapped in [`InvalidData`](ErrorKind::InvalidData). Before the handshake
+    /// and returns the engine's error wrapped in [`InvalidData`](ErrorKind::InvalidData). Before the handshake
     /// finishes, a receive error is returned as is, and the end of the TCP stream as
     /// [`UnexpectedEof`](ErrorKind::UnexpectedEof). A receive error after the handshake finishes is reported late
     /// by [`read`](TlsStream::read).
@@ -310,9 +389,8 @@ impl TlsStream {
             Ok(Some(buf)) => self.feed(cx, buf)?,
             Ok(None) => {
                 self.recv_ended = true;
-                // An empty slice records the end of the TCP stream in the session. A later read reports the end
-                // after the plaintext.
-                let _ = self.session.read_tls(&mut io::empty());
+                // A later read reports the end after the plaintext.
+                self.session.end_of_stream();
                 if handshaking {
                     return Err(io::Error::new(
                         ErrorKind::UnexpectedEof,
@@ -396,7 +474,7 @@ impl TlsStream {
     /// [`UnexpectedEof`](ErrorKind::UnexpectedEof).
     pub fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         self.established()?;
-        let result = self.session.reader().read(buf);
+        let result = self.session.read(buf);
         match result {
             Ok(n) if n > 0 || buf.is_empty() => {
                 self.plaintext = self.plaintext.saturating_sub(n);
@@ -428,14 +506,18 @@ impl TlsStream {
     /// Writes plaintext. Puts what it accepts into the session and tries to send. `Ok(n)` means `n` bytes of
     /// plaintext were accepted, not that their ciphertext has all gone out.
     ///
+    /// Both engines accept plaintext while a renegotiation or other post-handshake exchange the peer started is
+    /// in progress. The OpenSSL engine holds it until OpenSSL can encrypt it again (it counts against the buffer
+    /// limit), and its ciphertext goes out from the same call that sees the renegotiation finish.
+    ///
     /// # Errors
     ///
     /// - [`NotConnected`](ErrorKind::NotConnected) before the handshake finishes, and
     ///   [`BrokenPipe`](ErrorKind::BrokenPipe) after [`close_write`](TlsStream::close_write) was called.
     /// - If a send error was recorded, returns it.
-    /// - If the session's ciphertext is at the limit and not a single byte can be accepted,
-    ///   [`WouldBlock`](ErrorKind::WouldBlock). A send is in progress, so write again after the next
-    ///   [`on_sent`](TlsStream::on_sent).
+    /// - If what waits in the session is at the limit and not a single byte can be accepted,
+    ///   [`WouldBlock`](ErrorKind::WouldBlock). A send is in progress (or starts when a renegotiation finishes), so
+    ///   write again after the next [`on_sent`](TlsStream::on_sent).
     /// - If nothing is being sent and no buffers are left, accepts no plaintext and returns `ENOBUFS`
     ///   (`WSAENOBUFS` on Windows). Call [`resume`](TlsStream::resume) after buffers come back, then write again.
     pub fn write<M>(&mut self, cx: &mut Context<'_, M>, buf: &[u8]) -> io::Result<usize> {
@@ -455,7 +537,7 @@ impl TlsStream {
         if self.out.is_none() && cx.free_buffers() == 0 {
             return Err(no_buffers());
         }
-        let taken = self.session.writer().write(buf)?;
+        let taken = self.session.write(buf)?;
         self.send(cx);
         match taken {
             0 => Err(ErrorKind::WouldBlock.into()),
@@ -463,8 +545,9 @@ impl TlsStream {
         }
     }
 
-    /// Returns `Ok(())` if there is neither ciphertext to send nor a buffer being sent. Otherwise tries to send
-    /// and returns [`WouldBlock`](ErrorKind::WouldBlock). It may be called during the handshake too.
+    /// Returns `Ok(())` if nothing waits to be sent (no ciphertext, no buffer being sent, and no plaintext the
+    /// session holds until a renegotiation finishes). Otherwise tries to send and returns
+    /// [`WouldBlock`](ErrorKind::WouldBlock). It may be called during the handshake too.
     ///
     /// # Errors
     ///
@@ -472,7 +555,7 @@ impl TlsStream {
     /// ([`write`](TlsStream::write)).
     pub fn flush<M>(&mut self, cx: &mut Context<'_, M>) -> io::Result<()> {
         self.send_failure()?;
-        if self.out.is_none() && !self.session.wants_write() {
+        if self.out.is_none() && !self.session.wants_write() && !self.session.holds_unsent() {
             return Ok(());
         }
         match self.send(cx) {
@@ -484,19 +567,21 @@ impl TlsStream {
     /// Ends sending. Puts `close_notify` into the session only once and tries to send. After the remaining
     /// ciphertext has all gone out, puts in the write shutdown (TCP FIN), and its result comes to
     /// [`on_done`](TlsStream::on_done). Even if called several times, `close_notify` goes out only once. Reading
-    /// can continue as before.
+    /// can continue as before. During a renegotiation the peer started, the OpenSSL engine sends `close_notify`
+    /// once the renegotiation is done and the plaintext it held has gone out.
     ///
     /// # Errors
     ///
     /// Before the handshake finishes, returns [`NotConnected`](ErrorKind::NotConnected) and does nothing. If a
     /// send error was recorded, returns it. If nothing could be sent for lack of buffers, `ENOBUFS`. Even then
     /// `close_notify` is in the session, and the [`resume`](TlsStream::resume) after buffers come back sends the
-    /// rest.
+    /// rest. With the OpenSSL engine, an error OpenSSL gives for `close_notify` (after the session failed with a
+    /// TLS error) comes wrapped in [`InvalidData`](ErrorKind::InvalidData).
     pub fn close_write<M>(&mut self, cx: &mut Context<'_, M>) -> io::Result<()> {
         self.established()?;
         self.send_failure()?;
         if self.sending == Sending::Open {
-            self.session.send_close_notify();
+            self.session.send_close_notify()?;
             self.sending = Sending::Closing;
         }
         match self.send(cx) {
@@ -523,21 +608,22 @@ impl TlsStream {
     }
 
     /// Sets the limit, in bytes, on how much ciphertext to send the session queues. Initially
-    /// [`DEFAULT_BUFFER_LIMIT`]. rustls counts the limit in plaintext bytes,
-    /// and handshake messages and alerts are queued regardless of the limit.
+    /// [`DEFAULT_BUFFER_LIMIT`]. rustls counts the limit in plaintext bytes, the OpenSSL engine in ciphertext
+    /// bytes. Both take whole `write` calls up to the limit, so the queue can pass it by about one call's worth
+    /// of record overhead, and handshake messages and alerts are queued regardless of the limit.
     ///
     /// # Panics
     ///
     /// Panics if `limit` is 0. With 0, [`write`](TlsStream::write) could never accept plaintext.
     pub fn set_buffer_limit(&mut self, limit: usize) {
         assert!(limit > 0, "the buffer limit must be at least 1 byte");
-        self.session.set_buffer_limit(Some(limit));
+        self.session.set_buffer_limit(limit);
     }
 
-    /// The TLS session. Read the results of the handshake (protocol version, ALPN, peer certificates, and so on)
-    /// here.
-    pub fn connection(&self) -> &Connection {
-        &self.session
+    /// The TLS session of the engine the stream runs on. Read the results of the handshake (protocol version,
+    /// cipher suite, ALPN, peer certificates, and so on) here.
+    pub fn connection(&self) -> SessionRef<'_> {
+        self.session.session()
     }
 
     /// The socket number. The handler uses it to close the socket or ask for addresses. Putting a receive or send
@@ -553,12 +639,12 @@ impl TlsStream {
     /// # Panics
     ///
     /// Panics while sending. A `Buf` being sent can be returned only after its `Sent` comes.
-    pub fn into_parts(self) -> (Sock, Connection, Option<Buf>) {
+    pub fn into_parts(self) -> (Sock, Session, Option<Buf>) {
         assert!(
             self.out.is_none(),
             "into_parts while a send of this TLS stream is pending"
         );
-        (self.sock, self.session, self.held)
+        (self.sock, self.session.into_session(), self.held)
     }
 
     // Checks whether the handshake has finished.
@@ -590,40 +676,34 @@ impl TlsStream {
     // fills, holds the rest.
     fn feed<M>(&mut self, cx: &mut Context<'_, M>, mut buf: Buf) -> io::Result<()> {
         while !buf.is_empty() {
-            let read = {
-                let bytes = cx.bytes(&buf);
-                let mut rest: &[u8] = &bytes;
-                self.session.read_tls(&mut rest)
-            };
-            match read {
+            let taken = self.session.take(&cx.bytes(&buf));
+            match taken {
                 // A session that received the peer's close_notify takes no more. Bytes remaining after it are
-                // silently discarded, as rustls does (RFC 8446 6.1, rustls-0.23.46 `conn.rs` 949-958). Repeating
-                // would spin, so this stops here. If rustls already discarded the bytes it received together with
-                // `close_notify`, this is not reached; it is reached when bytes remain past the boundary of the
-                // piece (4096 bytes) one `read_tls` takes.
-                Ok(0) => {
+                // silently discarded, as rustls does (RFC 8446 6.1, rustls-0.23.46 `conn.rs` 949-958) and
+                // OpenSSL does. Repeating would spin, so this stops here. With rustls, this is reached when bytes
+                // remain past the boundary of the piece (4096 bytes) one take covers; rustls itself discards those
+                // that came in the same piece as `close_notify`.
+                Ok(Take::Closed) => {
                     self.recv_ended = true;
                     break;
                 }
-                Ok(n) => {
+                Ok(Take::Took(n)) => {
                     buf.advance(n);
                     if let Err(error) = self.process() {
                         cx.release(buf);
                         self.recv_ended = true;
-                        // Makes one attempt to send the alert rustls queued. The connection is already over.
+                        // Makes one attempt to send the alert the engine queued. The connection is already over.
                         self.send(cx);
                         return Err(error);
                     }
                 }
-                // Read on the received bytes does not fail, so Other only means rustls's plaintext queue is full.
-                // It is not an error. Holds the rest and arms no further receive.
-                Err(error) if error.kind() == ErrorKind::Other => {
+                // The plaintext queue is full. It is not an error. Holds the rest and arms no further receive.
+                Ok(Take::Full) => {
                     #[cfg(test)]
                     count(&TLS_HELD);
                     self.held = Some(buf);
                     return Ok(());
                 }
-                // A message larger than the session can buffer.
                 Err(error) => {
                     cx.release(buf);
                     self.recv_ended = true;
@@ -638,9 +718,9 @@ impl TlsStream {
     // Processes the ciphertext fed in, and records the amount of plaintext the session holds and the peer's
     // close_notify.
     fn process(&mut self) -> io::Result<()> {
-        let state = self.session.process_new_packets().map_err(tls_error)?;
-        self.plaintext = state.plaintext_bytes_to_read();
-        self.peer_closed = state.peer_has_closed();
+        let state = self.session.process()?;
+        self.plaintext = state.plaintext;
+        self.peer_closed = state.peer_closed;
         Ok(())
     }
 
@@ -661,7 +741,8 @@ impl TlsStream {
     }
 
     // Sends if there is ciphertext to send and nothing is being sent. If close_write was called and nothing
-    // remains, puts in the write shutdown. Returns true if it deferred for lack of buffers.
+    // remains (no ciphertext, and nothing the session still holds back), puts in the write shutdown. Returns true
+    // if it deferred for lack of buffers.
     fn send<M>(&mut self, cx: &mut Context<'_, M>) -> bool {
         if self.out.is_some() || self.send_failed {
             return false;
@@ -670,15 +751,11 @@ impl TlsStream {
             let Some(mut buf) = cx.alloc() else {
                 return true;
             };
-            let written = {
-                let mut spare = cx.spare(&mut buf);
-                let mut into: &mut [u8] = &mut spare;
-                self.session.write_tls(&mut into)
-            };
-            buf.fill(written.expect("writing into a buffer does not fail"));
+            let written = self.session.write_tls(&mut cx.spare(&mut buf));
+            buf.fill(written);
             cx.send(self.sock, &buf, self.token);
             self.out = Some(buf);
-        } else if self.sending == Sending::Closing {
+        } else if self.sending == Sending::Closing && !self.session.holds_unsent() {
             cx.shutdown_write(self.sock, self.token);
             self.sending = Sending::Closed;
             self.shutting = true;
@@ -700,19 +777,16 @@ impl TlsStream {
     }
 }
 
-// Wraps a TLS error in an io::Error. Uses the same kind as rustls's `complete_io` (InvalidData).
-fn tls_error(error: rustls::Error) -> io::Error {
-    io::Error::new(ErrorKind::InvalidData, error)
-}
-
-#[cfg(all(test, feature = "tls"))]
+#[cfg(all(test, feature = "rustls"))]
 mod tests {
     use super::*;
     use crate::poll::run::POLL_WAKEUPS;
     use crate::tls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use crate::tls::rustls::{self, ClientConfig, ClientConnection, ServerConfig};
     use crate::tls::rustls::{RootCertStore, StreamOwned, SupportedProtocolVersion};
     use crate::{Builder, Runtime};
     use crate::{Completion, Handler};
+    use std::io::Write;
     use std::net::TcpStream;
     use std::sync::mpsc;
     use std::thread;
@@ -732,9 +806,30 @@ mod tests {
         vec![TLS13, TLS12]
     }
 
-    // A server config with a self-signed certificate made fresh for each test, and a client config that trusts
-    // only that certificate.
-    fn configs(versions: Versions) -> (Arc<ServerConfig>, Arc<ClientConfig>) {
+    // How the probe accepts: the config of one engine.
+    #[derive(Clone)]
+    enum Accept {
+        Rustls(Arc<ServerConfig>),
+        #[cfg(feature = "openssl")]
+        Openssl(crate::tls::openssl::ssl::SslContext),
+    }
+
+    impl Accept {
+        fn stream(&self, sock: Sock) -> Result<TlsStream, StartError> {
+            match self {
+                Accept::Rustls(config) => TlsStream::server(sock, Arc::clone(config), &[], TOKEN),
+                #[cfg(feature = "openssl")]
+                Accept::Openssl(context) => {
+                    let ssl = crate::tls::openssl::ssl::Ssl::new(context).unwrap();
+                    TlsStream::openssl_server(sock, ssl, &[], TOKEN)
+                }
+            }
+        }
+    }
+
+    // A server config of each enabled engine with a self-signed certificate made fresh for each test, and a
+    // client config that trusts only that certificate.
+    fn configs(versions: Versions) -> Vec<(Accept, Arc<ClientConfig>)> {
         let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let certificate: CertificateDer<'static> = certified.cert.der().clone();
         let key = PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
@@ -742,12 +837,37 @@ mod tests {
         roots.add(certificate.clone()).unwrap();
         let server = ServerConfig::builder_with_protocol_versions(versions)
             .with_no_client_auth()
-            .with_single_cert(vec![certificate], key)
+            .with_single_cert(vec![certificate.clone()], key)
             .unwrap();
         let client = ClientConfig::builder_with_protocol_versions(versions)
             .with_root_certificates(roots)
             .with_no_client_auth();
-        (Arc::new(server), Arc::new(client))
+        #[allow(unused_mut)]
+        let mut accepts = vec![Accept::Rustls(Arc::new(server))];
+        #[cfg(feature = "openssl")]
+        {
+            use crate::tls::openssl::{pkey::PKey, ssl, x509::X509};
+            let version = match versions[0].version {
+                rustls::ProtocolVersion::TLSv1_3 => ssl::SslVersion::TLS1_3,
+                _ => ssl::SslVersion::TLS1_2,
+            };
+            let mut builder = ssl::SslContext::builder(ssl::SslMethod::tls_server()).unwrap();
+            builder.set_min_proto_version(Some(version)).unwrap();
+            builder.set_max_proto_version(Some(version)).unwrap();
+            builder
+                .set_certificate(&X509::from_der(&certificate).unwrap())
+                .unwrap();
+            let key = certified.signing_key.serialize_der();
+            builder
+                .set_private_key(&PKey::private_key_from_pkcs8(&key).unwrap())
+                .unwrap();
+            accepts.push(Accept::Openssl(builder.build()));
+        }
+        let client = Arc::new(client);
+        accepts
+            .into_iter()
+            .map(|accept| (accept, Arc::clone(&client)))
+            .collect()
     }
 
     type Work = dyn for<'a> FnOnce(&mut Probe, &mut Context<'a, Job>) + Send;
@@ -757,7 +877,7 @@ mod tests {
     // A handler that puts the TLS server side on one accepted connection and collects plaintext, reading only once
     // per turn.
     struct Probe {
-        config: Arc<ServerConfig>,
+        accept: Accept,
         // The upper bound on plaintext read at a time.
         chunk: usize,
         // When `read` gives `WouldBlock`, do not `resume` right away; send a one-byte reply and `resume` after its
@@ -816,8 +936,7 @@ mod tests {
         type Message = Job;
 
         fn accepted(&mut self, cx: &mut Context<'_, Job>, _listener: usize, sock: Sock) {
-            let config = Arc::clone(&self.config);
-            let mut tls = TlsStream::server(sock, config, &[], TOKEN).unwrap();
+            let mut tls = self.accept.stream(sock).unwrap();
             let progress = tls.start(cx).unwrap();
             self.tls = Some(tls);
             self.apply(cx, progress);
@@ -858,14 +977,14 @@ mod tests {
     }
 
     // `buffer` is the size in bytes of one runtime buffer.
-    fn start(config: Arc<ServerConfig>, chunk: usize, ack: bool, buffer: usize) -> Runtime<Job> {
+    fn start(accept: Accept, chunk: usize, ack: bool, buffer: usize) -> Runtime<Job> {
         Builder::new()
             .threads(1)
             .listen("127.0.0.1:0".parse().unwrap())
             .buffer_size(buffer)
             .read_size(buffer)
             .start(move |_cx| Probe {
-                config: Arc::clone(&config),
+                accept: accept.clone(),
                 chunk,
                 ack,
                 tls: None,
@@ -957,8 +1076,7 @@ mod tests {
     #[test]
     fn a_held_buffer_blocks_the_next_receive() {
         const LEN: usize = 200 * 1024;
-        for versions in versions() {
-            let (server, client_config) = configs(versions);
+        for (server, client_config) in versions().into_iter().flat_map(configs) {
             let runtime = start(server, 1024, true, 64 * 1024);
             let addr = runtime.local_addrs()[0];
             let (finished, finish) = mpsc::channel::<()>();
@@ -999,8 +1117,7 @@ mod tests {
     // `Ok(0)`.
     #[test]
     fn bytes_after_close_notify_end_the_read_once() {
-        for versions in versions() {
-            let (server, client_config) = configs(versions);
+        for (server, client_config) in versions().into_iter().flat_map(configs) {
             let runtime = start(server, 64 * 1024, false, crate::buf::DEFAULT_BUFFER_SIZE);
             let addr = runtime.local_addrs()[0];
             let (go, ready) = mpsc::channel::<()>();

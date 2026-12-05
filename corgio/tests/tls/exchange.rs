@@ -8,8 +8,8 @@ use std::io::{Read, Write};
 #[test]
 fn server_side_round_trips() {
     let pki = Pki::new();
-    for versions in versions() {
-        let server = Server::start(Some((pki.server_config(versions), Policy::ECHO)));
+    for (engine, versions) in matrix() {
+        let server = Server::start(Some((pki.accept(engine, versions), Policy::ECHO)));
         let mut client = client(server.addr(), pki.client_config(versions));
         for at in 0..10 {
             let message = format!("message {at}").into_bytes();
@@ -37,13 +37,13 @@ fn server_side_round_trips() {
 #[test]
 fn client_side_round_trips_with_the_server_name() {
     let pki = Pki::new();
-    for versions in versions() {
+    for (engine, versions) in matrix() {
         let (addr, peer) = blocking_server(pki.server_config(versions), |server| {
             let echoed = echo_until_closed(server)?;
             Ok((server.conn.server_name().map(str::to_string), echoed))
         });
         let runtime = Server::start(None);
-        let config = pki.client_config(versions);
+        let config = pki.connect(engine, versions);
         let id = runtime.call(move |host, cx| host.dial(cx, addr, config, NAME, Policy::COLLECT));
         let mut expected = Vec::new();
         for at in 0..5 {
@@ -86,8 +86,8 @@ fn client_side_round_trips_with_the_server_name() {
 fn a_mebibyte_each_way_keeps_every_byte() {
     let pki = Pki::new();
     let data = numbered(1024 * 1024);
-    for versions in versions() {
-        let server = Server::start(Some((pki.server_config(versions), Policy::ECHO)));
+    for (engine, versions) in matrix() {
+        let server = Server::start(Some((pki.accept(engine, versions), Policy::ECHO)));
         let mut client = client(server.addr(), pki.client_config(versions));
         let received = exchange(&mut client, &data).unwrap();
         assert_eq!(received.len(), data.len());
@@ -102,8 +102,8 @@ fn a_mebibyte_each_way_keeps_every_byte() {
 fn a_300_kb_reply_written_at_once_arrives_whole() {
     let pki = Pki::new();
     let reply = numbered(300_000);
-    for versions in versions() {
-        let server = Server::start(Some((pki.server_config(versions), Policy::COLLECT)));
+    for (engine, versions) in matrix() {
+        let server = Server::start(Some((pki.accept(engine, versions), Policy::COLLECT)));
         let mut client = client(server.addr(), pki.client_config(versions));
         finish_handshake(&mut client).unwrap();
         let id = server.first_conn();

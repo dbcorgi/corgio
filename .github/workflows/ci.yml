@@ -38,6 +38,12 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy -p corgio --all-targets --locked -- -D warnings
       - run: cargo clippy -p corgio --all-targets --locked --features aws-lc-rs,logging -- -D warnings
+      # The OpenSSL engine alone and next to rustls. The vendored build needs perl and make, which the Windows
+      # runner's toolchain does not provide in the same way, so it is checked on Linux.
+      - if: runner.os == 'Linux'
+        run: cargo clippy -p corgio --all-targets --locked --features openssl-vendored -- -D warnings
+      - if: runner.os == 'Linux'
+        run: cargo clippy -p corgio --all-targets --locked --features aws-lc-rs,openssl-vendored,logging -- -D warnings
 
   test:
     strategy:
@@ -52,6 +58,9 @@ jobs:
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo test -p corgio --locked --no-fail-fast
       - run: cargo test -p corgio --locked --no-fail-fast --features aws-lc-rs,logging
+      # The TLS tests on both engines, with OpenSSL built from source (it has the old suites the legacy tests use).
+      - if: runner.os != 'Windows'
+        run: cargo test -p corgio --locked --no-fail-fast --features aws-lc-rs,openssl-vendored
 
   # Builds and tests TLS with the other crypto backend (ring). The first one is the path without logging.
   test-ring:
@@ -92,7 +101,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo doc -p corgio --locked --features aws-lc-rs,logging
+      - run: cargo doc -p corgio --locked --features aws-lc-rs,openssl,logging
       - run: |
           if grep -rlE 'href="[^"]*\.\./mio/' target/doc/corgio; then
             echo "the public API of corgio links to mio (files above)"

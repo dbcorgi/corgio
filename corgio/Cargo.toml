@@ -11,20 +11,32 @@ keywords = ["event-loop", "thread-per-core", "runtime", "tls"]
 categories = ["asynchronous", "network-programming", "cryptography"]
 
 # No features are on by default. Using only the core needs no C compiler.
+# corgio::tls (TLS streams) exists when at least one TLS engine is on: rustls (`rustls`, usually through `aws-lc-rs`
+# or `ring`) or OpenSSL (`openssl`, `openssl-vendored`). The engines are additive and can be on together.
 [features]
 default = []
-# corgio::tls: TLS streams, TLS 1.3 and 1.2. Usually turned on by one of the crypto backend features below.
-tls = ["dep:rustls", "rustls/tls12"]
-# Crypto backends. Turn on only one of the two (with both on, rustls's default backend is not determined).
+# The rustls engine (TLS 1.3 and 1.2) without a crypto backend. Usually turned on by one of the two backend
+# features below.
+rustls = ["dep:rustls", "rustls/tls12"]
+# Crypto backends of rustls. Turn on only one of the two (with both on, rustls's default backend is not
+# determined).
 # aws-lc-rs prefers the post-quantum key exchange (X25519MLKEM768), like the rustls default.
-aws-lc-rs = ["tls", "rustls/aws-lc-rs", "rustls/prefer-post-quantum"]
-ring = ["tls", "rustls/ring"]
+aws-lc-rs = ["rustls", "rustls/aws-lc-rs", "rustls/prefer-post-quantum"]
+ring = ["rustls", "rustls/ring"]
+# The OpenSSL engine, linked to the OpenSSL found on the system (pkg-config, Homebrew, vcpkg, OPENSSL_DIR).
+openssl = ["dep:openssl"]
+# The OpenSSL engine with OpenSSL built from source and linked statically. It also builds in the algorithms the
+# default source build leaves out (SEED, Camellia, IDEA, weak ciphers, the legacy provider, SSLv3 where the
+# OpenSSL version still has it), which old peers may need. Building them in does not enable them: the
+# application's SslContext decides. Needs a C compiler, perl, and make.
+openssl-vendored = ["openssl", "openssl/vendored", "dep:openssl-src"]
 # Logging of rustls. It does not turn on the tls module, and adds to rustls only when it is on.
 logging = ["rustls?/logging"]
 
 [dependencies]
 mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std"], optional = true }
+openssl = { version = "0.10.82", optional = true }
 
 # The two crates below are used for the OS calls with which src/affinity.rs pins threads to CPUs and
 # src/topology.rs reads the CPU layout. Both are the same versions mio already uses, so no new crate enters the
@@ -41,6 +53,14 @@ libc = "0.2"
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_SystemInformation", "Win32_System_Threading"] }
 
+# Not used in code. openssl-sys builds the vendored OpenSSL with openssl-src as a build dependency, and build
+# dependencies share features only with other build dependencies. Naming it here, with the same requirement as
+# openssl-sys, lets `openssl-vendored` turn on the algorithms the default source build leaves out.
+[build-dependencies.openssl-src]
+version = "300.2.0"
+optional = true
+features = ["seed", "camellia", "idea", "weak-crypto", "legacy", "ssl3"]
+
 [dev-dependencies]
 # The tls tests create a new certificate authority and certificates on every run. Signing uses aws-lc-rs.
 # Dev-dependencies cannot be chosen by feature, so `cargo test` without features builds this too (it needs a C
@@ -49,6 +69,9 @@ rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"
 # The tls tests shrink socket buffers to create cases where writes block, and tests/runtime/recv.rs and
 # tests/tls/ending.rs set linger to 0 to cause a peer reset.
 socket2 = "0.6"
+# tests/tls/legacy.rs takes the raw SSL pointer (`ForeignTypeRef::as_ptr`) to ask a server to renegotiate, which
+# the openssl crate has no safe call for. The same version openssl uses, so it is not a new crate.
+foreign-types = "0.3"
 
 [target.'cfg(unix)'.dev-dependencies]
 # Used by the tests in src/poll/listen.rs and src/sock.rs to compare hand-written errno values, by
@@ -72,13 +95,18 @@ path = "tests/runtime/main.rs"
 [[test]]
 name = "tls"
 path = "tests/tls/main.rs"
-required-features = ["tls"]
+required-features = ["rustls"]
 
 # The TLS measurements (ignored unless run with --ignored). They share tests/tls/common.rs.
 [[test]]
 name = "bench_tls"
 path = "tests/bench_tls.rs"
-required-features = ["tls"]
+required-features = ["rustls"]
+
+# The build dependency on openssl-src above exists only to turn on its features, so Cargo would report it as
+# unused. Cargo has no way to allow one dependency.
+[lints.cargo]
+unused_dependencies = "allow"
 
 [package.metadata.docs.rs]
-features = ["aws-lc-rs", "logging"]
+features = ["aws-lc-rs", "openssl", "logging"]

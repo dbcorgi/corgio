@@ -3,7 +3,6 @@
 
 use crate::common::*;
 use corgio::tls::rustls::{self, ClientConnection, ServerConfig, StreamOwned};
-use corgio::tls::TlsStream;
 use std::io::{ErrorKind, Read, Write};
 use std::sync::Arc;
 use std::thread;
@@ -16,23 +15,26 @@ const FAILED: u64 = 1000;
 #[test]
 fn a_failed_start_hands_the_socket_back() {
     let pki = Pki::new();
-    let config = pki.server_config(versions()[0]);
-    let mut early = ServerConfig::clone(&config);
+    let mut early = ServerConfig::clone(&pki.server_config(versions()[0]));
     early.max_early_data_size = 1024;
-    let early = Arc::new(early);
-    let cases: [(Arc<ServerConfig>, &'static [u8], ErrorKind); 2] = [
-        // A configuration that accepts 0-RTT data.
-        (early, b"", ErrorKind::InvalidInput),
-        // A prefix that is not TLS.
-        (config, b"GET / HTTP/1.1\r\n\r\n", ErrorKind::InvalidData),
-    ];
-    for (at, (config, prefix, kind)) in cases.into_iter().enumerate() {
+    // A rustls configuration that accepts 0-RTT data.
+    let mut cases = vec![(
+        Accept::Rustls(Arc::new(early)),
+        &b""[..],
+        ErrorKind::InvalidInput,
+    )];
+    // A prefix that is not TLS, for each engine.
+    for engine in engines() {
+        let accept = pki.accept(engine, versions()[0]);
+        cases.push((accept, b"GET / HTTP/1.1\r\n\r\n", ErrorKind::InvalidData));
+    }
+    for (at, (accept, prefix, kind)) in cases.into_iter().enumerate() {
         let server = Server::start(None);
         let _client = connect(server.addr());
         let sock = server.accepted();
         let (error, is_tls, back) = server.call(move |_host, cx| {
-            let error = TlsStream::server(sock, config, prefix, 1).unwrap_err();
-            let is_tls = tls_error(error.error()).is_some();
+            let error = accept.stream(sock, prefix, 1).unwrap_err();
+            let is_tls = is_tls_error(error.error());
             let (error, back) = error.into_parts();
             cx.close(back, FAILED | CLOSE);
             (error.kind(), is_tls, back)
@@ -54,7 +56,7 @@ fn a_failed_start_hands_the_socket_back() {
 // trust.
 #[test]
 fn a_failed_handshake_sends_an_alert_and_keeps_the_socket() {
-    for versions in versions() {
+    for (engine, versions) in matrix() {
         let trusted = Pki::new();
         let other = Pki::new();
         let (addr, peer) = blocking_server(other.server_config(versions), |server| {
@@ -64,17 +66,20 @@ fn a_failed_handshake_sends_an_alert_and_keeps_the_socket() {
             Ok(())
         });
         let runtime = Server::start(None);
-        let config = trusted.client_config(versions);
+        let config = trusted.connect(engine, versions);
         let id = runtime.call(move |host, cx| host.dial(cx, addr, config, NAME, Policy::COLLECT));
         runtime.wait("the handshake failure", move |host| {
             host.conn(id).failed.is_some()
         });
         let (kind, is_tls) = runtime.call(move |host, _cx| {
             let error = host.conn(id).failed.as_ref().unwrap();
-            (error.kind(), tls_error(error).is_some())
+            (error.kind(), is_tls_error(error))
         });
-        assert_eq!(kind, ErrorKind::InvalidData);
-        assert!(is_tls, "the error does not carry a rustls::Error");
+        assert_eq!(kind, ErrorKind::InvalidData, "{engine:?}");
+        assert!(
+            is_tls,
+            "the error does not carry the engine's TLS error ({engine:?})"
+        );
         // The peer received the alert.
         let error = peer.join().unwrap().unwrap_err();
         assert!(
@@ -97,7 +102,7 @@ fn a_failed_handshake_sends_an_alert_and_keeps_the_socket() {
 fn tls_bytes_received_with_the_plaintext_start_the_session() {
     const LINE: &[u8] = b"STARTTLS\r\n";
     let pki = Pki::new();
-    for versions in versions() {
+    for (engine, versions) in matrix() {
         let server = Server::start(None);
         let config = pki.client_config(versions);
         let addr = server.addr();
@@ -116,13 +121,12 @@ fn tls_bytes_received_with_the_plaintext_start_the_session() {
         let sock = server.accepted();
         server.call(move |_host, cx| cx.recv_once(sock, PLAIN));
         server.wait("the plaintext", |host| host.plain.is_some());
-        let server_config = pki.server_config(versions);
+        let accept = pki.accept(engine, versions);
         let prefix_len = server.call(move |host, cx| {
             let bytes = host.plain.take().unwrap();
             assert!(bytes.starts_with(LINE));
             let prefix = &bytes[LINE.len()..];
-            host.serve(cx, sock, server_config, prefix, Policy::ECHO)
-                .unwrap();
+            host.serve(cx, sock, &accept, prefix, Policy::ECHO).unwrap();
             prefix.len()
         });
         assert!(prefix_len > 0, "the TLS bytes came in another receive");

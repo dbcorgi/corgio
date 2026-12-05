@@ -9,11 +9,16 @@
 //!
 //! No features are enabled by default. Without features there is only the core runtime used through handlers.
 //!
-//! - `aws-lc-rs`, `ring`: Enable the [`tls`] module, a TLS stream, and choose its crypto backend. Enable only
-//!   one of the two.
-//! - `logging`: Enables `rustls` logging. It does not enable the TLS module.
-//! - `tls`: Enables only the `tls` module, without a backend. The program sets the backend (see the `tls` module
+//! The [`tls`] module, a TLS stream, exists when at least one TLS engine is enabled. The two engines can be
+//! enabled together, and the handler picks one for each connection.
+//!
+//! - `aws-lc-rs`, `ring`: Enable the rustls engine and choose its crypto backend. Enable only one of the two.
+//! - `rustls`: Enables the rustls engine without a backend. The program sets the backend (see the `tls` module
 //!   documentation).
+//! - `openssl`: Enables the OpenSSL engine, linked to the OpenSSL installed on the system.
+//! - `openssl-vendored`: Enables the OpenSSL engine with OpenSSL built from source, including the algorithms old
+//!   peers may need.
+//! - `logging`: Enables `rustls` logging. It does not enable the TLS module.
 //!
 //! # Model
 //!
@@ -163,7 +168,7 @@ mod runtime;
 mod slab;
 mod sock;
 mod timers;
-#[cfg(feature = "tls")]
+#[cfg(any(feature = "rustls", feature = "openssl"))]
 pub mod tls;
 mod topology;
 

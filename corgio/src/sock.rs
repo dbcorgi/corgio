@@ -53,7 +53,7 @@ pub(crate) fn canceled() -> io::Error {
 }
 
 /// The error of TLS work that found no free buffer.
-#[cfg(feature = "tls")]
+#[cfg(any(feature = "rustls", feature = "openssl"))]
 pub(crate) fn no_buffers() -> io::Error {
     errno::error(errno::NO_BUFFERS, "no free buffer")
 }
@@ -70,26 +70,26 @@ mod errno {
 
     #[cfg(target_os = "linux")]
     pub(super) const CANCELED: Option<i32> = Some(125);
-    #[cfg(all(feature = "tls", target_os = "linux"))]
+    #[cfg(all(any(feature = "rustls", feature = "openssl"), target_os = "linux"))]
     pub(super) const NO_BUFFERS: Option<i32> = Some(105);
 
     #[cfg(target_os = "macos")]
     pub(super) const CANCELED: Option<i32> = Some(89);
-    #[cfg(all(feature = "tls", target_os = "macos"))]
+    #[cfg(all(any(feature = "rustls", feature = "openssl"), target_os = "macos"))]
     pub(super) const NO_BUFFERS: Option<i32> = Some(55);
 
     /// ERROR_OPERATION_ABORTED: the value IOCP returns for cancelled I/O.
     #[cfg(windows)]
     pub(super) const CANCELED: Option<i32> = Some(995);
     /// WSAENOBUFS.
-    #[cfg(all(feature = "tls", windows))]
+    #[cfg(all(any(feature = "rustls", feature = "openssl"), windows))]
     pub(super) const NO_BUFFERS: Option<i32> = Some(10055);
 
     /// The numbers were not checked on other Unixes. An error without a number is carried.
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub(super) const CANCELED: Option<i32> = None;
     #[cfg(all(
-        feature = "tls",
+        any(feature = "rustls", feature = "openssl"),
         not(any(target_os = "linux", target_os = "macos", windows))
     ))]
     pub(super) const NO_BUFFERS: Option<i32> = None;
@@ -109,7 +109,7 @@ mod errno {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 assert_eq!(super::CANCELED, Some(libc::ECANCELED));
-                #[cfg(feature = "tls")]
+                #[cfg(any(feature = "rustls", feature = "openssl"))]
                 assert_eq!(super::NO_BUFFERS, Some(libc::ENOBUFS));
             }
         }
@@ -120,7 +120,7 @@ mod errno {
             use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
 
             assert_eq!(super::CANCELED, Some(ERROR_OPERATION_ABORTED as i32));
-            #[cfg(feature = "tls")]
+            #[cfg(any(feature = "rustls", feature = "openssl"))]
             assert_eq!(
                 super::NO_BUFFERS,
                 Some(windows_sys::Win32::Networking::WinSock::WSAENOBUFS)

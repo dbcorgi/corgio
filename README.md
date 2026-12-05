@@ -21,7 +21,7 @@ The runtime never moves a connection off the thread it was handed to. Between th
 | **Execution model** | The thread count is fixed at startup, and each thread has its own mio Poll |
 | **Programming model** | The handler puts requests into its `Context`; the runtime does the I/O and calls the user's `Handler` with each completion on the thread that owns the socket |
 | **Contents** | A single crate, `corgio`, with connection accept and thread placement, runtime-owned buffers, timers, messages between threads, and CPU pinning with automatic NUMA placement. TLS (`corgio::tls`) is an optional feature (see "Features" below) |
-| **Dependencies** | mio, plus `libc` (Linux, macOS) and `windows-sys` (Windows) called directly for CPU pinning and, on Linux and macOS, buffer memory (both the same versions mio uses). The TLS features (`aws-lc-rs`, `ring`) add [rustls](https://github.com/rustls/rustls) |
+| **Dependencies** | mio, plus `libc` (Linux, macOS) and `windows-sys` (Windows) called directly for CPU pinning and, on Linux and macOS, buffer memory (both the same versions mio uses). The TLS features add [rustls](https://github.com/rustls/rustls) (`rustls`, `aws-lc-rs`, `ring`) or the [openssl](https://github.com/rust-openssl/rust-openssl) crate (`openssl`, `openssl-vendored`) |
 | **Safety** | `unsafe` appears only in the two OS-call modules for CPU pinning and reading the CPU layout (`affinity`, `topology`), and in the Linux and macOS buffer memory (`mem`: mmap, `madvise`). `corgio::tls` uses `#![forbid(unsafe_code)]` |
 | **Status** | 0.1.0, not yet published. The public API may change |
 
@@ -154,16 +154,18 @@ flowchart TB
     PP --> ME
   end
   subgraph T["Optional modules [feature]"]
-    TS["tls::TlsStream<br/>[tls, aws-lc-rs or ring]"]
+    TS["tls::TlsStream<br/>[rustls, aws-lc-rs, ring, openssl or openssl-vendored]"]
   end
   M["mio<br/>[external library]"]
   RT["rustls<br/>[external library]"]
+  OS["openssl<br/>[external library]"]
   U -->|"implements"| HD
   U -->|"uses"| TS
   TS -->|"requests through"| HD
   PS --> M
   PW --> M
   TS --> RT
+  TS --> OS
 ```
 
 | Component | Responsibility |
@@ -186,7 +188,7 @@ flowchart TB
 | `slab` | The slots of the socket table, looked up by a number that carries a slot and a generation |
 | `affinity` | Pins a thread to one CPU (OS calls) |
 | `topology` | Reads the CPU layout (NUMA nodes, physical cores) and orders the CPUs for `Placement::Auto` (OS calls) |
-| `tls` | Handles TLS on top of a runtime-owned socket. Uses only `corgio`'s public API and rustls |
+| `tls` | Handles TLS on top of a runtime-owned socket with rustls or OpenSSL, chosen per connection. Uses only `corgio`'s public API and the engine |
 
 ### Event loop cycle
 
@@ -274,7 +276,7 @@ On a two-socket AWS c7i.48xlarge (192 vCPU, one NUMA node per socket), we also m
 | **Architectures** | Only targets with 64-bit pointers are supported. Other targets do not compile |
 | **Rust** | 1.88 or later. CI compiles with this version on all three OSes |
 | **mio** | The public API has no mio types. The runtime owns the sockets and the handler holds only their numbers (`corgio::Sock`). So corgio's public API stays the same even when mio's major version changes |
-| **CI** | Format check, static analysis (clippy), tests on Linux, macOS, and Windows, TLS tests with two crypto providers (aws-lc-rs, ring), and a documentation check that the public API has no mio types |
+| **CI** | Format check, static analysis (clippy), tests on Linux, macOS, and Windows, TLS tests with two crypto providers (aws-lc-rs, ring) and with the OpenSSL engine (Linux, macOS), and a documentation check that the public API has no mio types |
 
 The full list of OS-specific behavior is the "Platform" section of the crate's doc comment at the top of `corgio/src/lib.rs`; `cargo doc -p corgio --open` shows it as a page.
 
@@ -297,16 +299,18 @@ examples/        Examples built only on the public API (redis_relay: a Redis rel
 
 ## Features
 
-There is a single crate, `corgio`, and no features are enabled by default. Without features you get only the core runtime used through handlers. Enable what you need in the `corgio` dependency in `Cargo.toml`, as in `features = ["aws-lc-rs", "logging"]`. The TLS feature names follow rustls.
+There is a single crate, `corgio`, and no features are enabled by default. Without features you get only the core runtime used through handlers. Enable what you need in the `corgio` dependency in `Cargo.toml`, as in `features = ["aws-lc-rs", "logging"]`. `corgio::tls` exists when at least one TLS engine is enabled; the rustls and OpenSSL engines can be enabled together.
 
 | Feature | Enables |
 |---|---|
-| `aws-lc-rs` | `corgio::tls` (TLS 1.3 and 1.2), with aws-lc-rs as the crypto backend. As in rustls's defaults, TLS 1.3 prefers the post-quantum hybrid key exchange `X25519MLKEM768`. |
+| `aws-lc-rs` | The rustls engine (TLS 1.3 and 1.2), with aws-lc-rs as the crypto backend. As in rustls's defaults, TLS 1.3 prefers the post-quantum hybrid key exchange `X25519MLKEM768`. |
 | `ring` | Same as `aws-lc-rs`, with ring as the backend. ring has no ML-KEM, so key exchange is not post-quantum. |
+| `rustls` | The rustls engine without a backend. The backend features enable it, so it is usually not listed. |
+| `openssl` | The OpenSSL engine, linked to the OpenSSL installed on the system (found with pkg-config, Homebrew, vcpkg, or `OPENSSL_DIR`). |
+| `openssl-vendored` | The OpenSSL engine with OpenSSL built from source and linked statically, including algorithms old peers may need (see "OpenSSL engine" below). Needs a C compiler, perl, and make. |
 | `logging` | rustls logging through the `log` crate. Does not enable the TLS module by itself. |
-| `tls` | `corgio::tls` without a backend. The backend features enable it, so it is usually not listed. |
 
-Enable only one of the two backend features. The reason is in "rustls and crypto backends" below.
+Enable only one of the two rustls backend features. The reason is in "rustls and crypto backends" below.
 
 ## Usage
 
@@ -676,11 +680,12 @@ For full isolation, start one `Runtime` per class, each with its own listening s
 
 ## TLS
 
-`corgio::tls::TlsStream` binds the number of one runtime-owned socket (`Sock`) to one rustls session. It exists only when the `tls` feature is enabled, usually through a crypto backend feature (`aws-lc-rs` or `ring`). The side accepting TLS from clients (`TlsStream::server`) and the side connecting to a backend over TLS (`TlsStream::client`) are the same type. The stream does not read or write the socket itself: it feeds received `Buf`s into the session and sends the ciphertext the session produces in `Buf`s through `Context::send`. The stream puts the receives, sends, and write shutdowns on its socket, all with the token given when it was created. No call blocks.
+`corgio::tls::TlsStream` binds the number of one runtime-owned socket (`Sock`) to one TLS session of one of two engines: rustls or OpenSSL. It exists only when at least one engine feature is enabled (see "Features"). The engine is chosen per connection by the constructor, and both engines can be used in one program. The side accepting TLS from clients and the side connecting to a backend over TLS are the same type. The stream does not read or write the socket itself: it feeds received `Buf`s into the session and sends the ciphertext the session produces in `Buf`s through `Context::send`. The stream puts the receives, sends, and write shutdowns on its socket, all with the token given when it was created. No call blocks.
 
 | Method | What it does |
 |---|---|
-| `server(sock, config, prefix, token)` / `client(sock, config, name, prefix, token)` | Creates the stream without putting a request on the socket. `prefix` is TLS bytes the handler already received on the socket before that (`&[]` if none). On failure it returns a `StartError` holding the cause (`error()`) and the socket (`into_sock()`, `into_parts()`); take the socket out and close it. |
+| `server(sock, config, prefix, token)` / `client(sock, config, name, prefix, token)` | Creates a rustls stream without putting a request on the socket. `prefix` is TLS bytes the handler already received on the socket before that (`&[]` if none). On failure it returns a `StartError` holding the cause (`error()`) and the socket (`into_sock()`, `into_parts()`); take the socket out and close it. |
+| `openssl_server(sock, ssl, prefix, token)` / `openssl_client(sock, ssl, prefix, token)` | The same for an OpenSSL stream. `ssl` is an `openssl::ssl::Ssl` the application made from its own `SslContext`; for a client, set SNI (`set_hostname`) and the name to verify (`param_mut().set_host`) on it. The name is checked only if the context verifies the peer (`set_verify(SslVerifyMode::PEER)` and trust roots); `SslContext::builder` alone verifies nothing (see "OpenSSL engine"). |
 | `start(cx)` | Sends the first flight and puts the first receive. Call it once after creating the stream (for `client` on a `connect`ed socket, after its `Done(Ok)`). |
 | `on_recv(cx, result)` / `on_sent(cx, result)` / `on_done(cx, result)` | Hand over the `Recv`, `Sent`, and `Done` completions that came with the stream's token. The handshake advances inside them. `on_recv` and `on_sent` return `Progress` (`established_now`, `readable`, `needs_buffers`); `on_done` returns the result of the write shutdown. |
 | `read(buf)` | Reads plaintext. `Ok(0)` once the peer sent `close_notify`; `WouldBlock` when the session has no plaintext. |
@@ -690,9 +695,9 @@ For full isolation, start one `Runtime` per class, each with its own listening s
 | `in_flight()` | Requests with the stream's token whose last completion has not come yet. |
 | `is_handshaking()` | Whether the handshake has not finished yet. |
 | `buffered_plaintext()` | Plaintext bytes the session has decrypted and `read` has not yet returned. |
-| `connection()` | The rustls session. Read handshake results such as protocol version, ALPN, peer certificates, and SNI here. |
+| `connection()` | The session, as `SessionRef::Rustls(&rustls::Connection)` or `SessionRef::Openssl(&SslRef)` (or with `.rustls()` / `.openssl()`). Read handshake results such as protocol version, cipher suite, ALPN, peer certificates, and SNI here. |
 | `sock()` | The socket number, for closing the socket or asking for addresses. Putting a receive or send on it directly breaks the stream. |
-| `into_parts()` | Splits the stream into socket number, session, and the ciphertext `Buf` it holds. Unread plaintext stays in the session. |
+| `into_parts()` | Splits the stream into socket number, session (`Session`, one variant per engine), and the ciphertext `Buf` it holds. Unread plaintext stays in the session. |
 
 Handlers must follow these four rules.
 
@@ -703,9 +708,11 @@ Handlers must follow these four rules.
 
 To finish, the handler closes the socket with a token other than the stream's, keeps handing over the completions (cancellations) that come with the stream's token, and once `in_flight()` is 0, takes the held ciphertext `Buf` out with `into_parts` and releases it.
 
-TLS errors (`rustls::Error`) come wrapped in an `io::Error` of kind `InvalidData`, and can be extracted with `downcast_ref::<rustls::Error>()`. If received bytes cause a TLS error, the stream tries once to send the alert rustls queued, and `on_recv` or `resume` returns the error right away; the socket stays open, so the handler closes it. Receive-side errors (a receive error, bytes after the peer's `close_notify`, a TCP end without `close_notify` as `UnexpectedEof`) are reported by `read` after all the plaintext before them. Send-side errors are reported by the next `write`, `flush`, or `close_write`, never by `read`, so the plaintext and `close_notify` the peer sent before closing can be read first.
+TLS errors come wrapped in an `io::Error` of kind `InvalidData`, and can be extracted with `downcast_ref::<rustls::Error>()` or `downcast_ref::<openssl::ssl::Error>()`, depending on the engine. If received bytes cause a TLS error, the stream tries once to send the alert the engine queued, and `on_recv` or `resume` returns the error right away; the socket stays open, so the handler closes it. Receive-side errors (a receive error, bytes after the peer's `close_notify`, a TCP end without `close_notify` as `UnexpectedEof`) are reported by `read` after all the plaintext before them. Send-side errors are reported by the next `write`, `flush`, or `close_write`, never by `read`, so the plaintext and `close_notify` the peer sent before closing can be read first.
 
-TLS 1.3 0-RTT data (data the client sends before the handshake completes) is not accepted. If you pass a configuration that accepts 0-RTT data (one where `ServerConfig::max_early_data_size` is not 0), `TlsStream::server` does not create the stream and returns an `InvalidInput` error.
+TLS 1.3 0-RTT data (data the client sends before the handshake completes) is not accepted. If you pass a configuration that accepts 0-RTT data (one where `ServerConfig::max_early_data_size` is not 0), `TlsStream::server` does not create the stream and returns an `InvalidInput` error. The OpenSSL engine does not read early data either.
+
+Both engines behave the same through `TlsStream`, including writes made while a renegotiation the peer started is in progress (the OpenSSL engine holds that plaintext and sends it when the renegotiation is done). The differences that remain: the buffer limit counts plaintext bytes in rustls and ciphertext bytes in OpenSSL; OpenSSL sends no alert to bytes that look like a plain HTTP request; and with OpenSSL, `close_write` can return a TLS error if the session has already failed with one.
 
 A complete compiling example is in the doc comment at the top of `corgio/src/tls/mod.rs` (`cargo doc -p corgio --features aws-lc-rs --open` shows it as the page of `corgio::tls`), and a relay server using TLS on both sides is in `examples/redis_relay.rs`.
 
@@ -713,7 +720,59 @@ A complete compiling example is in the doc comment at the top of `corgio/src/tls
 
 `corgio` re-exports the rustls it uses as `corgio::tls::rustls`. Configurations (`ServerConfig`, `ClientConfig`) and names (`pki_types::ServerName`) must come from this version. Reading certificates and keys to build configurations is up to user code.
 
-Both backends need a C compiler to build. If only one backend feature (`aws-lc-rs`, `ring`) is enabled, `ServerConfig::builder()` and `ClientConfig::builder()` use that backend. If both are enabled, or only `tls` is enabled without a backend, the program must choose the backend with `rustls::crypto::CryptoProvider::install_default`.
+Both backends need a C compiler to build. If only one backend feature (`aws-lc-rs`, `ring`) is enabled, `ServerConfig::builder()` and `ClientConfig::builder()` use that backend. If both are enabled, or only `rustls` is enabled without a backend, the program must choose the backend with `rustls::crypto::CryptoProvider::install_default`.
+
+### OpenSSL engine
+
+The OpenSSL engine is for peers rustls does not speak to: TLS 1.0 and 1.1, RSA key exchange, CBC suites, and other old algorithms. `corgio` re-exports the `openssl` crate it uses as `corgio::tls::openssl`; `Ssl` and `SslContext` must come from it. `corgio` sets no protocol versions, cipher suites, or security level: the application's `SslContext` decides. Pick the engine per connection, for example rustls for current clients and OpenSSL for a listener or backend known to be old.
+
+For old peers, build the contexts yourself, and use them only on the listeners and backends meant for old peers: a server context with minimum TLS 1.0 and security level 0 accepts any client at TLS 1.0. The `openssl` crate's presets do not fit: `SslConnector::builder` drops 3DES, DES, RC4, IDEA, and SEED from its cipher list; `SslAcceptor::mozilla_intermediate_v5` and `mozilla_modern_v5` turn off TLS 1.0 and 1.1 and keep only forward-secret suites; and none of them lowers the security level, so TLS 1.0 and 1.1 still fail on OpenSSL 3.1 and later (above level 0).
+
+`SslContext::builder` verifies nothing by default: a client context made with it accepts any server certificate. A client context needs `set_verify(SslVerifyMode::PEER)` and trust roots (`set_default_verify_paths()`, `set_ca_file`, or `cert_store_mut().add_cert`); the name set with `param_mut().set_host` is checked only then.
+
+```rust
+#[cfg(feature = "openssl")]
+use corgio::tls::openssl::error::ErrorStack;
+#[cfg(feature = "openssl")]
+use corgio::tls::openssl::ssl::{SslContext, SslContextBuilder, SslMethod, SslVerifyMode, SslVersion};
+
+// What old peers need, for both sides.
+#[cfg(feature = "openssl")]
+fn legacy_context(method: SslMethod) -> Result<SslContextBuilder, ErrorStack> {
+    let mut context = SslContext::builder(method)?;
+    context.set_min_proto_version(Some(SslVersion::TLS1))?;
+    // OpenSSL 3.1 and later refuse TLS 1.0 and 1.1 above security level 0 (3.0 does in most cases).
+    context.set_security_level(0);
+    // Every suite the library has (RSA key exchange, CBC, 3DES, SEED, ...) except anonymous and unencrypted ones.
+    // `DEFAULT:3DES` would not work: DEFAULT removes 3DES and SEED with `!`, and removed suites never come back.
+    context.set_cipher_list("ALL:!aNULL:!eNULL:@SECLEVEL=0")?;
+    Ok(context)
+}
+
+#[cfg(feature = "openssl")]
+fn legacy_server_context() -> Result<SslContext, ErrorStack> {
+    let context = legacy_context(SslMethod::tls_server())?;
+    // ... set_certificate, set_private_key ...
+    Ok(context.build())
+}
+
+#[cfg(feature = "openssl")]
+fn legacy_client_context() -> Result<SslContext, ErrorStack> {
+    let mut context = legacy_context(SslMethod::tls_client())?;
+    // Without these two, the server's certificate is not checked at all.
+    context.set_verify(SslVerifyMode::PEER);
+    context.set_default_verify_paths()?;
+    // Per connection: `ssl.set_hostname(name)` (SNI) and `ssl.param_mut().set_host(name)` (the name to check).
+    Ok(context.build())
+}
+```
+
+Which algorithms exist depends on how OpenSSL was built:
+
+- `openssl` uses the system OpenSSL, with whatever the distribution compiled in; it may lack SEED, Camellia, IDEA, 3DES, or weak ciphers. It reads the distribution's `openssl.cnf` (and crypto policies) when a context is made, and the values the application then sets win. RHEL's OpenSSL also blocks SHA-1 signatures in the library itself; old peers there may need the LEGACY crypto policy as well as security level 0.
+- `openssl-vendored` builds OpenSSL from source with SEED, Camellia, IDEA, weak ciphers, SSLv3, and the legacy provider built in. Building them in does not enable them: the context still decides. It does not read the distribution's `openssl.cnf` (it looks in `/usr/local/ssl`), but it does read the file named by `OPENSSL_CONF`.
+
+SEED, IDEA, and RC4 live in OpenSSL's legacy provider. Load it with `openssl::provider::Provider::try_load(None, "legacy", true)` before `SslContext::builder` creates the context (the context looks up its ciphers in the providers loaded at that moment), and keep the returned value alive.
 
 ## Build and test
 
@@ -723,6 +782,7 @@ cargo test --workspace
 cargo test -p corgio
 cargo test -p corgio --features aws-lc-rs,logging
 cargo test -p corgio --features ring
+cargo test -p corgio --features aws-lc-rs,openssl-vendored
 cargo test -p corgio --test runtime -- --ignored stress
 cargo test --release -p corgio --test bench -- --ignored --nocapture
 cargo fmt --all --check
@@ -733,7 +793,7 @@ Building with `--workspace` also enables on `corgio` the features the examples e
 
 The tests the two `--ignored` commands run are skipped by default. `stress` is a 12-second load test. `bench` (Unix only) prints measurements to stderr; `CORGIO_BENCH_BUFFER` sets the buffer size in bytes (the runtime's default if unset) and `CORGIO_BENCH_HEAVY` the number of heavy connections in `bench_mixed` (32 if unset).
 
-The crypto backends of the TLS features are written in C, so a C compiler is required. If you use `corgio` as a dependency without enabling these features, it is not needed. However, `corgio`'s tests need a C compiler even without features, because of the dev-dependencies that generate certificates (rcgen, aws-lc-rs). On Windows, building aws-lc-rs without the `aws-lc-rs` feature (no features, or `ring`) also needs NASM (an assembler); with the feature on, rustls makes aws-lc-rs use prebuilt NASM objects. To avoid installing NASM, set `AWS_LC_SYS_PREBUILT_NASM=1` as CI does.
+The crypto backends of the TLS features and OpenSSL are written in C, so a C compiler is required (`openssl-vendored` also needs perl and make). If you use `corgio` as a dependency without enabling these features, it is not needed. However, `corgio`'s tests need a C compiler even without features, because of the dev-dependencies that generate certificates (rcgen, aws-lc-rs). On Windows, building aws-lc-rs without the `aws-lc-rs` feature (no features, or `ring`) also needs NASM (an assembler); with the feature on, rustls makes aws-lc-rs use prebuilt NASM objects. To avoid installing NASM, set `AWS_LC_SYS_PREBUILT_NASM=1` as CI does.
 
 ## Running the examples
 

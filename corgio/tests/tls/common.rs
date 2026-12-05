@@ -1,17 +1,26 @@
-//! What the tests share: certificates and configs created at test time, the handler [`Host`] that runs streams,
-//! blocking peers outside the runtime, and data to send. Of the certificates, configs, and blocking peers, only
-//! what is needed was moved from the helpers of the old readiness-based TLS tests.
+//! What the tests share: the engines the runtime side runs on ([`Engine`], [`Accept`], [`Connect`]),
+//! certificates and configs created at test time, the handler [`Host`] that runs streams, blocking peers outside
+//! the runtime, and data to send. Of the certificates, configs, and blocking peers, only what is needed was moved
+//! from the helpers of the old readiness-based TLS tests.
 
 #![allow(dead_code)]
 
+#[cfg(feature = "openssl")]
+use corgio::tls::openssl::{
+    pkey::PKey,
+    ssl::{self as openssl_ssl, Ssl, SslContext, SslMethod, SslVerifyMode, SslVersion},
+    x509::X509,
+};
 use corgio::tls::rustls::pki_types::{
     CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName,
 };
+#[cfg(feature = "openssl")]
+use corgio::tls::rustls::ProtocolVersion;
 use corgio::tls::rustls::{
     self, ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection,
     StreamOwned, SupportedProtocolVersion,
 };
-use corgio::tls::{Progress, StartError, TlsStream};
+use corgio::tls::{Progress, Session, StartError, TlsStream};
 use corgio::{Buf, Completion, Context, Handler, Sock};
 use corgio::{Builder, Runtime};
 use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
@@ -48,6 +57,158 @@ pub fn versions() -> Vec<Versions> {
     static TLS13: Versions = &[&rustls::version::TLS13];
     static TLS12: Versions = &[&rustls::version::TLS12];
     vec![TLS13, TLS12]
+}
+
+/// The engine the runtime side of a test runs on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    Rustls,
+    #[cfg(feature = "openssl")]
+    Openssl,
+}
+
+/// The enabled engines. Tests whose behavior does not depend on the engine go through this list.
+pub fn engines() -> Vec<Engine> {
+    vec![
+        Engine::Rustls,
+        #[cfg(feature = "openssl")]
+        Engine::Openssl,
+    ]
+}
+
+/// Every enabled engine with every version.
+pub fn matrix() -> Vec<(Engine, Versions)> {
+    let mut all = Vec::new();
+    for engine in engines() {
+        for versions in versions() {
+            all.push((engine, versions));
+        }
+    }
+    all
+}
+
+/// How the runtime side accepts TLS: the config of one engine.
+#[derive(Clone)]
+pub enum Accept {
+    Rustls(Arc<ServerConfig>),
+    #[cfg(feature = "openssl")]
+    Openssl(SslContext),
+}
+
+impl Accept {
+    /// Creates the server side of a stream on `sock`.
+    pub fn stream(&self, sock: Sock, prefix: &[u8], token: u64) -> Result<TlsStream, StartError> {
+        match self {
+            Accept::Rustls(config) => TlsStream::server(sock, Arc::clone(config), prefix, token),
+            #[cfg(feature = "openssl")]
+            Accept::Openssl(context) => {
+                TlsStream::openssl_server(sock, Ssl::new(context).unwrap(), prefix, token)
+            }
+        }
+    }
+}
+
+/// How the runtime side connects over TLS: the config of one engine.
+#[derive(Clone)]
+pub enum Connect {
+    Rustls(Arc<ClientConfig>),
+    #[cfg(feature = "openssl")]
+    Openssl(SslContext),
+}
+
+impl Connect {
+    /// Creates the client side of a stream on `sock` that sends `name` as SNI and verifies it in the certificate.
+    pub fn stream(&self, sock: Sock, name: &str, token: u64) -> Result<TlsStream, StartError> {
+        match self {
+            Connect::Rustls(config) => {
+                TlsStream::client(sock, Arc::clone(config), server_name(name), &[], token)
+            }
+            #[cfg(feature = "openssl")]
+            Connect::Openssl(context) => {
+                let mut ssl = Ssl::new(context).unwrap();
+                ssl.set_hostname(name).unwrap();
+                ssl.param_mut().set_host(name).unwrap();
+                TlsStream::openssl_client(sock, ssl, &[], token)
+            }
+        }
+    }
+}
+
+/// The OpenSSL version matching a rustls protocol version.
+#[cfg(feature = "openssl")]
+pub fn openssl_version(version: ProtocolVersion) -> SslVersion {
+    match version {
+        ProtocolVersion::TLSv1_3 => SslVersion::TLS1_3,
+        ProtocolVersion::TLSv1_2 => SslVersion::TLS1_2,
+        other => panic!("no test uses {other:?}"),
+    }
+}
+
+/// An OpenSSL server context that presents `leaf` (DER) with `key` (PKCS #8 DER), allows only `versions`, and
+/// accepts `alpn`.
+#[cfg(feature = "openssl")]
+pub fn openssl_server_context(
+    leaf: &[u8],
+    key: &[u8],
+    versions: Versions,
+    alpn: &[&[u8]],
+) -> SslContext {
+    let mut builder = SslContext::builder(SslMethod::tls_server()).unwrap();
+    let version = Some(openssl_version(versions[0].version));
+    builder.set_min_proto_version(version).unwrap();
+    builder.set_max_proto_version(version).unwrap();
+    builder
+        .set_certificate(&X509::from_der(leaf).unwrap())
+        .unwrap();
+    builder
+        .set_private_key(&PKey::private_key_from_pkcs8(key).unwrap())
+        .unwrap();
+    let wire = alpn_wire(alpn);
+    if !wire.is_empty() {
+        builder.set_alpn_select_callback(move |_ssl, client| {
+            let chosen = openssl_ssl::select_next_proto(&wire, client);
+            // The callback must return a slice of `client`; `select_next_proto` returns one of `wire`.
+            let chosen = chosen.and_then(|chosen| find(client, chosen));
+            chosen.ok_or(openssl_ssl::AlpnError::NOACK)
+        });
+    }
+    builder.build()
+}
+
+/// An OpenSSL client context that trusts only `ca` (DER), allows only `versions`, and offers `alpn`.
+#[cfg(feature = "openssl")]
+pub fn openssl_client_context(ca: &[u8], versions: Versions, alpn: &[&[u8]]) -> SslContext {
+    let mut builder = SslContext::builder(SslMethod::tls_client()).unwrap();
+    let version = Some(openssl_version(versions[0].version));
+    builder.set_min_proto_version(version).unwrap();
+    builder.set_max_proto_version(version).unwrap();
+    builder
+        .cert_store_mut()
+        .add_cert(X509::from_der(ca).unwrap())
+        .unwrap();
+    builder.set_verify(SslVerifyMode::PEER);
+    let wire = alpn_wire(alpn);
+    if !wire.is_empty() {
+        builder.set_alpn_protos(&wire).unwrap();
+    }
+    builder.build()
+}
+
+// ALPN protocol names in wire format (each prefixed with its length).
+#[cfg(feature = "openssl")]
+fn alpn_wire(alpn: &[&[u8]]) -> Vec<u8> {
+    let mut wire = Vec::new();
+    for protocol in alpn {
+        wire.push(u8::try_from(protocol.len()).unwrap());
+        wire.extend_from_slice(protocol);
+    }
+    wire
+}
+
+// The same bytes as `part`, found inside `whole`.
+#[cfg(feature = "openssl")]
+fn find<'a>(whole: &'a [u8], part: &[u8]) -> Option<&'a [u8]> {
+    whole.windows(part.len()).find(|window| *window == part)
 }
 
 /// One test certificate authority and one certificate for [`NAME`] signed by it.
@@ -101,6 +262,26 @@ impl Pki {
             .with_no_client_auth();
         Arc::new(config)
     }
+
+    /// How the runtime side accepts with `engine`, presenting this certificate.
+    pub fn accept(&self, engine: Engine, versions: Versions) -> Accept {
+        match engine {
+            Engine::Rustls => Accept::Rustls(self.server_config(versions)),
+            #[cfg(feature = "openssl")]
+            Engine::Openssl => {
+                Accept::Openssl(openssl_server_context(&self.leaf, &self.key, versions, &[]))
+            }
+        }
+    }
+
+    /// How the runtime side connects with `engine`, trusting only this certificate authority.
+    pub fn connect(&self, engine: Engine, versions: Versions) -> Connect {
+        match engine {
+            Engine::Rustls => Connect::Rustls(self.client_config(versions)),
+            #[cfg(feature = "openssl")]
+            Engine::Openssl => Connect::Openssl(openssl_client_context(&self.ca, versions, &[])),
+        }
+    }
 }
 
 /// How the handler reads from the TLS side.
@@ -145,7 +326,7 @@ pub struct Conn {
     pub tls: Option<TlsStream>,
     pub policy: Policy,
     /// The config and name of the client side waiting for the connection to be established.
-    pub connecting: Option<(Arc<ClientConfig>, ServerName<'static>)>,
+    pub connecting: Option<(Connect, String)>,
     pub established: bool,
     /// The plaintext read.
     pub got: Vec<u8>,
@@ -201,7 +382,7 @@ impl Conn {
             };
             match result {
                 Ok(()) => {
-                    let tls = TlsStream::client(self.sock, config, name, &[], self.id).unwrap();
+                    let tls = config.stream(self.sock, &name, self.id).unwrap();
                     self.tls = Some(tls);
                     let progress = self.tls().start(cx).unwrap();
                     self.apply(cx, progress);
@@ -325,7 +506,7 @@ pub type Work = dyn for<'a> FnOnce(&mut Host, &mut Context<'a, Job>) + Send;
 /// The handler that runs TLS connections. An accepted connection runs as the TLS server side if `server` is set;
 /// otherwise it is collected in `accepted` for the test to handle.
 pub struct Host {
-    pub server: Option<(Arc<ServerConfig>, Policy)>,
+    pub server: Option<(Accept, Policy)>,
     pub conns: HashMap<u64, Conn>,
     next: u64,
     pub accepted: Vec<Sock>,
@@ -343,13 +524,13 @@ impl Host {
         &mut self,
         cx: &mut Context<'_, Job>,
         sock: Sock,
-        config: Arc<ServerConfig>,
+        accept: &Accept,
         prefix: &[u8],
         policy: Policy,
     ) -> Result<u64, StartError> {
         self.next += 1;
         let id = self.next;
-        let tls = TlsStream::server(sock, config, prefix, id)?;
+        let tls = accept.stream(sock, prefix, id)?;
         let mut conn = Conn::new(id, sock, Some(tls), policy);
         let progress = conn.tls().start(cx).unwrap();
         conn.apply(cx, progress);
@@ -363,7 +544,7 @@ impl Host {
         &mut self,
         cx: &mut Context<'_, Job>,
         addr: SocketAddr,
-        config: Arc<ClientConfig>,
+        config: Connect,
         name: &str,
         policy: Policy,
     ) -> u64 {
@@ -371,7 +552,7 @@ impl Host {
         let id = self.next;
         let sock = cx.connect(addr, id);
         let mut conn = Conn::new(id, sock, None, policy);
-        conn.connecting = Some((config, server_name(name)));
+        conn.connecting = Some((config, name.to_string()));
         self.conns.insert(id, conn);
         id
     }
@@ -393,8 +574,8 @@ impl Handler for Host {
 
     fn accepted(&mut self, cx: &mut Context<'_, Job>, _listener: usize, sock: Sock) {
         match self.server.clone() {
-            Some((config, policy)) => {
-                self.serve(cx, sock, config, &[], policy).unwrap();
+            Some((accept, policy)) => {
+                self.serve(cx, sock, &accept, &[], policy).unwrap();
             }
             None => self.accepted.push(sock),
         }
@@ -447,7 +628,7 @@ pub struct Server(Option<Runtime<Job>>);
 
 impl Server {
     /// Starts a runtime that handles accepted connections according to `server`.
-    pub fn start(server: Option<(Arc<ServerConfig>, Policy)>) -> Server {
+    pub fn start(server: Option<(Accept, Policy)>) -> Server {
         let runtime = Builder::new()
             .threads(1)
             .listen("127.0.0.1:0".parse().unwrap())
@@ -694,9 +875,53 @@ pub fn numbered(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Extracts the TLS error wrapped in an error.
+/// Extracts the rustls error wrapped in an error.
 pub fn tls_error(error: &io::Error) -> Option<&rustls::Error> {
     error.get_ref()?.downcast_ref()
+}
+
+/// Whether the error wraps a TLS error of either engine.
+pub fn is_tls_error(error: &io::Error) -> bool {
+    let Some(inner) = error.get_ref() else {
+        return false;
+    };
+    #[cfg(feature = "openssl")]
+    if inner.is::<corgio::tls::openssl::ssl::Error>() {
+        return true;
+    }
+    inner.is::<rustls::Error>()
+}
+
+/// The number of ciphertext bytes the session produced and the stream did not send.
+pub fn pending_ciphertext(session: Session) -> usize {
+    match session {
+        Session::Rustls(mut session) => {
+            let mut pending = Vec::new();
+            while session.wants_write() {
+                session.write_tls(&mut pending).unwrap();
+            }
+            pending.len()
+        }
+        #[cfg(feature = "openssl")]
+        Session::Openssl(session) => session.ciphertext().len(),
+        _ => unreachable!("only the enabled engines make sessions"),
+    }
+}
+
+/// The plaintext the session decrypted and the handler did not read.
+pub fn unread_plaintext(session: Session) -> Vec<u8> {
+    match session {
+        Session::Rustls(mut session) => {
+            // When there is no more, the session's read ends with WouldBlock.
+            let mut rest = Vec::new();
+            let end = session.reader().read_to_end(&mut rest).unwrap_err();
+            assert_eq!(end.kind(), ErrorKind::WouldBlock);
+            rest
+        }
+        #[cfg(feature = "openssl")]
+        Session::Openssl(session) => session.plaintext().to_vec(),
+        _ => unreachable!("only the enabled engines make sessions"),
+    }
 }
 
 /// Whether the error is a lack of buffers (`ENOBUFS`, `WSAENOBUFS` on Windows).

@@ -5,8 +5,8 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 
-/// The error [`TlsStream::server`](super::TlsStream::server) and [`TlsStream::client`](super::TlsStream::client)
-/// return when they could not start the stream. It holds the cause together with the [`Sock`] they were given.
+/// The error the `TlsStream` constructors (`server`, `client`, `openssl_server`, `openssl_client`) return when
+/// they could not start the stream. It holds the cause together with the [`Sock`] they were given.
 ///
 /// The constructors take the socket number by value, so if they did not return it on failure, the handler would
 /// lose the way to close that socket. It has the same shape as the standard library's
@@ -28,11 +28,12 @@ impl StartError {
 
     /// Why the stream could not be started.
     ///
-    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): The configuration accepts 0-RTT data
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput): The rustls configuration accepts 0-RTT data
     ///   (`ServerConfig::max_early_data_size` is not 0).
-    /// - [`InvalidData`](io::ErrorKind::InvalidData): If `rustls` could not create a session from the
-    ///   configuration or could not read `prefix` as TLS, it wraps a [`rustls::Error`];
-    ///   if the session did not take `prefix` to the end, it wraps a message stating the reason.
+    /// - [`InvalidData`](io::ErrorKind::InvalidData): If the engine could not create a session from the
+    ///   configuration or could not read `prefix` as TLS, it wraps the engine's error (`rustls::Error`, or
+    ///   `openssl::ssl::Error` / `openssl::error::ErrorStack`); if the session did not take `prefix` to the end,
+    ///   it wraps a message stating the reason.
     pub fn error(&self) -> &io::Error {
         &self.error
     }

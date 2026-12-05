@@ -6,11 +6,12 @@
 #![allow(dead_code)]
 
 use crate::common::{
-    is_no_buffers, server_name, BlockingClient, Versions, CLOSE, NAME, SOCKET_BUFFER, TIMEOUT,
+    is_no_buffers, Accept, BlockingClient, Connect, Engine, Versions, CLOSE, NAME, SOCKET_BUFFER,
+    TIMEOUT,
 };
-use corgio::tls::rustls::pki_types::{
-    CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName,
-};
+#[cfg(feature = "openssl")]
+use crate::common::{openssl_client_context, openssl_server_context};
+use corgio::tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use corgio::tls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use corgio::tls::{Progress, TlsStream};
 use corgio::{Builder, Completion, Context, Handler, Runtime, Sock, TimerId};
@@ -84,6 +85,27 @@ impl Certs {
         config.alpn_protocols = alpn.iter().map(|protocol| protocol.to_vec()).collect();
         Arc::new(config)
     }
+
+    /// How the runtime side accepts with `engine`, presenting this certificate and accepting `alpn`.
+    pub fn accept(&self, engine: Engine, versions: Versions, alpn: &[&[u8]]) -> Accept {
+        match engine {
+            Engine::Rustls => Accept::Rustls(self.server_config(versions, alpn)),
+            #[cfg(feature = "openssl")]
+            Engine::Openssl => Accept::Openssl(openssl_server_context(
+                &self.leaf, &self.key, versions, alpn,
+            )),
+        }
+    }
+
+    /// How the runtime side connects with `engine`, trusting only this certificate authority and offering
+    /// `alpn`.
+    pub fn connect(&self, engine: Engine, versions: Versions, alpn: &[&[u8]]) -> Connect {
+        match engine {
+            Engine::Rustls => Connect::Rustls(self.client_config(versions, alpn)),
+            #[cfg(feature = "openssl")]
+            Engine::Openssl => Connect::Openssl(openssl_client_context(&self.ca, versions, alpn)),
+        }
+    }
 }
 
 /// What the handler does on an established connection.
@@ -104,7 +126,7 @@ pub struct Link {
     pub tls: Option<TlsStream>,
     pub mode: Mode,
     /// The configuration and name of a client side waiting for its connection to be established.
-    connecting: Option<(Arc<ClientConfig>, ServerName<'static>)>,
+    connecting: Option<(Connect, String)>,
     pub established: bool,
     /// The plaintext read.
     pub got: Vec<u8>,
@@ -165,7 +187,7 @@ impl Link {
             };
             match result {
                 Ok(()) => {
-                    let tls = TlsStream::client(self.sock, config, name, &[], id).unwrap();
+                    let tls = config.stream(self.sock, &name, id).unwrap();
                     self.tls = Some(tls);
                     let progress = self.tls().start(cx);
                     self.progress(cx, progress);
@@ -293,7 +315,7 @@ pub type PeerWork = dyn for<'a> FnOnce(&mut Peer, &mut Context<'a, PeerJob>) + S
 /// A handler that runs TLS connections. With `server`, accepted connections run as the TLS server side; without
 /// it, they are collected in `accepted` for the test to handle. A connection's key is its stream token.
 pub struct Peer {
-    pub server: Option<(Arc<ServerConfig>, Mode)>,
+    pub server: Option<(Accept, Mode)>,
     pub links: HashMap<u64, Link>,
     next: u64,
     pub accepted: Vec<Sock>,
@@ -309,12 +331,12 @@ impl Peer {
         &mut self,
         cx: &mut Context<'_, PeerJob>,
         sock: Sock,
-        config: Arc<ServerConfig>,
+        accept: &Accept,
         mode: Mode,
     ) -> u64 {
         self.next += 1;
         let id = self.next;
-        let tls = TlsStream::server(sock, config, &[], id).unwrap();
+        let tls = accept.stream(sock, &[], id).unwrap();
         let mut link = Link::new(sock, Some(tls), mode);
         self.arm(cx, id);
         let progress = link.tls().start(cx);
@@ -329,7 +351,7 @@ impl Peer {
         &mut self,
         cx: &mut Context<'_, PeerJob>,
         addr: SocketAddr,
-        config: Arc<ClientConfig>,
+        config: Connect,
         name: &str,
         mode: Mode,
     ) -> u64 {
@@ -337,7 +359,7 @@ impl Peer {
         let id = self.next;
         let sock = cx.connect(addr, id);
         let mut link = Link::new(sock, None, mode);
-        link.connecting = Some((config, server_name(name)));
+        link.connecting = Some((config, name.to_string()));
         self.arm(cx, id);
         self.links.insert(id, link);
         id
@@ -367,8 +389,8 @@ impl Handler for Peer {
 
     fn accepted(&mut self, cx: &mut Context<'_, PeerJob>, _listener: usize, sock: Sock) {
         match self.server.clone() {
-            Some((config, mode)) => {
-                self.serve(cx, sock, config, mode);
+            Some((accept, mode)) => {
+                self.serve(cx, sock, &accept, mode);
             }
             None => self.accepted.push(sock),
         }
@@ -418,7 +440,7 @@ pub struct PeerRuntime(Option<Runtime<PeerJob>>);
 
 impl PeerRuntime {
     /// Starts a runtime that handles accepted connections according to `server`.
-    pub fn start(server: Option<(Arc<ServerConfig>, Mode)>) -> PeerRuntime {
+    pub fn start(server: Option<(Accept, Mode)>) -> PeerRuntime {
         let runtime = Builder::new()
             .threads(1)
             .listen("127.0.0.1:0".parse().unwrap())
@@ -478,12 +500,18 @@ impl PeerRuntime {
         self.call(|peer, _cx| peer.accepted[0])
     }
 
-    /// Waits for a connection to fail and returns the error kind and the TLS error.
-    pub fn failure(&self, id: u64) -> (ErrorKind, Option<corgio::tls::rustls::Error>) {
+    /// Waits for a connection to fail and returns the error kind, the rustls error, and whether it wraps a TLS
+    /// error of either engine.
+    pub fn failure(&self, id: u64) -> (ErrorKind, Option<corgio::tls::rustls::Error>, bool) {
         self.wait("the failure", move |peer| peer.link(id).failed.is_some());
         self.call(move |peer, _cx| {
             let error = peer.link(id).failed.as_ref().unwrap();
-            (error.kind(), crate::common::tls_error(error).cloned())
+            let is_tls = crate::common::is_tls_error(error);
+            (
+                error.kind(),
+                crate::common::tls_error(error).cloned(),
+                is_tls,
+            )
         })
     }
 
