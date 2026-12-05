@@ -513,6 +513,167 @@ fn main() -> std::io::Result<()> {
 - Completions are delivered after the request method returns. The handler is never called from inside a request method.
 - A round delivers at most 256 completions; the rest are delivered in the next round without waiting. Due timers, messages, and stop are not delayed however many completions pile up.
 
+## Keeping connections in balance
+
+The runtime divides a thread's reading among connections, not among the classes your application has in mind (tenants, request types, backends). A class with many busy connections or large transfers takes more of the bytes and buffers. The handler can limit such a class itself.
+
+What a thread does in each round of its event loop (one pass of waiting for events, reading sockets, and delivering completions):
+
+- It reads each socket that has a receive armed once, up to `read_size` (64 KiB by default). So a class with 100 busy connections receives up to 100 times as much as a class with one.
+- It delivers at most 256 completions; the rest come first in the next round.
+- Sends, timers, messages, and accepts do not wait behind receiving.
+- Receives and `cx.alloc()` take buffers from one pool per thread, and receives leave the last 4 buffers to `alloc`. When no more are free, receives wait until buffers come back; `cx.buffer_stats().waiting` counts them.
+
+### Limiting a class on each thread
+
+Arm the receives of a class with `cx.recv_once` instead of `cx.recv`. A one-shot receive reads one buffer (`buffer_size`, 16 KiB by default) and ends, so the handler decides when the connection reads again. Arm them in `Handler::after_completions`, which runs once at the end of a round.
+
+- **Byte budget per round.** Refill each class's budget there, and arm receives only while it lasts, one buffer's worth each. Connections left over are armed in a later round; `cx.request_turn()` starts that round at once.
+- **Cap on buffers held.** Count the buffers a class holds (received and not yet released). Stop arming the class at its cap, and arm again once the count drops. This keeps one class from emptying the pool, which would make the receives of every class wait. A class can go over its cap by the receives it already armed, one buffer each.
+
+The echo server below uses both. A connection's class is its listening socket here; it can be anything the handler knows, such as the peer address or a tenant.
+
+```rust
+use corgio::{Buf, Builder, Completion, Context, Handler, Sock};
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::time::Duration;
+
+/// The size of one runtime buffer, set on the `Builder` below. A one-shot receive reads at most this much.
+const BUFFER_SIZE: usize = 16 * 1024;
+
+/// The limits and state of one class of connections on one thread.
+struct Class {
+    /// Bytes this class may arm receives for in one round.
+    budget_per_round: usize,
+    /// Buffers this class may hold before it stops arming receives.
+    max_held: usize,
+    /// What is left of this round's budget.
+    budget: usize,
+    /// Buffers received and not yet released.
+    held: usize,
+    /// Connections waiting for their next receive.
+    ready: VecDeque<usize>,
+}
+
+impl Class {
+    fn new(budget_per_round: usize, max_held: usize) -> Class {
+        Class { budget_per_round, max_held, budget: 0, held: 0, ready: VecDeque::new() }
+    }
+}
+
+struct Conn {
+    sock: Sock,
+    class: usize,
+    /// The received buffer being sent back.
+    sending: Option<Buf>,
+}
+
+/// An echo server. The token of a connection's requests is its index in `conns`.
+struct Echo {
+    classes: Vec<Class>,
+    conns: Vec<Conn>,
+}
+
+impl Handler for Echo {
+    type Message = ();
+
+    fn accepted(&mut self, _cx: &mut Context<'_, ()>, listener: usize, sock: Sock) {
+        // The first receive is armed in `after_completions`, at the end of this round.
+        self.classes[listener].ready.push_back(self.conns.len());
+        self.conns.push(Conn { sock, class: listener, sending: None });
+    }
+
+    fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, completion: Completion) {
+        let conn = &mut self.conns[token as usize];
+        let class = &mut self.classes[conn.class];
+        match completion {
+            Completion::Recv(Ok(Some(buf)), _) => {
+                class.held += 1;
+                cx.send(conn.sock, &buf, token);
+                conn.sending = Some(buf);
+            }
+            // The peer finished sending, or the receive failed.
+            Completion::Recv(_, false) => cx.close(conn.sock, token),
+            Completion::Sent(result) => {
+                let mut buf = conn.sending.take().unwrap();
+                match result {
+                    // Part was sent: send the rest.
+                    Ok(n) if n < buf.len() => {
+                        buf.advance(n);
+                        cx.send(conn.sock, &buf, token);
+                        conn.sending = Some(buf);
+                    }
+                    Ok(_) => {
+                        cx.release(buf);
+                        class.held -= 1;
+                        class.ready.push_back(token as usize);
+                    }
+                    Err(_) => {
+                        cx.release(buf);
+                        class.held -= 1;
+                        cx.close(conn.sock, token);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn after_completions(&mut self, cx: &mut Context<'_, ()>) {
+        for class in &mut self.classes {
+            class.budget = class.budget_per_round;
+            while class.budget >= BUFFER_SIZE && class.held < class.max_held {
+                let Some(at) = class.ready.pop_front() else { break };
+                class.budget -= BUFFER_SIZE;
+                cx.recv_once(self.conns[at].sock, at as u64);
+            }
+            // Out of budget: arm the rest in the next round, started at once.
+            // At the cap: the `Sent` that releases a buffer brings this call back.
+            if !class.ready.is_empty() && class.held < class.max_held {
+                cx.request_turn();
+            }
+        }
+    }
+}
+
+fn main() -> std::io::Result<()> {
+    let any = "127.0.0.1:0".parse().unwrap();
+    let runtime = Builder::new()
+        .threads(1)
+        .buffer_size(BUFFER_SIZE)
+        // Class 0: short requests, no limits.
+        .listen(any)
+        // Class 1: large transfers, 64 KiB per round and 256 buffers held on each thread.
+        .listen(any)
+        .start(|_cx| Echo {
+            classes: vec![Class::new(usize::MAX, usize::MAX), Class::new(64 * 1024, 256)],
+            conns: Vec::new(),
+        })?;
+
+    for &addr in runtime.local_addrs() {
+        let mut client = std::net::TcpStream::connect(addr)?;
+        client.set_read_timeout(Some(Duration::from_secs(10)))?;
+        client.write_all(b"ping")?;
+        let mut echo = [0; 4];
+        client.read_exact(&mut echo)?;
+        assert_eq!(&echo, b"ping");
+    }
+
+    runtime.stop();
+    runtime.join()
+}
+```
+
+### Separate runtimes
+
+For full isolation, start one `Runtime` per class, each with its own listening sockets. The classes then share no thread, buffer pool, or socket. `Placement::Cpus` pins each runtime's threads to CPUs of its own (on Linux and Windows).
+
+### Limits
+
+- Time spent in the handler is not counted. A class whose bytes are costly to handle (TLS, parsing) uses more CPU than its bytes suggest.
+- Budgets and caps live in each thread's handler. A class's total across the runtime can reach the per-thread value times the number of threads.
+
 ## TLS
 
 `corgio::tls::TlsStream` binds the number of one runtime-owned socket (`Sock`) to one rustls session. It exists only when the `tls` feature is enabled, usually through a crypto backend feature (`aws-lc-rs` or `ring`). The side accepting TLS from clients (`TlsStream::server`) and the side connecting to a backend over TLS (`TlsStream::client`) are the same type. The stream does not read or write the socket itself: it feeds received `Buf`s into the session and sends the ciphertext the session produces in `Buf`s through `Context::send`. The stream puts the receives, sends, and write shutdowns on its socket, all with the token given when it was created. No call blocks.
