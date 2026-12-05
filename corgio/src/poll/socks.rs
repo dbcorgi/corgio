@@ -26,6 +26,8 @@
 //!
 //! A read takes buffers only while more than [`RESERVED_BUFS`] are free; the rest are left to `alloc`. A socket
 //! about to read when no more are free goes to the back of the wait queue (`waiting`) and leaves the read queue.
+//! The wait queue is a doubly linked list through the entries of the socket table ([`WaitList`]), so a socket
+//! joins it, leaves it from the front, or leaves it from anywhere (`close`, `cancel_recv`) in constant time.
 //! At the start of each round's reading, the sockets at the front of the wait queue are read, in order, while
 //! more than `RESERVED_BUFS` buffers are free. So buffers returned before the reading step (timers, messages,
 //! accepts) are read into in the same round, and those returned after it (completions, `after_completions`) in
@@ -123,8 +125,9 @@ struct Entry {
     read_closed: bool,
     // In the read queue (`reads`), only once.
     queued: bool,
-    // In the wait queue (`waiting`). A waiting socket is not put in the read queue.
-    waiting: bool,
+    // The place in the wait queue (`waiting`), `None` when not in it. A waiting socket is not put in the read
+    // queue.
+    waiting: Option<Link>,
     // The previous read filled the buffer it took. The next read fills several buffers.
     full: bool,
     // The token of a connect waiting to be established.
@@ -136,10 +139,92 @@ struct Entry {
 impl Entry {
     // If a receive is armed and the socket is worth trying to read, puts it in the read queue `reads`.
     fn queue_read(&mut self, sock: Sock, reads: &mut Vec<Sock>) {
-        if self.recv.is_some() && self.readable && !self.queued && !self.waiting {
+        if self.recv.is_some() && self.readable && !self.queued && self.waiting.is_none() {
             self.queued = true;
             reads.push(sock);
         }
+    }
+}
+
+impl Waiter for Entry {
+    fn link(&mut self) -> &mut Option<Link> {
+        &mut self.waiting
+    }
+}
+
+/// A socket's place in the wait queue: the sockets before and after it.
+struct Link {
+    prev: Option<Sock>,
+    next: Option<Sock>,
+}
+
+/// A value of the socket table that can be in the wait queue: its place there, `None` when not in it.
+trait Waiter {
+    fn link(&mut self) -> &mut Option<Link>;
+}
+
+/// The sockets whose receive waits for buffers, in the order they started waiting: a doubly linked list through
+/// the values of the socket table, as in HAProxy's buffer wait list (`b_requeue`, `_b_dequeue`). Every socket in
+/// it is live: it is taken out before its entry leaves the table.
+#[derive(Default)]
+struct WaitList {
+    head: Option<Sock>,
+    tail: Option<Sock>,
+    len: usize,
+}
+
+impl WaitList {
+    fn link<T: Waiter>(table: &mut Slab<T>, sock: Sock) -> &mut Option<Link> {
+        table
+            .get_mut(sock.key())
+            .expect("a waiting socket is live")
+            .link()
+    }
+
+    // The place of a socket known to be in the queue.
+    fn linked<T: Waiter>(table: &mut Slab<T>, sock: Sock) -> &mut Link {
+        Self::link(table, sock)
+            .as_mut()
+            .expect("a neighbor in the wait queue is linked")
+    }
+
+    /// Puts the live socket `sock`, not in the queue, at the back.
+    fn push_back<T: Waiter>(&mut self, table: &mut Slab<T>, sock: Sock) {
+        let link = Self::link(table, sock);
+        assert!(link.is_none(), "the socket is already waiting");
+        *link = Some(Link {
+            prev: self.tail,
+            next: None,
+        });
+        match self.tail {
+            Some(tail) => Self::linked(table, tail).next = Some(sock),
+            None => self.head = Some(sock),
+        }
+        self.tail = Some(sock);
+        self.len += 1;
+    }
+
+    /// Takes out the socket at the front.
+    fn pop_front<T: Waiter>(&mut self, table: &mut Slab<T>) -> Option<Sock> {
+        let head = self.head?;
+        self.remove(table, head);
+        Some(head)
+    }
+
+    /// Takes the live socket `sock` out if it is in the queue.
+    fn remove<T: Waiter>(&mut self, table: &mut Slab<T>, sock: Sock) {
+        let Some(Link { prev, next }) = Self::link(table, sock).take() else {
+            return;
+        };
+        match prev {
+            Some(prev) => Self::linked(table, prev).next = next,
+            None => self.head = next,
+        }
+        match next {
+            Some(next) => Self::linked(table, next).prev = prev,
+            None => self.tail = prev,
+        }
+        self.len -= 1;
     }
 }
 
@@ -164,7 +249,7 @@ pub(crate) struct Socks {
     // every round.
     reading: Vec<Sock>,
     // Sockets whose receive waits for buffers, in the order they started waiting.
-    waiting: VecDeque<Sock>,
+    waiting: WaitList,
     // request_turn was called.
     turn: bool,
 }
@@ -178,7 +263,7 @@ impl Socks {
             finished: VecDeque::new(),
             reads: Vec::new(),
             reading: Vec::new(),
-            waiting: VecDeque::new(),
+            waiting: WaitList::default(),
             turn: false,
         }
     }
@@ -189,7 +274,7 @@ impl Socks {
         self.turn
             || !self.finished.is_empty()
             || !self.reads.is_empty()
-            || (!self.waiting.is_empty() && self.pool.free() > RESERVED_BUFS)
+            || (self.waiting.len > 0 && self.pool.free() > RESERVED_BUFS)
     }
 
     /// Takes out the turn requested in the last round.
@@ -227,7 +312,7 @@ impl Socks {
             writable: ready,
             read_closed: false,
             queued: false,
-            waiting: false,
+            waiting: None,
             full: false,
             connect,
             recv: None,
@@ -390,16 +475,6 @@ impl Socks {
         }
     }
 
-    // Takes the socket out of the wait queue if it is there. The search is linear in the number of waiting
-    // sockets; a socket at the front is found at once.
-    fn stop_waiting(&mut self, sock: Sock, entry_waiting: bool) {
-        if entry_waiting {
-            let at = self.waiting.iter().position(|&s| s == sock);
-            self.waiting
-                .remove(at.expect("a waiting socket is in the wait queue"));
-        }
-    }
-
     /// This round's receiving. First the sockets at the front of the wait queue are read, in order, while more
     /// than [`RESERVED_BUFS`] buffers are free. Then each socket in the read queue is read once (one buffer, or
     /// `read_size` worth if the previous read was full), or goes to the back of the wait queue if no more than
@@ -417,14 +492,13 @@ impl Socks {
         let mut reading = std::mem::take(&mut self.reading);
         // Sockets read here and still worth reading go to `self.reads`, the next round's queue, not `reading`.
         while self.pool.free() > RESERVED_BUFS && self.finished.len() < COMPLETION_BATCH {
-            let Some(sock) = self.waiting.pop_front() else {
+            let Some(sock) = self.waiting.pop_front(&mut self.table) else {
                 break;
             };
             let entry = self
                 .table
                 .get_mut(sock.key())
                 .expect("a waiting socket is live");
-            entry.waiting = false;
             // A socket waits only with a receive armed and worth trying to read, and only a read clears either.
             Self::read_one(entry, &self.pool, &mut self.finished);
             entry.queue_read(sock, &mut self.reads);
@@ -445,8 +519,7 @@ impl Socks {
             // Sockets still wait only when no more than the reserve is free (or the round is full, ended above), so
             // this socket goes behind them whenever any wait.
             if self.pool.free() <= RESERVED_BUFS {
-                entry.waiting = true;
-                self.waiting.push_back(sock);
+                self.waiting.push_back(&mut self.table, sock);
                 self.pool.recv_bufs().defer();
                 continue;
             }
@@ -627,10 +700,9 @@ impl Engine for Socks {
         let Some(entry) = self.table.get_mut(sock.key()) else {
             return self.push(token, Completion::Done(Err(not_found())));
         };
-        let waiting = std::mem::take(&mut entry.waiting);
         match entry.recv.take() {
             Some(recv) => {
-                self.stop_waiting(sock, waiting);
+                self.waiting.remove(&mut self.table, sock);
                 self.push(recv.token, Completion::Recv(Err(canceled()), false));
                 self.push(token, Completion::Done(Ok(())));
             }
@@ -668,11 +740,12 @@ impl Engine for Socks {
     }
 
     fn close(&mut self, sock: Sock, token: u64) -> bool {
-        let Some(mut entry) = self.table.remove(sock.key()) else {
+        if self.table.get(sock.key()).is_none() {
             self.push(token, Completion::Done(Err(not_found())));
             return false;
-        };
-        self.stop_waiting(sock, entry.waiting);
+        }
+        self.waiting.remove(&mut self.table, sock);
+        let mut entry = self.table.remove(sock.key()).expect("live socket");
         if let Some(recv) = entry.recv.take() {
             self.push(recv.token, Completion::Recv(Err(canceled()), false));
         }
@@ -724,7 +797,7 @@ impl Engine for Socks {
             held,
             limit,
             deferred,
-            waiting: self.waiting.len(),
+            waiting: self.waiting.len,
             in_use: limit - self.pool.free(),
         }
     }
@@ -732,7 +805,76 @@ impl Engine for Socks {
 
 #[cfg(test)]
 mod tests {
-    use super::{Part, Sending};
+    use super::{Link, Part, Sending, WaitList, Waiter};
+    use crate::slab::Slab;
+    use crate::sock::Sock;
+
+    impl Waiter for Option<Link> {
+        fn link(&mut self) -> &mut Option<Link> {
+            self
+        }
+    }
+
+    // The queue read from the front by `next` and from the back by `prev`; both must give the same order.
+    fn order(list: &WaitList, table: &mut Slab<Option<Link>>) -> Vec<Sock> {
+        let mut forward = Vec::new();
+        let mut at = list.head;
+        while let Some(sock) = at {
+            forward.push(sock);
+            at = WaitList::linked(table, sock).next;
+        }
+        let mut backward = Vec::new();
+        let mut at = list.tail;
+        while let Some(sock) = at {
+            backward.push(sock);
+            at = WaitList::linked(table, sock).prev;
+        }
+        backward.reverse();
+        assert_eq!(forward, backward);
+        assert_eq!(forward.len(), list.len);
+        forward
+    }
+
+    #[test]
+    fn wait_list_keeps_order_and_length_through_removal_anywhere() {
+        let mut table = Slab::new();
+        let [a, b, c, d, e] = std::array::from_fn(|_| Sock::from_key(table.insert(None)));
+        let mut list = WaitList::default();
+        for sock in [a, b, c, d, e] {
+            list.push_back(&mut table, sock);
+        }
+        assert_eq!(order(&list, &mut table), [a, b, c, d, e]);
+
+        // From the middle, the front, and the back.
+        list.remove(&mut table, c);
+        assert_eq!(order(&list, &mut table), [a, b, d, e]);
+        list.remove(&mut table, a);
+        assert_eq!(order(&list, &mut table), [b, d, e]);
+        list.remove(&mut table, e);
+        assert_eq!(order(&list, &mut table), [b, d]);
+        // A socket not in the queue is left alone.
+        list.remove(&mut table, c);
+        assert_eq!(order(&list, &mut table), [b, d]);
+
+        // A removed socket goes to the back again.
+        list.push_back(&mut table, c);
+        list.push_back(&mut table, a);
+        assert_eq!(order(&list, &mut table), [b, d, c, a]);
+        assert_eq!(list.pop_front(&mut table), Some(b));
+        list.remove(&mut table, a);
+        assert_eq!(order(&list, &mut table), [d, c]);
+        list.push_back(&mut table, e);
+        assert_eq!(order(&list, &mut table), [d, c, e]);
+
+        // Emptied from both ends, it takes sockets again from the start.
+        assert_eq!(list.pop_front(&mut table), Some(d));
+        list.remove(&mut table, e);
+        list.remove(&mut table, c);
+        assert!(order(&list, &mut table).is_empty());
+        assert_eq!(list.pop_front(&mut table), None);
+        list.push_back(&mut table, b);
+        assert_eq!(order(&list, &mut table), [b]);
+    }
 
     // A send of parts with these lengths, with the empty parts at the front passed over as `start_send` does.
     fn sending(lens: &[u32]) -> Sending {
