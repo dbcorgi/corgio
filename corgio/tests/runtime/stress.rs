@@ -3,11 +3,21 @@
 //! is back in the shared pool. It also checks, for every received buffer, released buffer, and buffer whose send
 //! finished, that the bytes match the pattern of that connection's stream.
 //!
-//! It takes 12 seconds, so it is marked `#[ignore]` and run with `--ignored`.
+//! Every connection must end on the server by itself, with one exception on macOS. Some clients drop their socket
+//! without ending the stream and without reading what the server sent. On macOS the kernel then keeps the
+//! server's socket of some of these connections established after the client's socket is gone, so the server
+//! gets neither EOF nor an error for them. Plain blocking sockets show the same there (a server that echoes part
+//! of what it reads, clients that close without reading: about a third of the connections), and not on Linux.
+//! On macOS the handler therefore closes those connections itself once the clients are done, as a server would
+//! on an idle timeout.
+//!
+//! It takes 12 seconds, so it is marked `#[ignore]` and run with `--ignored`. One run opens several thousand
+//! connections; on macOS their client ports stay unusable for 30 seconds, so runs started back to back can fail
+//! with "connect failed: Can't assign requested address".
 
 use crate::common::{is_canceled, is_no_buffers};
 use corgio::{Buf, Builder, Completion, Context, Handler, Sock, TimerId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -64,6 +74,10 @@ type Work = dyn FnOnce(&mut Stress, &mut Context<'_, Query>) + Send;
 
 struct Query(Box<Work>);
 
+// The peer ports of the connections whose client dropped the socket without a half-close. A port leaves the set
+// when a later connection from it is made, so it tells the fate of the latest connection from that port.
+type Dropped = Arc<Mutex<HashSet<u64>>>;
+
 struct Stress {
     conns: HashMap<u64, Conn>,
     next_id: u64,
@@ -72,6 +86,7 @@ struct Stress {
     starved: Vec<u64>,
     // The bytes received by connections (by peer port) that received to the end.
     finished: Arc<Mutex<HashMap<u64, u64>>>,
+    dropped: Dropped,
     timer: bool,
 }
 
@@ -320,9 +335,15 @@ fn live_client(
     finished: &Mutex<HashMap<u64, u64>>,
     errors: &Mutex<Vec<String>>,
 ) {
-    let Ok(mut stream) = TcpStream::connect(addr) else {
-        errors.lock().unwrap().push("connect failed".into());
-        return;
+    let mut stream = match TcpStream::connect(addr) {
+        Ok(stream) => stream,
+        Err(error) => {
+            errors
+                .lock()
+                .unwrap()
+                .push(format!("connect failed: {error}"));
+            return;
+        }
     };
     stream.set_nodelay(true).unwrap();
     let seed = stream.local_addr().unwrap().port() as u64;
@@ -378,8 +399,9 @@ fn live_client(
     }
 }
 
-// A connection the server closes at any time: stops if writing fails.
-fn doomed_client(addr: SocketAddr, rng: &mut Rng) {
+// A connection the server closes at any time: stops if writing fails. After writing everything it either ends
+// the stream and reads to the end, or drops the socket without reading (noted in `dropped`).
+fn doomed_client(addr: SocketAddr, rng: &mut Rng, dropped: &Dropped) {
     let Ok(mut stream) = TcpStream::connect(addr) else {
         return;
     };
@@ -387,7 +409,12 @@ fn doomed_client(addr: SocketAddr, rng: &mut Rng) {
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
         .unwrap();
+    // Set before the half-close: on macOS a socket option cannot be set once the socket is shut down.
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let seed = stream.local_addr().unwrap().port() as u64;
+    dropped.lock().unwrap().remove(&seed);
     let total = 5_000 + rng.below(200_000);
     let mut at = 0u64;
     let mut chunk = Vec::new();
@@ -403,10 +430,9 @@ fn doomed_client(addr: SocketAddr, rng: &mut Rng) {
     if rng.below(2) == 0 {
         let _ = stream.shutdown(Shutdown::Write);
         let mut sink = [0u8; 4096];
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
         while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+    } else {
+        dropped.lock().unwrap().insert(seed);
     }
 }
 
@@ -416,6 +442,8 @@ type Settled = (usize, usize, usize);
 fn run(threads: usize, buffers: usize, load: Duration) {
     let finished = Arc::new(Mutex::new(HashMap::new()));
     let map = Arc::clone(&finished);
+    let dropped = Dropped::default();
+    let set = Arc::clone(&dropped);
     let runtime = Builder::new()
         .threads(threads)
         // `buffers` buffers of the default size (16 KiB).
@@ -429,6 +457,7 @@ fn run(threads: usize, buffers: usize, load: Duration) {
             held: Vec::new(),
             starved: Vec::new(),
             finished: Arc::clone(&map),
+            dropped: Arc::clone(&set),
             timer: false,
         })
         .unwrap();
@@ -450,11 +479,11 @@ fn run(threads: usize, buffers: usize, load: Duration) {
         }));
     }
     for n in 0..4u64 {
-        let stop = Arc::clone(&stop);
+        let (stop, dropped) = (Arc::clone(&stop), Arc::clone(&dropped));
         clients.push(thread::spawn(move || {
             let mut rng = Rng(0x1357_9BDF + n * 104_729);
             while !stop.load(Relaxed) {
-                doomed_client(doomed, &mut rng);
+                doomed_client(doomed, &mut rng, &dropped);
             }
         }));
     }
@@ -471,6 +500,22 @@ fn run(threads: usize, buffers: usize, load: Duration) {
             let (reply, answer) = mpsc::channel::<Settled>();
             let query = Query(Box::new(move |stress, cx| {
                 stress.release_held(cx, 0);
+                // macOS only (see the module doc). The clients are done, so `dropped` is final: closes the
+                // connections whose client dropped the socket. Every other connection has to end by itself.
+                let over: Vec<u64> = if cfg!(target_os = "macos") {
+                    let dropped = stress.dropped.lock().unwrap();
+                    stress
+                        .conns
+                        .iter()
+                        .filter(|(_, conn)| conn.doomed && dropped.contains(&conn.seed))
+                        .map(|(&id, _)| id)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                for id in over {
+                    stress.close(cx, id);
+                }
                 reply
                     .send((
                         stress.conns.len(),
