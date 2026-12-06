@@ -1,6 +1,6 @@
-//! Measurements, not checks: one runtime thread under four loads, each printing one line that starts with
-//! `BENCH`. Nothing is asserted; a failed connection, or a receive that ends with EOF or an error before the
-//! measurement ends, panics. Run them on a release build:
+//! Measurements, not checks: one runtime thread under four loads, and one runtime thread moving idle connections
+//! (`bench_rearm`), each printing lines that start with `BENCH`. Nothing is asserted; a failed connection, or a
+//! receive that ends with EOF or an error before the measurement ends, panics. Run them on a release build:
 //! `cargo test --release -p corgio --test bench -- --ignored --nocapture`.
 //!
 //! The buffer size is `CORGIO_BENCH_BUFFER` bytes (the runtime's default if unset); the read size is the default,
@@ -21,6 +21,9 @@
 //!
 //! `part_min` and `part_max` are the smallest and the largest part of the bytes that one pouring connection
 //! received in the window.
+//!
+//! `bench_rearm` has its own handler and no load: it measures, per idle connection on one thread, taking a
+//! one-shot receive back and moving the socket to a new number (`Rearm`), one case after another.
 #![cfg(unix)]
 
 use corgio::{Buf, Builder, Completion, Context, Handler, Runtime, Sock, TimerId, MAX_SEND_BUFS};
@@ -558,5 +561,220 @@ fn bench_mixed() {
     runtime.join().unwrap();
     for writer in writers {
         writer.join().unwrap();
+    }
+}
+
+// What one cycle of `bench_rearm` does on every idle connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rearm {
+    // `detach` and `attach_nonblocking`.
+    Move,
+    // `recv_once` and `disarm_recv`.
+    Disarm,
+    // `recv_once`, `disarm_recv`, `detach`, and `attach_nonblocking`.
+    DisarmMove,
+    // `recv_once` and `cancel_recv`; once the cancel's `Done` comes, `detach` and `attach_nonblocking`.
+    CancelMove,
+}
+
+impl Rearm {
+    fn name(self) -> &'static str {
+        match self {
+            Rearm::Move => "detach_attach",
+            Rearm::Disarm => "recv_once_disarm",
+            Rearm::DisarmMove => "recv_once_disarm_detach_attach",
+            Rearm::CancelMove => "recv_once_cancel_done_detach_attach",
+        }
+    }
+}
+
+// The bit added to the token of a `cancel_recv` in `bench_rearm`. A receive's token is the connection's number.
+const CANCEL: u64 = 1 << 30;
+
+// The runtime thread's state in `bench_rearm`: the time, its CPU time, the cycles finished, and the time spent in
+// the calls the cycle measures.
+struct RearmSnap {
+    at: Instant,
+    cpu: Duration,
+    cycles: u64,
+    calls: Duration,
+}
+
+enum RearmQuery {
+    // The number of connections accepted so far.
+    Count(mpsc::Sender<usize>),
+    // Starts the cycles.
+    Start,
+    Snap(mpsc::Sender<RearmSnap>),
+}
+
+// The handler of `bench_rearm`. Its peers send nothing. A cycle runs once per round (`request_turn`, then
+// `after_completions`); with `CancelMove` the next cycle starts when the last `Done` of the previous one comes.
+struct Rearmer {
+    case: Rearm,
+    socks: Vec<Sock>,
+    running: bool,
+    // `CancelMove`: the cancels of this cycle whose `Done` has not come.
+    left: usize,
+    cycles: u64,
+    calls: Duration,
+}
+
+impl Rearmer {
+    // Moves connection `at` to a new number on this thread.
+    fn move_one(&mut self, cx: &mut Context<'_, RearmQuery>, at: usize) {
+        let stream = cx.detach(self.socks[at]).unwrap();
+        self.socks[at] = cx.attach_nonblocking(stream).unwrap();
+    }
+
+    fn cycle(&mut self, cx: &mut Context<'_, RearmQuery>) {
+        let began = Instant::now();
+        for at in 0..self.socks.len() {
+            let sock = self.socks[at];
+            match self.case {
+                Rearm::Move => self.move_one(cx, at),
+                Rearm::Disarm => {
+                    cx.recv_once(sock, at as u64);
+                    cx.disarm_recv(sock).unwrap();
+                }
+                Rearm::DisarmMove => {
+                    cx.recv_once(sock, at as u64);
+                    cx.disarm_recv(sock).unwrap();
+                    self.move_one(cx, at);
+                }
+                Rearm::CancelMove => {
+                    cx.recv_once(sock, at as u64);
+                    cx.cancel_recv(sock, at as u64 | CANCEL);
+                }
+            }
+        }
+        self.calls += began.elapsed();
+        if self.case == Rearm::CancelMove {
+            self.left = self.socks.len();
+        } else {
+            self.cycles += 1;
+            cx.request_turn();
+        }
+    }
+}
+
+impl Handler for Rearmer {
+    type Message = RearmQuery;
+
+    fn accepted(&mut self, _cx: &mut Context<'_, RearmQuery>, _listener: usize, sock: Sock) {
+        self.socks.push(sock);
+    }
+
+    fn completed(&mut self, cx: &mut Context<'_, RearmQuery>, token: u64, completion: Completion) {
+        match completion {
+            Completion::Recv(Err(error), false)
+                if error.raw_os_error() == Some(libc::ECANCELED) => {}
+            Completion::Done(Ok(())) if token & CANCEL != 0 => {
+                let began = Instant::now();
+                self.move_one(cx, (token & !CANCEL) as usize);
+                self.calls += began.elapsed();
+                self.left -= 1;
+                if self.left == 0 {
+                    self.cycles += 1;
+                    self.cycle(cx);
+                }
+            }
+            other => panic!("unexpected completion {token}: {other:?}"),
+        }
+    }
+
+    fn after_completions(&mut self, cx: &mut Context<'_, RearmQuery>) {
+        if self.running && self.case != Rearm::CancelMove {
+            self.cycle(cx);
+        }
+    }
+
+    fn message(&mut self, cx: &mut Context<'_, RearmQuery>, query: RearmQuery) {
+        match query {
+            RearmQuery::Count(reply) => {
+                let _ = reply.send(self.socks.len());
+            }
+            RearmQuery::Start => {
+                self.running = true;
+                self.cycle(cx);
+            }
+            RearmQuery::Snap(reply) => {
+                let _ = reply.send(RearmSnap {
+                    at: Instant::now(),
+                    cpu: thread_cpu(),
+                    cycles: self.cycles,
+                    calls: self.calls,
+                });
+            }
+        }
+    }
+}
+
+/// 1000 idle connections on one thread; each cycle takes every connection through one `Rearm` case, for
+/// 3 seconds per case. `ns/conn` is the wall time per connection and cycle, `cpu_ns/conn` the runtime thread's
+/// CPU time, and `calls_ns/conn` the time spent in the calls the case makes (with `CancelMove`, also the moves
+/// made in the `Done` callbacks).
+#[test]
+#[ignore = "a measurement; run it on a release build with --ignored"]
+fn bench_rearm() {
+    const CONNS: usize = 1000;
+    for case in [
+        Rearm::Move,
+        Rearm::Disarm,
+        Rearm::DisarmMove,
+        Rearm::CancelMove,
+    ] {
+        let runtime = Builder::new()
+            .threads(1)
+            .listen("127.0.0.1:0".parse().unwrap())
+            .start(move |_cx| Rearmer {
+                case,
+                socks: Vec::new(),
+                running: false,
+                left: 0,
+                cycles: 0,
+                calls: Duration::ZERO,
+            })
+            .unwrap();
+        let addr = runtime.local_addrs()[0];
+        let clients: Vec<TcpStream> = (0..CONNS)
+            .map(|_| TcpStream::connect(addr).unwrap())
+            .collect();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (reply, answer) = mpsc::channel();
+            assert!(runtime.handle().send(0, RearmQuery::Count(reply)).is_ok());
+            if answer.recv_timeout(Duration::from_secs(10)).unwrap() == CONNS {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the connections were not accepted"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        let snap = || {
+            let (reply, answer) = mpsc::channel();
+            assert!(runtime.handle().send(0, RearmQuery::Snap(reply)).is_ok());
+            answer.recv_timeout(Duration::from_secs(10)).unwrap()
+        };
+        assert!(runtime.handle().send(0, RearmQuery::Start).is_ok());
+        thread::sleep(WARM_UP);
+        let start = snap();
+        thread::sleep(WINDOW);
+        let end = snap();
+        let done = ((end.cycles - start.cycles) * CONNS as u64) as f64;
+        let per = |time: Duration| time.as_secs_f64() * 1e9 / done;
+        eprintln!(
+            "BENCH rearm case={} conns={CONNS} cycles={} ns/conn {:.0} cpu_ns/conn {:.0} calls_ns/conn {:.0}",
+            case.name(),
+            end.cycles - start.cycles,
+            per(end.at - start.at),
+            per(end.cpu - start.cpu),
+            per(end.calls - start.calls),
+        );
+        runtime.stop();
+        runtime.join().unwrap();
+        drop(clients);
     }
 }
