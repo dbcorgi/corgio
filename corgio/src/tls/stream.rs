@@ -749,7 +749,7 @@ impl TlsStream {
     /// - the stream holds ciphertext the session had no room for: until [`read`](TlsStream::read) and
     ///   [`resume`](TlsStream::resume) feed it in;
     /// - the runtime already read data, EOF, or an error for the stream's receive and its completion waits for
-    ///   delivery: until it is passed to [`on_recv`](TlsStream::on_recv).
+    ///   delivery: until it is passed to [`on_recv`](TlsStream::on_recv);
     /// - the stream saw the end of receiving (EOF, a receive error, bytes after the peer's `close_notify`, a TLS
     ///   error), or a send of it failed.
     ///
