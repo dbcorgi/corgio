@@ -18,6 +18,7 @@
 use crate::buf::{Buffers, Sizes};
 use crate::handle::{Handle, Mail, NOT_LISTENING, STOPPED};
 use crate::handler::{Context, Handler};
+use crate::loop_stats::LoopMeter;
 use crate::poll::listen::{self, Accept, Listener, ACCEPT_BATCH, ACCEPT_RETRY_DELAY};
 use crate::poll::pool::Pool;
 use crate::poll::socks::Socks;
@@ -142,6 +143,7 @@ impl<M> Prepared<M> {
         let Seat { mut poll, inbox } = seat;
         let mut events = Events::with_capacity(event_capacity);
         let mut timers = Timers::default();
+        let mut meter = LoopMeter::default();
         let mut socks = Socks::new(poll.registry().try_clone()?, Rc::clone(&pool));
         let buffers = Buffers {
             pool: Rc::clone(&pool),
@@ -158,6 +160,7 @@ impl<M> Prepared<M> {
             socks: &mut socks,
             buffers: &buffers,
             timers: &mut timers,
+            meter: &mut meter,
             handle: &handle,
             thread,
             cpu,
@@ -170,7 +173,7 @@ impl<M> Prepared<M> {
                 || mail_pending
                 || listening.iter().any(|at| at.again && at.retry.is_none());
             let release_at = pool.release_deadline();
-            let timeout =
+            let (timeout, before) =
                 wait::poll_timeout(busy, release::earliest(timers.next_deadline(), release_at));
             wait::wait(&mut poll, &mut events, timeout)?;
             #[cfg(test)]
@@ -188,6 +191,7 @@ impl<M> Prepared<M> {
                 socks: &mut socks,
                 buffers: &buffers,
                 timers: &mut timers,
+                meter: &mut meter,
                 handle: &handle,
                 thread,
                 cpu,
@@ -199,6 +203,7 @@ impl<M> Prepared<M> {
             // and the pool does not want the clock either, the clock is not read.
             if cx.timers.next_deadline().is_some() || release_at.is_some() {
                 let now = Instant::now();
+                cx.meter.clocked(before, now);
                 if release_at.is_some() {
                     release::report(thread, pool.release_due(now));
                 }
@@ -215,6 +220,8 @@ impl<M> Prepared<M> {
                         }
                     }
                 }
+            } else {
+                cx.meter.unclocked();
             }
 
             for event in events.iter() {

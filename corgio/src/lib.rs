@@ -160,6 +160,7 @@ mod builder;
 mod engine;
 mod handle;
 mod handler;
+mod loop_stats;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unsafe_code)]
 mod mem;
@@ -177,6 +178,7 @@ pub use buf::{Buf, BufferStats, Buffers};
 pub use builder::{Balance, Builder, Numa, Placement};
 pub use handle::{Handle, SendError};
 pub use handler::{Completion, Context, Handler};
+pub use loop_stats::LoopStats;
 pub use runtime::Runtime;
 pub use sock::{Sock, SocketRef, MAX_SEND_BUFS, MAX_TOKEN};
 pub use timers::TimerId;

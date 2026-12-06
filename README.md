@@ -125,6 +125,7 @@ flowchart TB
     EN["engine"]
     HA["handle"]
     TM["timers"]
+    LS["loop_stats"]
     BF["buf"]
     SK["sock"]
     SL["slab"]
@@ -143,6 +144,7 @@ flowchart TB
     HD --> PS
     HD --> HA
     HD --> TM
+    HD --> LS
     HD --> BF
     PS --> EN
     PS --> BF
@@ -181,6 +183,7 @@ flowchart TB
 | `engine` | The contract between `Context` and the code that drives the sockets: the requests a handler makes (`Engine`) and the buffer store they use (`BufferStore`) |
 | `handle` | Used inside and outside the runtime threads to send messages to threads or stop the runtime |
 | `timers` | Per-thread timers: set, cancel, and move deadlines |
+| `loop_stats` | Per-thread loop statistics (`LoopStats`): rounds, time asleep in Poll, and the longest round, from the clock reads the loop already makes |
 | `buf` | The runtime-owned buffers (`Buf`, by default 8192 of 16 KiB per thread), the buffer settings, and the buffer state |
 | `release` | Returns unused buffer memory to the OS (see "Buffers" below) |
 | `mem` | The buffer memory on Linux and macOS: one anonymous mmap per thread, returned to the OS with `madvise` |
@@ -568,6 +571,15 @@ fn main() -> std::io::Result<()> {
 - Every request ends with exactly one last completion: `Recv` with `more` false, `Sent`, or `Done`.
 - Completions are delivered after the request method returns. The handler is never called from inside a request method.
 - A round delivers at most 256 completions; the rest are delivered in the next round without waiting. Due timers, messages, and stop are not delayed however many completions pile up.
+
+## Loop statistics
+
+`cx.loop_stats()` reports the thread's event loop: `rounds` (rounds run), `asleep` (total time waited in Poll) and `longest_round` (the longest time one round worked since the previous call, which sets it back to zero). `rounds` and `asleep` only grow; read them from a repeating timer and take differences over each interval:
+
+- share of the time working = 1 - `asleep` difference / interval
+- average round = (interval - `asleep` difference) / `rounds` difference
+
+The statistics use only the clock reads the loop makes anyway, and the loop reads the clock only while a timer is pending or the buffer pool wants the clock to release memory. In other rounds `rounds` still grows but `asleep` and `longest_round` do not advance; keep a repeating timer so that every round is measured.
 
 ## Keeping connections in balance
 

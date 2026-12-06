@@ -3,6 +3,7 @@
 use crate::buf::{Buf, BufferStats, Buffers};
 use crate::engine::Engine;
 use crate::handle::Handle;
+use crate::loop_stats::{LoopMeter, LoopStats};
 use crate::poll::socks::Socks;
 use crate::sock::{check_token, Sock, SocketRef};
 use crate::timers::{Owner, TimerId, Timers};
@@ -197,6 +198,7 @@ pub struct Context<'a, M> {
     pub(crate) socks: &'a mut Socks,
     pub(crate) buffers: &'a Buffers,
     pub(crate) timers: &'a mut Timers,
+    pub(crate) meter: &'a mut LoopMeter,
     pub(crate) handle: &'a Handle<M>,
     pub(crate) thread: usize,
     pub(crate) cpu: Option<usize>,
@@ -424,6 +426,18 @@ impl<M> Context<'_, M> {
     /// [`Context`], "Receiving", item 2.
     pub fn buffer_stats(&self) -> BufferStats {
         self.socks.buffer_stats()
+    }
+
+    /// The statistics of this thread's event loop: rounds run (`rounds`), total time waited in Poll (`asleep`),
+    /// and the longest time one round worked since the previous call (`longest_round`), which this call sets back
+    /// to zero. `rounds` and `asleep` only grow; take differences over an interval. Share of the time working =
+    /// 1 - `asleep` difference / interval; average round = (interval - `asleep` difference) / `rounds` difference.
+    ///
+    /// The loop reads the clock only while a timer is pending or the buffer pool wants the clock to release
+    /// memory; in other rounds `asleep` and `longest_round` do not advance. Keep a repeating timer so that every
+    /// round is measured; it also gives the moments to read the statistics. [`LoopStats`].
+    pub fn loop_stats(&mut self) -> LoopStats {
+        self.meter.take()
     }
 
     /// A handle for working with this thread's buffers outside callbacks.

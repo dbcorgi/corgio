@@ -39,12 +39,21 @@ pub(crate) fn seat<M>() -> io::Result<(Seat<M>, Remote<M>)> {
 
 /// How long to wait in Poll. If work remains (`busy`), it does not wait and only checks. Otherwise it waits until
 /// the nearest timer deadline, and if there are no timers either, it sleeps without a deadline until an event
-/// arrives (`None`).
-pub(crate) fn poll_timeout(busy: bool, next_deadline: Option<Instant>) -> Option<Duration> {
+/// arrives (`None`). The second value is the clock read to measure the wait, if it was read.
+pub(crate) fn poll_timeout(
+    busy: bool,
+    next_deadline: Option<Instant>,
+) -> (Option<Duration>, Option<Instant>) {
     if busy {
-        return Some(Duration::ZERO);
+        return (Some(Duration::ZERO), None);
     }
-    next_deadline.map(|deadline| wait_until(deadline, Instant::now()))
+    match next_deadline {
+        Some(deadline) => {
+            let now = Instant::now();
+            (Some(wait_until(deadline, now)), Some(now))
+        }
+        None => (None, None),
+    }
 }
 
 /// How long to wait in Poll until `deadline` when the current time is `now`.
@@ -115,8 +124,15 @@ mod tests {
         assert_eq!(MAX_POLL_WAIT, Duration::from_secs(1_000_000));
 
         // With work remaining it does not wait, and with no timers it sleeps without a deadline.
-        assert_eq!(poll_timeout(true, Some(now + years)), Some(Duration::ZERO));
-        assert_eq!(poll_timeout(true, None), Some(Duration::ZERO));
-        assert_eq!(poll_timeout(false, None), None);
+        // The clock is read only when it waits until a deadline.
+        assert_eq!(
+            poll_timeout(true, Some(now + years)),
+            (Some(Duration::ZERO), None)
+        );
+        assert_eq!(poll_timeout(true, None), (Some(Duration::ZERO), None));
+        assert_eq!(poll_timeout(false, None), (None, None));
+        let (timeout, read) = poll_timeout(false, Some(now + years));
+        assert_eq!(timeout, Some(MAX_POLL_WAIT));
+        assert!(read.is_some_and(|read| read >= now));
     }
 }
