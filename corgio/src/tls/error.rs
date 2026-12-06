@@ -72,9 +72,15 @@ impl From<StartError> for io::Error {
 /// The error [`TlsStream::detach`] returns.
 #[derive(Debug)]
 pub enum DetachError {
-    /// Nothing was changed; the stream, given back in a box, goes on as before. It is not idle, or it has ended
-    /// (see [`TlsStream::detach`] for which refusals are temporary).
+    /// The stream is not idle: a send or a write shutdown of it is in flight, it holds ciphertext the session had
+    /// no room for, or its receive's completion waits for delivery. Nothing was changed; the stream, given back
+    /// in a box, goes on as before, and a later call can succeed ([`TlsStream::detach`] says when).
     Busy(Box<TlsStream>),
+    /// The stream saw the end of receiving (EOF, a receive error, bytes after the peer's `close_notify`, a TLS
+    /// error), or a send of it failed. Nothing was changed and the stream is given back in a box, but calling
+    /// again will not succeed: [`read`](TlsStream::read) (or [`write`](TlsStream::write) /
+    /// [`flush`](TlsStream::flush) for a send error) reports what happened, and the handler closes the socket.
+    Ended(Box<TlsStream>),
     /// [`Context::detach`](crate::Context::detach) failed with this error: the number was already dead
     /// ([`NotFound`](io::ErrorKind::NotFound)), or the socket could not be deregistered and was closed. Either way
     /// the number is dead.
@@ -84,7 +90,8 @@ pub enum DetachError {
 impl fmt::Display for DetachError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DetachError::Busy(_) => f.write_str("the TLS stream is not idle or has ended"),
+            DetachError::Busy(_) => f.write_str("the TLS stream is not idle"),
+            DetachError::Ended(_) => f.write_str("the TLS stream has ended"),
             DetachError::Closed(error) => error.fmt(f),
         }
     }
@@ -93,7 +100,7 @@ impl fmt::Display for DetachError {
 impl Error for DetachError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            DetachError::Busy(_) => None,
+            DetachError::Busy(_) | DetachError::Ended(_) => None,
             DetachError::Closed(error) => Some(error),
         }
     }
