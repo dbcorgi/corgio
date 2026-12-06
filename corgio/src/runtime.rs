@@ -22,6 +22,8 @@ pub(crate) struct Config {
     pub(crate) event_capacity: usize,
     // Each listening socket's address and balance, in `Builder::listen` / `Builder::listen_with` call order.
     pub(crate) listen: Vec<(SocketAddr, Balance)>,
+    // The `listen` backlog of every listening socket.
+    pub(crate) backlog: i32,
     // The CPU to pin each thread to. None if not pinning.
     pub(crate) cpus: Option<Vec<usize>>,
     pub(crate) sizes: Sizes,
@@ -66,12 +68,13 @@ fn seats<M>(threads: usize) -> io::Result<(Vec<Seat<M>>, Handle<M>)> {
 /// actually bound.
 fn bind<T>(
     addrs: Vec<(SocketAddr, Balance)>,
+    backlog: i32,
     loops: &mut [T],
     listen: impl Fn(&mut T, Listener) -> io::Result<()>,
 ) -> io::Result<Vec<SocketAddr>> {
     let mut local_addrs = Vec::with_capacity(addrs.len());
     for (index, (addr, balance)) in addrs.into_iter().enumerate() {
-        let listener = Listener::bind(index, addr, balance)?;
+        let listener = Listener::bind(index, addr, balance, backlog)?;
         local_addrs.push(listener.local_addr()?);
         let home = listen::home(index, loops.len());
         listen(&mut loops[home], listener)?;
@@ -107,7 +110,7 @@ impl<M: Send + 'static> Runtime<M> {
                 )
             })
             .collect();
-        let local_addrs = bind(config.listen, &mut loops, Thread::listen)?;
+        let local_addrs = bind(config.listen, config.backlog, &mut loops, Thread::listen)?;
 
         // run is created before runtime so that if starting fails, runtime waits for every thread and then
         // factory is dropped on this thread.

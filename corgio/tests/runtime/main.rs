@@ -3,7 +3,8 @@
 //! messages, stopping, turns, and detaching (`runtime`), settings (`builder`),
 //! connection distribution (`distribution`, `balance`), per-listening-socket balance and `Handler::place`
 //! (`listen_balance`), CPU pinning (`placement`), messages (`message`), stopping (`stop`), timers (`timer`), loop
-//! statistics (`loop_stats`), and a mixed load that is ignored by default (`stress`).
+//! statistics (`loop_stats`), the listen backlog (`backlog`), and a mixed load that is ignored by default
+//! (`stress`).
 //!
 //! Tests that affect the whole process or the system (`tests/accept_retry.rs`, which lowers the file descriptor
 //! limit, `tests/signal.rs`, which installs a signal handler, and `tests/fairness`, which keeps connections full)
@@ -11,6 +12,7 @@
 
 mod common;
 
+mod backlog;
 mod balance;
 mod buffers;
 mod builder;
