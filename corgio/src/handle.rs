@@ -4,7 +4,7 @@ use mio::net::TcpStream;
 use mio::Waker;
 use std::error::Error;
 use std::fmt;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
@@ -25,10 +25,27 @@ pub(crate) enum Mail<M> {
 }
 
 /// The sending end of one thread's message queue, and the way to wake that thread.
+///
+/// It has cache lines of its own. Every sender writes the `woken` flag of the thread it sends to, and without
+/// the alignment the flags of neighbouring threads would share a line.
+#[repr(align(128))]
 pub(crate) struct Remote<M> {
-    pub(crate) sender: Sender<Mail<M>>,
-    /// The mio waker registered with that thread's Poll.
-    pub(crate) waker: Waker,
+    sender: Sender<Mail<M>>,
+    // The mio waker registered with that thread's Poll.
+    waker: Waker,
+    // Whether a wake for mail is already on its way to that thread: set by the sender that wakes it, cleared by
+    // the thread before it takes its mail out ([`Handle::post`], [`Handle::opening_mail`]).
+    woken: AtomicBool,
+}
+
+impl<M> Remote<M> {
+    pub(crate) fn new(sender: Sender<Mail<M>>, waker: Waker) -> Remote<M> {
+        Remote {
+            sender,
+            waker,
+            woken: AtomicBool::new(false),
+        }
+    }
 }
 
 struct Shared<M> {
@@ -42,6 +59,9 @@ struct Shared<M> {
     // but not yet put in its socket table.
     // Counted only when a listening socket uses Balance::FewestSources.
     sources: Box<[AtomicUsize]>,
+    // How many times a waker was used, for every thread together.
+    #[cfg(test)]
+    wakes: AtomicUsize,
 }
 
 /// A handle that sends messages to the runtime's threads and stops the runtime.
@@ -61,6 +81,8 @@ impl<M> Handle<M> {
                 state: AtomicU8::new(RUNNING),
                 accepted: AtomicUsize::new(0),
                 sources,
+                #[cfg(test)]
+                wakes: AtomicUsize::new(0),
             }),
         }
     }
@@ -170,14 +192,42 @@ impl<M> Handle<M> {
         self.state() == STOPPED
     }
 
-    /// Puts in a message and wakes that thread. If that thread has already ended, returns the message.
+    /// Puts in a message and makes sure that thread wakes for it. If that thread has already ended, returns the
+    /// message.
+    ///
+    /// A wake is a system call, and one wake is enough for all the mail a thread finds when it opens its queue.
+    /// So only the sender that finds `woken` off wakes the thread; the senders after it, until the thread turns
+    /// the flag off again in [`opening_mail`](Handle::opening_mail), only put their mail in. A burst of
+    /// connections handed to one thread, or of messages sent to it, costs one wake instead of one each.
+    ///
+    /// The order on both sides is what keeps mail from being stranded. This side puts the mail in first and
+    /// touches the flag second. The thread turns the flag off first and takes the mail out second. So for every
+    /// piece of mail, either its sender touched the flag before the thread turned it off, and then the thread's
+    /// taking-out, which comes after, finds the mail; or it touched the flag after, found it off, and woke the
+    /// thread. Both sides use `swap`, a read and a write in one step: each `swap` sees the one before it, so the
+    /// thread that turns the flag off also sees the mail put in before the swaps it follows.
     pub(crate) fn post(&self, thread: usize, mail: Mail<M>) -> Result<(), Mail<M>> {
-        self.shared.remotes[thread]
-            .sender
-            .send(mail)
-            .map_err(|error| error.0)?;
-        self.wake(thread);
+        let remote = &self.shared.remotes[thread];
+        remote.sender.send(mail).map_err(|error| error.0)?;
+        if !remote.woken.swap(true, Ordering::AcqRel) {
+            self.wake(thread);
+        }
         Ok(())
+    }
+
+    /// Thread `thread` is about to take the mail out of its queue. Called by that thread, before the first
+    /// `try_recv`. Mail put in from now on wakes the thread again ([`post`](Handle::post)); if the thread already
+    /// took that mail out in this pass, the wake finds the queue empty, which costs one round and nothing else.
+    pub(crate) fn opening_mail(&self, thread: usize) {
+        self.shared.remotes[thread]
+            .woken
+            .swap(false, Ordering::AcqRel);
+    }
+
+    /// How many times a waker was used so far, for every thread together.
+    #[cfg(test)]
+    pub(crate) fn wakes(&self) -> usize {
+        self.shared.wakes.load(Ordering::Relaxed)
     }
 
     /// Draws the next sequence number of connections the runtime places in turn. Starts at 0.
@@ -202,6 +252,8 @@ impl<M> Handle<M> {
     }
 
     fn wake(&self, thread: usize) {
+        #[cfg(test)]
+        self.shared.wakes.fetch_add(1, Ordering::Relaxed);
         // The waker writes to an eventfd, triggers a kqueue user event, or posts one completion to a Windows
         // completion port, so a failure means that fd or handle is broken. Ignoring it could leave the thread
         // never waking, so it is surfaced here.
