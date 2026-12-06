@@ -34,7 +34,7 @@ pub(crate) fn seat<M>() -> io::Result<(Seat<M>, Remote<M>)> {
     let poll = Poll::new()?;
     let waker = Waker::new(poll.registry(), WAKER)?;
     let (sender, inbox) = mpsc::channel();
-    Ok((Seat { poll, inbox }, Remote { sender, waker }))
+    Ok((Seat { poll, inbox }, Remote::new(sender, waker)))
 }
 
 /// How long to wait in Poll. If work remains (`busy`), it does not wait and only checks. Otherwise it waits until
