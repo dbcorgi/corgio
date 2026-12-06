@@ -1,0 +1,427 @@
+//! Moving an idle stream with `TlsStream::detach`: in one callback on thread 0, the `TcpStream` and the `Session`
+//! in a message, `attach_nonblocking`, `from_parts` and `start` on thread 1. Server-side streams have a blocking
+//! rustls client as their peer, client-side streams a blocking rustls server.
+//!
+//! A refusal is checked inside the callback where the state it names holds: a send is in flight right after
+//! `write` (its `Sent` is delivered only after the callback returns), and a receive's completion is queued but
+//! not delivered inside the completion delivered just before it in the same round.
+
+use crate::common::{
+    blocking_server, echo_until_closed, engines, matrix, Engine, Host, Job, Pki, Policy, Server,
+    Versions, CANCEL, NAME, TIMEOUT,
+};
+use crate::migrate::{close, connected, echo};
+use corgio::tls::rustls::{self, Connection};
+use corgio::tls::{DetachError, Progress, TlsStream};
+use corgio::{Builder, Context, Sock};
+use socket2::SockRef;
+use std::io::{self, ErrorKind, Read, Write};
+use std::mem::MaybeUninit;
+use std::net::SocketAddr;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+static TLS13: Versions = &[&rustls::version::TLS13];
+
+/// Where a moved stream runs on thread 1: its key there and what its `start` reported.
+type Moved = mpsc::Receiver<(u64, Progress)>;
+
+/// The thread of a blocking echoing server; it returns the number of bytes it echoed.
+type Peer = thread::JoinHandle<io::Result<usize>>;
+
+/// Detaches the stream of connection `id` inside the current callback. On success the connection leaves `host`
+/// and goes to thread 1, which attaches the socket, makes the stream with `from_parts`, runs it with `policy`,
+/// and sends its key and the progress `start` reported. On `Busy` the stream goes back to its connection and
+/// this returns `None`.
+fn detach_to_thread_1(
+    host: &mut Host,
+    cx: &mut Context<'_, Job>,
+    id: u64,
+    policy: Policy,
+) -> Option<Moved> {
+    let tls = host.conn(id).tls.take().expect("the stream exists");
+    match tls.detach(cx) {
+        Ok((stream, session)) => {
+            host.conns.remove(&id);
+            let (reply, moved) = mpsc::channel();
+            let job = Job(Box::new(
+                move |host: &mut Host, cx: &mut Context<'_, Job>| {
+                    let sock = cx.attach_nonblocking(stream).unwrap();
+                    let id = host.take_id();
+                    let tls = TlsStream::from_parts(sock, session, id).unwrap();
+                    let progress = host.run(cx, id, tls, policy);
+                    reply.send((id, progress)).unwrap();
+                },
+            ));
+            assert!(cx.handle().send(1, job).is_ok());
+            Some(moved)
+        }
+        Err(DetachError::Busy(tls)) => {
+            host.conn(id).tls = Some(*tls);
+            None
+        }
+        Err(DetachError::Closed(error)) => panic!("the socket could not be detached: {error}"),
+    }
+}
+
+/// Moves the idle connection `id` from thread 0 to thread 1 with one `detach`, which must not refuse.
+fn move_idle(server: &Server, id: u64, policy: Policy) -> (u64, Progress) {
+    let moved = server.call(move |host, cx| {
+        detach_to_thread_1(host, cx, id, policy).expect("detach refused an idle stream")
+    });
+    moved.recv_timeout(TIMEOUT).unwrap()
+}
+
+/// Reads the plaintext the stream of connection `id` holds, until `WouldBlock`.
+fn read_all(host: &mut Host, id: u64) -> Vec<u8> {
+    let tls = host.conn(id).tls();
+    let mut got = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        match tls.read(&mut buf) {
+            Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return got,
+            other => panic!("read: {other:?}"),
+        }
+    }
+}
+
+/// Whether the socket `sock` of thread 0 holds no unread byte (its peek would block).
+fn socket_empty(cx: &Context<'_, Job>, sock: Sock) -> bool {
+    let mut buf = [MaybeUninit::<u8>::uninit(); 1];
+    match SockRef::from(&cx.socket(sock).unwrap()).peek(&mut buf) {
+        Err(e) if e.kind() == ErrorKind::WouldBlock => true,
+        Ok(_) => false,
+        Err(e) => panic!("peek: {e}"),
+    }
+}
+
+/// Writes `bytes` on the client-side stream of connection `id` on `thread` and waits until the echo came back.
+fn request(server: &Server, thread: usize, id: u64, bytes: &'static [u8]) {
+    server.call_on(thread, move |host, cx| {
+        let conn = host.conn(id);
+        conn.got.clear();
+        conn.out.extend_from_slice(bytes);
+        conn.write_out(cx);
+    });
+    server.wait_on(thread, "the echo", move |host| {
+        host.conn(id).got.len() >= bytes.len()
+    });
+    let got = server.call_on(thread, move |host, _cx| host.conn(id).got.clone());
+    assert_eq!(got, bytes);
+}
+
+/// Ends the client-side stream of connection `id` on thread 1 and checks that the echoing server ends too, having
+/// echoed `echoed` bytes.
+fn finish(server: &Server, id: u64, peer: Peer, echoed: usize) {
+    server.call_on(1, move |host, cx| {
+        let conn = host.conn(id);
+        conn.close_when_drained = true;
+        conn.write_out(cx);
+    });
+    server.wait_on(1, "the server's close_notify", move |host| {
+        let conn = host.conn(id);
+        conn.end.is_some() && conn.done.is_some()
+    });
+    assert_eq!(peer.join().unwrap().unwrap(), echoed);
+}
+
+// Defect this test catches: `detach` refusing an idle server-side stream, or the stream made from its parts on
+// another thread unable to receive or send. Thread 0 echoes, the stream moves in one call, thread 1 echoes and
+// closes, and the bytes on both sides are exact.
+#[test]
+fn an_idle_server_stream_moves_with_detach() {
+    let pki = Pki::new();
+    for (engine, versions) in matrix() {
+        let (server, mut client, id) =
+            connected(Builder::new(), &pki, engine, versions, Policy::ECHO);
+        echo(&mut client, b"before");
+        let (id, _) = move_idle(&server, id, Policy::ECHO);
+        echo(&mut client, b"after");
+        close(&server, &mut client, id);
+        let got = server.call_on(1, move |host, _cx| host.conn(id).got.clone());
+        assert_eq!(got, b"after", "{engine:?} {versions:?}");
+        server.stop();
+    }
+}
+
+// Defect this test catches: the same for a client-side stream (`client`, `openssl_client`), which the runtime
+// dialed: it must move after a request and keep exchanging with its server.
+#[test]
+fn an_idle_client_stream_moves_with_detach() {
+    let pki = Pki::new();
+    for (engine, versions) in matrix() {
+        let (addr, peer) = blocking_server(pki.server_config(versions), echo_until_closed);
+        let server = Server::with(Builder::new().threads(2), None);
+        let config = pki.connect(engine, versions);
+        let id = server.call(move |host, cx| host.dial(cx, addr, config, NAME, Policy::COLLECT));
+        request(&server, 0, id, b"ping");
+        let (id, _) = move_idle(&server, id, Policy::COLLECT);
+        request(&server, 1, id, b"pong");
+        finish(&server, id, peer, 8);
+        server.stop();
+    }
+}
+
+/// A blocking rustls server for TLS 1.3 that finishes the handshake, sends its NewSessionTicket messages and
+/// says so on `ready`, then, if `update`, waits for `go`, sends a KeyUpdate that asks for the client's, and says
+/// so again. Then it echoes until the client ends.
+fn quiet_server(
+    pki: &Pki,
+    update: bool,
+) -> (SocketAddr, Peer, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (ready, readied) = mpsc::channel();
+    let (go, gone) = mpsc::channel::<()>();
+    let (addr, peer) = blocking_server(pki.server_config(TLS13), move |server| {
+        while server.conn.is_handshaking() {
+            server.conn.complete_io(&mut server.sock)?;
+        }
+        while server.conn.wants_write() {
+            server.conn.write_tls(&mut server.sock)?;
+        }
+        ready.send(()).unwrap();
+        if update {
+            gone.recv().unwrap();
+            server
+                .conn
+                .refresh_traffic_keys()
+                .map_err(io::Error::other)?;
+            while server.conn.wants_write() {
+                server.conn.write_tls(&mut server.sock)?;
+            }
+            ready.send(()).unwrap();
+        }
+        echo_until_closed(server)
+    });
+    (addr, peer, readied, go)
+}
+
+/// Dials the quiet server with `engine`, waits until it said `ready`, and then until the client-side stream has
+/// received and been passed every record the server sent after the handshake: nothing is in flight but the
+/// receive, its socket holds nothing unread (a message callback runs after the completions of earlier rounds
+/// were delivered), and a rustls session counts the tickets.
+fn dial_until_tickets(
+    server: &Server,
+    pki: &Pki,
+    engine: Engine,
+    addr: SocketAddr,
+    readied: &mpsc::Receiver<()>,
+) -> u64 {
+    let config = pki.connect(engine, TLS13);
+    let id = server.call(move |host, cx| host.dial(cx, addr, config, NAME, Policy::COLLECT));
+    readied.recv_timeout(TIMEOUT).unwrap();
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let idle = server.call(move |host, cx| {
+            let conn = host.conn(id);
+            let Some(tls) = conn.tls.as_ref() else {
+                return false;
+            };
+            let tickets = match tls.connection().rustls() {
+                Some(Connection::Client(client)) => client.tls13_tickets_received() > 0,
+                Some(Connection::Server(_)) => unreachable!("the stream is the client side"),
+                None => true,
+            };
+            conn.established && tickets && tls.in_flight() == 1 && socket_empty(cx, conn.sock)
+        });
+        if idle {
+            return id;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{engine:?}: the tickets never came"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+// Defect this test catches: a TLS 1.3 client-side stream refusing `detach` (or losing bytes after it) once the
+// NewSessionTicket records its server sent after the handshake were received and passed on: no application data
+// came, but the stream is idle. The server sent its tickets before saying `ready`, and the stream's socket is
+// empty when it moves.
+#[test]
+fn a_client_stream_moves_after_the_tickets() {
+    let pki = Pki::new();
+    for engine in engines() {
+        let (addr, peer, readied, _go) = quiet_server(&pki, false);
+        let server = Server::with(Builder::new().threads(2), None);
+        let id = dial_until_tickets(&server, &pki, engine, addr, &readied);
+        let moved = server.call(move |host, cx| {
+            let sock = host.conn(id).sock;
+            assert!(
+                socket_empty(cx, sock),
+                "{engine:?}: records left in the socket"
+            );
+            detach_to_thread_1(host, cx, id, Policy::COLLECT).expect("detach refused")
+        });
+        let (id, _) = moved.recv_timeout(TIMEOUT).unwrap();
+        request(&server, 1, id, b"after the tickets");
+        finish(&server, id, peer, 17);
+        server.stop();
+    }
+}
+
+// Defect this test catches: a stream that got a KeyUpdate asking for its own being moved while its reply is
+// being sent, or refused although nothing is in flight. `detach` is called inside the callback of the receive
+// that brought the KeyUpdate, right after `on_recv`: it must refuse exactly when a send is in flight then
+// (`in_flight` 2: the next receive and the send), and succeed after the `Sent`. Either way the moved stream
+// then exchanges data, which needs the client's KeyUpdate to have reached the server before it.
+#[test]
+fn a_client_stream_moves_after_a_key_update() {
+    let pki = Pki::new();
+    for engine in engines() {
+        let (addr, peer, readied, go) = quiet_server(&pki, true);
+        let server = Server::with(Builder::new().threads(2), None);
+        let id = dial_until_tickets(&server, &pki, engine, addr, &readied);
+        let (report, reported) = mpsc::channel();
+        server.call(move |host, _cx| {
+            host.react = Some(Box::new(move |host, cx, token| {
+                if token != id {
+                    return true;
+                }
+                let in_flight = host.conn(id).tls().in_flight();
+                let moved = detach_to_thread_1(host, cx, id, Policy::COLLECT);
+                report.send((in_flight, moved)).unwrap();
+                false
+            }));
+        });
+        go.send(()).unwrap();
+        readied.recv_timeout(TIMEOUT).unwrap();
+        let (in_flight, moved) = reported.recv_timeout(TIMEOUT).unwrap();
+        assert_eq!(
+            moved.is_none(),
+            in_flight == 2,
+            "{engine:?}: in flight {in_flight}"
+        );
+        let moved = match moved {
+            Some(moved) => moved,
+            None => {
+                server.wait("the Sent", move |host| host.conn(id).tls().in_flight() == 1);
+                server.call(move |host, cx| {
+                    detach_to_thread_1(host, cx, id, Policy::COLLECT).expect("detach refused")
+                })
+            }
+        };
+        let (id, _) = moved.recv_timeout(TIMEOUT).unwrap();
+        request(&server, 1, id, b"after the update");
+        finish(&server, id, peer, 16);
+        server.stop();
+    }
+}
+
+// Defect this test catches: `detach` taking a stream whose send is in flight. Right after `write`, in the same
+// callback, it must refuse and give the stream back; the stream then delivers what it wrote, and once the `Sent`
+// was passed on, it moves and echoes on thread 1.
+#[test]
+fn a_stream_with_a_send_in_flight_is_not_detached() {
+    let pki = Pki::new();
+    for (engine, versions) in matrix() {
+        let (server, mut client, id) =
+            connected(Builder::new(), &pki, engine, versions, Policy::MANUAL);
+        let refused = server.call(move |host, cx| {
+            assert_eq!(host.conn(id).tls().write(cx, b"hello").unwrap(), 5);
+            let refused = detach_to_thread_1(host, cx, id, Policy::ECHO).is_none();
+            (refused, host.conn(id).tls().in_flight())
+        });
+        assert_eq!(refused, (true, 2), "{engine:?} {versions:?}");
+        let mut back = [0; 5];
+        client.read_exact(&mut back).unwrap();
+        assert_eq!(&back, b"hello");
+        server.wait("the Sent", move |host| host.conn(id).tls().in_flight() == 1);
+        let (id, _) = move_idle(&server, id, Policy::ECHO);
+        echo(&mut client, b"after");
+        close(&server, &mut client, id);
+        server.stop();
+    }
+}
+
+// Defect this test catches: `detach` disarming a receive whose data the runtime already read and queued, so the
+// bytes would arrive for a dead socket, or leaving the stream without its receive after refusing. The stream holds
+// plaintext, so no receive is armed; more ciphertext waits in its socket. In one callback the handler reads the
+// plaintext, queues a completion with a `cancel_recv` that finds no receive (`Done(NotFound)`), and calls
+// `resume`, which arms the receive: that round reads the socket after the callback and queues the `Recv` behind
+// the `Done`. Inside the `Done`, `detach` must refuse. After `on_recv` the bytes are readable, and a second
+// `detach` succeeds.
+#[test]
+fn a_stream_whose_receive_completion_is_queued_is_not_detached() {
+    let pki = Pki::new();
+    for (engine, versions) in matrix() {
+        let (server, mut client, id) =
+            connected(Builder::new(), &pki, engine, versions, Policy::MANUAL);
+        client.write_all(b"first").unwrap();
+        client.flush().unwrap();
+        server.wait("the first plaintext", move |host| {
+            let tls = host.conn(id).tls();
+            tls.buffered_plaintext() == 5 && tls.in_flight() == 0
+        });
+        client.write_all(b"second").unwrap();
+        client.flush().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        while server.call(move |host, cx| socket_empty(cx, host.conn(id).sock)) {
+            assert!(Instant::now() < deadline, "the second record never arrived");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (report, reported) = mpsc::channel();
+        let first = server.call(move |host, cx| {
+            let first = read_all(host, id);
+            host.react = Some(Box::new(move |host, cx, token| {
+                if token != id | CANCEL {
+                    return true;
+                }
+                report
+                    .send(detach_to_thread_1(host, cx, id, Policy::ECHO).is_none())
+                    .unwrap();
+                false
+            }));
+            let sock = host.conn(id).sock;
+            cx.cancel_recv(sock, id | CANCEL);
+            assert!(!host.conn(id).tls().resume(cx).unwrap().readable);
+            first
+        });
+        assert_eq!(first, b"first");
+        assert!(
+            reported.recv_timeout(TIMEOUT).unwrap(),
+            "{engine:?} {versions:?}: detach did not refuse"
+        );
+        server.wait("the second plaintext", move |host| {
+            let tls = host.conn(id).tls();
+            tls.buffered_plaintext() == 6 && tls.in_flight() == 0
+        });
+        let moved = server.call(move |host, cx| {
+            assert_eq!(read_all(host, id), b"second");
+            assert!(!host.conn(id).tls().resume(cx).unwrap().readable);
+            assert_eq!(host.conn(id).tls().in_flight(), 1);
+            detach_to_thread_1(host, cx, id, Policy::ECHO).expect("the second detach refused")
+        });
+        let (id, _) = moved.recv_timeout(TIMEOUT).unwrap();
+        echo(&mut client, b"after");
+        close(&server, &mut client, id);
+        let got = server.call_on(1, move |host, _cx| host.conn(id).got.clone());
+        assert_eq!(got, b"after", "{engine:?} {versions:?}");
+        server.stop();
+    }
+}
+
+// Defect this test catches: plaintext the session decrypted but the handler did not read making `detach` refuse,
+// or being lost: the stream made on thread 1 must report it as readable from `start`, and `read` must yield it.
+#[test]
+fn unread_plaintext_moves_with_detach() {
+    let pki = Pki::new();
+    for (engine, versions) in matrix() {
+        let (server, mut client, id) =
+            connected(Builder::new(), &pki, engine, versions, Policy::MANUAL);
+        client.write_all(b"abcdef").unwrap();
+        client.flush().unwrap();
+        server.wait("the plaintext", move |host| {
+            let tls = host.conn(id).tls();
+            tls.buffered_plaintext() == 6 && tls.in_flight() == 0
+        });
+        let (id, progress) = move_idle(&server, id, Policy::MANUAL);
+        assert!(progress.readable, "{engine:?} {versions:?}");
+        let got = server.call_on(1, move |host, _cx| read_all(host, id));
+        assert_eq!(got, b"abcdef", "{engine:?} {versions:?}");
+        drop(client);
+        server.stop();
+    }
+}

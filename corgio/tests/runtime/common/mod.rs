@@ -6,15 +6,17 @@
 
 #![allow(dead_code)]
 
-use corgio::{Buf, Completion, Context, Handler, Sock};
+use corgio::{Buf, BufferStats, Completion, Context, Handler, Sock};
 use corgio::{Builder, Runtime, TimerId};
+use socket2::SockRef;
 use std::any::Any;
 use std::io;
+use std::mem::MaybeUninit;
 use std::net::{SocketAddr, TcpStream};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The time limit that makes a test fail instead of hanging when the runtime does not answer.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
@@ -285,5 +287,47 @@ pub fn expect_done(seen: Seen, token: u64) -> io::Result<()> {
     match seen {
         Seen::Done(t, result) if t == token => result,
         other => panic!("expected Done for token {token}, got {other:?}"),
+    }
+}
+
+/// Waits until `waiting` receives wait for buffers on thread 0, and returns the thread's buffer metrics then.
+pub fn wait_for_waiting(server: &Server, waiting: usize) -> BufferStats {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let stats = server.call(0, |_t, cx| cx.buffer_stats());
+        if stats.waiting == waiting {
+            return stats;
+        }
+        assert!(Instant::now() < deadline, "{stats:?}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Takes every free buffer of the thread into `held`.
+pub fn hold_all(t: &mut Tester, cx: &mut Context<'_, Job>) {
+    while let Some(buf) = cx.alloc() {
+        t.held.push(buf);
+    }
+}
+
+/// Waits until the socket `sock` of thread 0 holds at least `want` unread bytes, or, with `want` 0, until it
+/// holds the peer's end and nothing before it. It looks with `peek`, so nothing is taken out.
+pub fn wait_in_socket(server: &Server, sock: Sock, want: usize) {
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        let ready = server.call(0, move |_t, cx| {
+            let mut buf = vec![MaybeUninit::<u8>::uninit(); want.max(1)];
+            match SockRef::from(&cx.socket(sock).unwrap()).peek(&mut buf) {
+                Ok(n) if want == 0 => n == 0,
+                Ok(n) => n >= want,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => false,
+                Err(e) => panic!("peek: {e}"),
+            }
+        });
+        if ready {
+            return;
+        }
+        assert!(Instant::now() < deadline, "the bytes never arrived");
+        thread::sleep(Duration::from_millis(1));
     }
 }

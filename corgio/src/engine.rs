@@ -33,6 +33,11 @@ pub(crate) trait Engine {
     /// number, this request ends with `Done(Err(NotFound))`.
     fn cancel_recv(&mut self, sock: Sock, token: u64);
 
+    /// Disarms the one-shot receive pending (armed or waiting for buffers) on the socket, without a completion.
+    /// `NotFound` for a dead number or when no receive is pending, `InvalidInput` when the pending receive is a
+    /// continuing one; then nothing is changed.
+    fn disarm_recv(&mut self, sock: Sock) -> io::Result<()>;
+
     /// Sends the used range of `buf`. The result arrives as `Sent`, and until then the buffer is sending. For a
     /// dead number it is `Sent(Err(NotFound))` and the buffer does not become sending. Panics if a send is already
     /// pending on the socket.

@@ -1,10 +1,10 @@
 //! Runtime integration tests. Each file checks one thing: end-to-end echo (`echo`), the rules for buffers and
-//! sending (`buffers`), closing and dead numbers (`close`), receiving (`recv`), connecting (`connect`), timers,
-//! messages, stopping, turns, and detaching (`runtime`), settings (`builder`),
-//! connection distribution (`distribution`, `balance`), per-listening-socket balance and `Handler::place`
-//! (`listen_balance`), CPU pinning (`placement`), messages (`message`), stopping (`stop`), timers (`timer`), loop
-//! statistics (`loop_stats`), the listen backlog (`backlog`), and a mixed load that is ignored by default
-//! (`stress`).
+//! sending (`buffers`), closing and dead numbers (`close`), receiving (`recv`), disarming a one-shot receive
+//! (`disarm`), connecting (`connect`), timers, messages, stopping, turns, and detaching (`runtime`), settings
+//! (`builder`), connection distribution (`distribution`, `balance`), per-listening-socket balance and
+//! `Handler::place` (`listen_balance`), CPU pinning (`placement`), messages (`message`), stopping (`stop`), timers
+//! (`timer`), loop statistics (`loop_stats`), the listen backlog (`backlog`), and a mixed load that is ignored by
+//! default (`stress`).
 //!
 //! Tests that affect the whole process or the system (`tests/accept_retry.rs`, which lowers the file descriptor
 //! limit, `tests/signal.rs`, which installs a signal handler, and `tests/fairness`, which keeps connections full)
@@ -18,6 +18,7 @@ mod buffers;
 mod builder;
 mod close;
 mod connect;
+mod disarm;
 mod distribution;
 mod echo;
 mod listen_balance;

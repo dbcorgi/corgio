@@ -3,7 +3,7 @@
 //! receive cancellation.
 
 use crate::common::*;
-use corgio::{BufferStats, Sock};
+use corgio::Sock;
 use std::io::{ErrorKind, Write};
 use std::net::Shutdown;
 use std::sync::mpsc;
@@ -12,26 +12,6 @@ use std::time::{Duration, Instant};
 
 // The free buffers receives leave to `alloc`.
 const RESERVED: usize = 4;
-
-// Waits until `waiting` receives wait for buffers on thread 0, and returns the thread's buffer metrics then.
-fn wait_for_waiting(server: &Server, waiting: usize) -> BufferStats {
-    let deadline = Instant::now() + TIMEOUT;
-    loop {
-        let stats = server.call(0, |_t, cx| cx.buffer_stats());
-        if stats.waiting == waiting {
-            return stats;
-        }
-        assert!(Instant::now() < deadline, "{stats:?}");
-        thread::sleep(Duration::from_millis(5));
-    }
-}
-
-// Takes every free buffer of the thread into `held`.
-fn hold_all(t: &mut Tester, cx: &mut corgio::Context<'_, Job>) {
-    while let Some(buf) = cx.alloc() {
-        t.held.push(buf);
-    }
-}
 
 /// Defects caught: a receive without buffers ending instead of waiting, reading into the reserve, or not reading
 /// once buffers come back; wrong `waiting` and `deferred`.
