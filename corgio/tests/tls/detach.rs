@@ -28,19 +28,26 @@ static TLS13: Versions = &[&rustls::version::TLS13];
 /// Where a moved stream runs on thread 1: its key there and what its `start` reported.
 type Moved = mpsc::Receiver<(u64, Progress)>;
 
+/// How `detach` refused; the stream went back to its connection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refused {
+    Busy,
+    Ended,
+}
+
 /// The thread of a blocking echoing server; it returns the number of bytes it echoed.
 type Peer = thread::JoinHandle<io::Result<usize>>;
 
 /// Detaches the stream of connection `id` inside the current callback. On success the connection leaves `host`
 /// and goes to thread 1, which attaches the socket, makes the stream with `from_parts`, runs it with `policy`,
-/// and sends its key and the progress `start` reported. On `Busy` the stream goes back to its connection and
-/// this returns `None`.
+/// and sends its key and the progress `start` reported. On `Busy` or `Ended` the stream goes back to its
+/// connection and this returns which.
 fn detach_to_thread_1(
     host: &mut Host,
     cx: &mut Context<'_, Job>,
     id: u64,
     policy: Policy,
-) -> Option<Moved> {
+) -> Result<Moved, Refused> {
     let tls = host.conn(id).tls.take().expect("the stream exists");
     match tls.detach(cx) {
         Ok((stream, session)) => {
@@ -56,11 +63,15 @@ fn detach_to_thread_1(
                 },
             ));
             assert!(cx.handle().send(1, job).is_ok());
-            Some(moved)
+            Ok(moved)
         }
         Err(DetachError::Busy(tls)) => {
             host.conn(id).tls = Some(*tls);
-            None
+            Err(Refused::Busy)
+        }
+        Err(DetachError::Ended(tls)) => {
+            host.conn(id).tls = Some(*tls);
+            Err(Refused::Ended)
         }
         Err(DetachError::Closed(error)) => panic!("the socket could not be detached: {error}"),
     }
@@ -287,13 +298,13 @@ fn a_client_stream_moves_after_a_key_update() {
         readied.recv_timeout(TIMEOUT).unwrap();
         let (in_flight, moved) = reported.recv_timeout(TIMEOUT).unwrap();
         assert_eq!(
-            moved.is_none(),
-            in_flight == 2,
+            moved.as_ref().err().copied(),
+            (in_flight == 2).then_some(Refused::Busy),
             "{engine:?}: in flight {in_flight}"
         );
         let moved = match moved {
-            Some(moved) => moved,
-            None => {
+            Ok(moved) => moved,
+            Err(_) => {
                 server.wait("the Sent", move |host| host.conn(id).tls().in_flight() == 1);
                 server.call(move |host, cx| {
                     detach_to_thread_1(host, cx, id, Policy::COLLECT).expect("detach refused")
@@ -318,10 +329,10 @@ fn a_stream_with_a_send_in_flight_is_not_detached() {
             connected(Builder::new(), &pki, engine, versions, Policy::MANUAL);
         let refused = server.call(move |host, cx| {
             assert_eq!(host.conn(id).tls().write(cx, b"hello").unwrap(), 5);
-            let refused = detach_to_thread_1(host, cx, id, Policy::ECHO).is_none();
+            let refused = detach_to_thread_1(host, cx, id, Policy::ECHO).err();
             (refused, host.conn(id).tls().in_flight())
         });
-        assert_eq!(refused, (true, 2), "{engine:?} {versions:?}");
+        assert_eq!(refused, (Some(Refused::Busy), 2), "{engine:?} {versions:?}");
         let mut back = [0; 5];
         client.read_exact(&mut back).unwrap();
         assert_eq!(&back, b"hello");
@@ -367,7 +378,7 @@ fn a_stream_whose_receive_completion_is_queued_is_not_detached() {
                     return true;
                 }
                 report
-                    .send(detach_to_thread_1(host, cx, id, Policy::ECHO).is_none())
+                    .send(detach_to_thread_1(host, cx, id, Policy::ECHO).err())
                     .unwrap();
                 false
             }));
@@ -377,9 +388,10 @@ fn a_stream_whose_receive_completion_is_queued_is_not_detached() {
             first
         });
         assert_eq!(first, b"first");
-        assert!(
+        assert_eq!(
             reported.recv_timeout(TIMEOUT).unwrap(),
-            "{engine:?} {versions:?}: detach did not refuse"
+            Some(Refused::Busy),
+            "{engine:?} {versions:?}: detach did not refuse as busy"
         );
         server.wait("the second plaintext", move |host| {
             let tls = host.conn(id).tls();
@@ -423,13 +435,15 @@ fn unread_plaintext_moves_with_detach() {
     }
 }
 
-/// Calls `detach` on connection `id`, which must refuse, and then `read` once on the stream it gave back.
+/// Calls `detach` on connection `id`, which must refuse with `Ended`, and then `read` once on the stream it gave
+/// back.
 fn refused_then_read(server: &Server, id: u64) -> Result<usize, ErrorKind> {
     server.call(move |host, cx| {
         let moved = detach_to_thread_1(host, cx, id, Policy::MANUAL);
-        assert!(
-            moved.is_none(),
-            "detach took a stream whose connection is over"
+        assert_eq!(
+            moved.err(),
+            Some(Refused::Ended),
+            "detach on a stream whose connection is over"
         );
         host.conn(id).tls().read(&mut [0; 16]).map_err(|e| e.kind())
     })
@@ -529,7 +543,11 @@ fn a_stream_whose_send_failed_is_not_detached() {
         });
         let (plain, write) = server.call(move |host, cx| {
             let moved = detach_to_thread_1(host, cx, id, Policy::MANUAL);
-            assert!(moved.is_none(), "detach took a stream whose send failed");
+            assert_eq!(
+                moved.err(),
+                Some(Refused::Ended),
+                "detach on a stream whose send failed"
+            );
             let plain = read_all(host, id);
             let write = host.conn(id).tls().write(cx, b"more").map_err(|e| e.kind());
             (plain, write)

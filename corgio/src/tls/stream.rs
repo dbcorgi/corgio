@@ -742,43 +742,45 @@ impl TlsStream {
     ///
     /// # Errors
     ///
-    /// [`DetachError::Busy`] gives the stream back with nothing changed (its receive stays armed) when:
+    /// [`DetachError::Ended`] gives the stream back with nothing changed when the stream saw the end of receiving
+    /// (EOF, a receive error, bytes after the peer's `close_notify`, a TLS error) or a send of it failed, even if
+    /// something of it is also in flight. This refusal is final: the connection is over.
+    /// [`read`](TlsStream::read) reports the end or the receive error after the plaintext before it,
+    /// [`write`](TlsStream::write) or [`flush`](TlsStream::flush) reports the send error, and the handler closes
+    /// the socket. Such a stream can still be split with [`into_parts`](TlsStream::into_parts), as `from_parts`
+    /// describes; what it records outside the session (that end or error) is dropped then.
+    ///
+    /// [`DetachError::Busy`] gives the stream back with nothing changed (its receive stays armed) when it is not
+    /// idle, until the completion named here is passed on:
     ///
     /// - a send of the stream is in flight, or a write shutdown is pending: until its `Sent` or `Done` is passed
     ///   to [`on_sent`](TlsStream::on_sent) or [`on_done`](TlsStream::on_done);
     /// - the stream holds ciphertext the session had no room for: until [`read`](TlsStream::read) and
     ///   [`resume`](TlsStream::resume) feed it in;
     /// - the runtime already read data, EOF, or an error for the stream's receive and its completion waits for
-    ///   delivery: until it is passed to [`on_recv`](TlsStream::on_recv);
-    /// - the stream saw the end of receiving (EOF, a receive error, bytes after the peer's `close_notify`, a TLS
-    ///   error), or a send of it failed.
+    ///   delivery: until it is passed to [`on_recv`](TlsStream::on_recv).
     ///
-    /// The first three refusals are temporary: pass on the completions with the stream token as usual, read the
-    /// plaintext they bring if the handler wants it here, and call again. The receive the stream arms after
-    /// `on_recv` can complete before the next call, so with a peer that keeps sending, it may keep refusing.
+    /// These refusals are temporary: pass on the completions with the stream token as usual, read the plaintext
+    /// they bring if the handler wants it here, and call again; the next call can also give `Ended` if what was
+    /// passed on ended the stream. The receive the stream arms after `on_recv` can complete before the next call,
+    /// so with a peer that keeps sending, it may keep refusing.
     ///
-    /// The last one is not temporary: the connection is over. [`read`](TlsStream::read) reports the end or the
-    /// receive error after the plaintext before it, [`write`](TlsStream::write) or
-    /// [`flush`](TlsStream::flush) reports the send error, and the handler closes the socket. Such a stream can
-    /// still be split with [`into_parts`](TlsStream::into_parts), as `from_parts` describes; what it records
-    /// outside the session is dropped then.
-    ///
-    /// [`DetachError::Closed`] when [`Context::detach`] fails: the number was already dead (the handler closed
-    /// the socket while no receive of the stream was armed; a closed socket's armed receive ends with
-    /// `ECANCELED`, which ends receiving and gives `Busy`), or the socket could not be deregistered and was
-    /// closed. Either way the number is dead, and the stream and its session are dropped.
+    /// [`DetachError::Closed`] when [`Context::detach`] fails: the number was already dead, or the socket could not
+    /// be deregistered and was closed. Either way the number is dead, and the stream and its session are dropped.
+    /// A dead number gives `Closed` only when the handler closed the socket while nothing of the stream was armed.
+    /// If its receive was armed, the close ends that receive with `ECANCELED`: until that completion is passed to
+    /// `on_recv`, the receive cannot be disarmed and `detach` gives `Busy`; after it, the stream has ended and
+    /// `detach` gives `Ended`. A send in flight at the close ends the same way, through `on_sent`.
     pub fn detach<M>(
         self,
         cx: &mut Context<'_, M>,
     ) -> Result<(std::net::TcpStream, Session), DetachError> {
-        // Checked before the receive is disarmed, so that a refusal leaves the stream with its receive. A receive
-        // error is recorded only with `recv_ended`, and a send error only with `send_failed`.
-        if self.out.is_some()
-            || self.shutting
-            || self.held.is_some()
-            || self.recv_ended
-            || self.send_failed
-        {
+        // Both are checked before the receive is disarmed, so that a refusal leaves the stream with its receive. A
+        // receive error is recorded only with `recv_ended`, and a send error only with `send_failed`.
+        if self.recv_ended || self.send_failed {
+            return Err(DetachError::Ended(Box::new(self)));
+        }
+        if self.out.is_some() || self.shutting || self.held.is_some() {
             return Err(DetachError::Busy(Box::new(self)));
         }
         if self.receiving && cx.disarm_recv(self.sock).is_err() {
