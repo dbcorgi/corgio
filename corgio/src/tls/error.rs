@@ -72,7 +72,8 @@ impl From<StartError> for io::Error {
 /// The error [`TlsStream::detach`] returns.
 #[derive(Debug)]
 pub enum DetachError {
-    /// Nothing was changed; the stream, given back in a box, goes on as before.
+    /// Nothing was changed; the stream, given back in a box, goes on as before. It is not idle, or it has ended
+    /// (see [`TlsStream::detach`] for which refusals are temporary).
     Busy(Box<TlsStream>),
     /// [`Context::detach`](crate::Context::detach) failed with this error: the number was already dead
     /// ([`NotFound`](io::ErrorKind::NotFound)), or the socket could not be deregistered and was closed. Either way
@@ -83,7 +84,7 @@ pub enum DetachError {
 impl fmt::Display for DetachError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DetachError::Busy(_) => f.write_str("the TLS stream is not idle"),
+            DetachError::Busy(_) => f.write_str("the TLS stream is not idle or has ended"),
             DetachError::Closed(error) => error.fmt(f),
         }
     }
