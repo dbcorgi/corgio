@@ -17,7 +17,7 @@ use corgio::{Builder, Context, Sock};
 use socket2::SockRef;
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::MaybeUninit;
-use std::net::SocketAddr;
+use std::net::{Shutdown, SocketAddr};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -198,9 +198,11 @@ fn quiet_server(
 }
 
 /// Dials the quiet server with `engine`, waits until it said `ready`, and then until the client-side stream has
-/// received and been passed every record the server sent after the handshake: nothing is in flight but the
+/// received and been passed the records the server sent after the handshake: nothing is in flight but the
 /// receive, its socket holds nothing unread (a message callback runs after the completions of earlier rounds
-/// were delivered), and a rustls session counts the tickets.
+/// were delivered), and a rustls session counts both tickets the server sends by default. An OpenSSL session
+/// does not count them, so with it the empty socket is the only sign, and a ticket the loopback has not handed
+/// to the socket yet can still come after.
 fn dial_until_tickets(
     server: &Server,
     pki: &Pki,
@@ -219,7 +221,7 @@ fn dial_until_tickets(
                 return false;
             };
             let tickets = match tls.connection().rustls() {
-                Some(Connection::Client(client)) => client.tls13_tickets_received() > 0,
+                Some(Connection::Client(client)) => client.tls13_tickets_received() == 2,
                 Some(Connection::Server(_)) => unreachable!("the stream is the client side"),
                 None => true,
             };
@@ -238,8 +240,7 @@ fn dial_until_tickets(
 
 // Defect this test catches: a TLS 1.3 client-side stream refusing `detach` (or losing bytes after it) once the
 // NewSessionTicket records its server sent after the handshake were received and passed on: no application data
-// came, but the stream is idle. The server sent its tickets before saying `ready`, and the stream's socket is
-// empty when it moves.
+// came, but the stream is idle. The server sent its tickets before saying `ready`.
 #[test]
 fn a_client_stream_moves_after_the_tickets() {
     let pki = Pki::new();
@@ -248,11 +249,6 @@ fn a_client_stream_moves_after_the_tickets() {
         let server = Server::with(Builder::new().threads(2), None);
         let id = dial_until_tickets(&server, &pki, engine, addr, &readied);
         let moved = server.call(move |host, cx| {
-            let sock = host.conn(id).sock;
-            assert!(
-                socket_empty(cx, sock),
-                "{engine:?}: records left in the socket"
-            );
             detach_to_thread_1(host, cx, id, Policy::COLLECT).expect("detach refused")
         });
         let (id, _) = moved.recv_timeout(TIMEOUT).unwrap();
@@ -421,6 +417,149 @@ fn unread_plaintext_moves_with_detach() {
         assert!(progress.readable, "{engine:?} {versions:?}");
         let got = server.call_on(1, move |host, _cx| read_all(host, id));
         assert_eq!(got, b"abcdef", "{engine:?} {versions:?}");
+        drop(client);
+        server.stop();
+    }
+}
+
+/// Calls `detach` on connection `id`, which must refuse, and then `read` once on the stream it gave back.
+fn refused_then_read(server: &Server, id: u64) -> Result<usize, ErrorKind> {
+    server.call(move |host, cx| {
+        let moved = detach_to_thread_1(host, cx, id, Policy::MANUAL);
+        assert!(
+            moved.is_none(),
+            "detach took a stream whose connection is over"
+        );
+        host.conn(id).tls().read(&mut [0; 16]).map_err(|e| e.kind())
+    })
+}
+
+// Defect this test catches: `detach` taking a stream that saw the TCP stream end without `close_notify`, so the
+// end is lost with the stream's state and a dead connection moves. The receive saw EOF (`in_flight` 0: no
+// receive is armed after it); `detach` must refuse, and `read` on the stream it gave back reports
+// `UnexpectedEof` as `ending.rs` expects.
+#[test]
+fn a_stream_whose_tcp_stream_ended_is_not_detached() {
+    let pki = Pki::new();
+    for (engine, versions) in matrix() {
+        let (server, client, id) =
+            connected(Builder::new(), &pki, engine, versions, Policy::MANUAL);
+        client.sock.shutdown(Shutdown::Write).unwrap();
+        server.wait("the end of the TCP stream", move |host| {
+            host.conn(id).tls().in_flight() == 0
+        });
+        let read = refused_then_read(&server, id);
+        assert_eq!(
+            read,
+            Err(ErrorKind::UnexpectedEof),
+            "{engine:?} {versions:?}"
+        );
+        drop(client);
+        server.stop();
+    }
+}
+
+// Defect this test catches: `detach` taking a stream whose receive ended with an error, which the stream holds to
+// report late outside the session, so the error would be dropped. The peer resets the connection; once the
+// receive ended (`in_flight` 0), `detach` must refuse and `read` must return the reset.
+#[test]
+fn a_stream_whose_receive_failed_is_not_detached() {
+    let pki = Pki::new();
+    for (engine, versions) in matrix() {
+        let (server, client, id) =
+            connected(Builder::new(), &pki, engine, versions, Policy::MANUAL);
+        SockRef::from(&client.sock)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+        server.wait("the receive error", move |host| {
+            host.conn(id).tls().in_flight() == 0
+        });
+        let read = refused_then_read(&server, id);
+        assert_eq!(
+            read,
+            Err(ErrorKind::ConnectionReset),
+            "{engine:?} {versions:?}"
+        );
+        server.stop();
+    }
+}
+
+// Defect this test catches: `detach` taking a stream whose send failed, which the stream holds to report late
+// outside the session. The stream holds unread plaintext, so no receive is armed and only the send can see the
+// peer's reset. The test waits until the reset is in the runtime's socket (a `peek` there fails), then writes:
+// the send on a reset connection fails. `detach` must refuse; `read` still yields the plaintext, and `write`
+// reports the failure.
+#[test]
+fn a_stream_whose_send_failed_is_not_detached() {
+    let pki = Pki::new();
+    for (engine, versions) in matrix() {
+        let (server, mut client, id) =
+            connected(Builder::new(), &pki, engine, versions, Policy::MANUAL);
+        client.write_all(b"abc").unwrap();
+        client.flush().unwrap();
+        server.wait("the plaintext", move |host| {
+            let tls = host.conn(id).tls();
+            tls.buffered_plaintext() == 3 && tls.in_flight() == 0
+        });
+        SockRef::from(&client.sock)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(client);
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let peeked = server.call(move |host, cx| {
+                let mut buf = [MaybeUninit::<u8>::uninit(); 1];
+                let sock = cx.socket(host.conn(id).sock).unwrap();
+                SockRef::from(&sock).peek(&mut buf).map_err(|e| e.kind())
+            });
+            match peeked {
+                Err(ErrorKind::WouldBlock) => {}
+                Err(_) => break,
+                Ok(n) => panic!("{engine:?} {versions:?}: peeked {n} bytes instead of the reset"),
+            }
+            assert!(Instant::now() < deadline, "the reset never arrived");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let taken = server.call(move |host, cx| host.conn(id).tls().write(cx, b"reply").unwrap());
+        assert_eq!(taken, 5);
+        server.wait("the failed send", move |host| {
+            host.conn(id).tls().in_flight() == 0
+        });
+        let (plain, write) = server.call(move |host, cx| {
+            let moved = detach_to_thread_1(host, cx, id, Policy::MANUAL);
+            assert!(moved.is_none(), "detach took a stream whose send failed");
+            let plain = read_all(host, id);
+            let write = host.conn(id).tls().write(cx, b"more").map_err(|e| e.kind());
+            (plain, write)
+        });
+        assert_eq!(plain, b"abc", "{engine:?} {versions:?}");
+        let error = write.expect_err("the write after a failed send");
+        assert_ne!(error, ErrorKind::WouldBlock, "{engine:?} {versions:?}");
+        server.stop();
+    }
+}
+
+// What `detach` does with a stream that got the peer's `close_notify` while the TCP stream has not ended: the
+// session wants no more and no receive is armed, so it detaches; the new stream's `start` reports `readable`
+// and its `read` returns the clean end, `Ok(0)`.
+#[test]
+fn a_stream_after_close_notify_without_the_tcp_end_moves() {
+    let pki = Pki::new();
+    for (engine, versions) in matrix() {
+        let (server, mut client, id) =
+            connected(Builder::new(), &pki, engine, versions, Policy::MANUAL);
+        client.conn.send_close_notify();
+        client.flush().unwrap();
+        server.wait("the close_notify", move |host| {
+            host.conn(id).tls().in_flight() == 0
+        });
+        let (id, progress) = move_idle(&server, id, Policy::MANUAL);
+        assert!(progress.readable, "{engine:?} {versions:?}");
+        let read = server.call_on(1, move |host, _cx| {
+            host.conn(id).tls().read(&mut [0; 16]).map_err(|e| e.kind())
+        });
+        assert_eq!(read, Ok(0), "{engine:?} {versions:?}");
         drop(client);
         server.stop();
     }
