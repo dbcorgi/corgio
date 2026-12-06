@@ -773,7 +773,7 @@ For full isolation, start one `Runtime` per class, each with its own listening s
 | `connection()` | The session, as `SessionRef::Rustls(&rustls::Connection)` or `SessionRef::Openssl(&SslRef)` (or with `.rustls()` / `.openssl()`). Read handshake results such as protocol version, cipher suite, ALPN, peer certificates, and SNI here. |
 | `sock()` | The socket number, for closing the socket or asking for addresses. Putting a receive or send on it directly breaks the stream. |
 | `into_parts()` | Splits the stream into socket number, session (`Session`, one variant per engine), and the ciphertext `Buf` it holds. Unread plaintext stays in the session. |
-| `detach(cx)` | Takes an idle stream off the thread in one call: disarms its receive, splits it, and detaches the socket. Returns the `TcpStream` and the `Session`, or `DetachError::Busy` with the stream unchanged, or `DetachError::Closed` if the socket could not be deregistered (it is closed). |
+| `detach(cx)` | Takes an idle stream off the thread in one call: disarms its receive, splits it, and detaches the socket. Returns the `TcpStream` and the `Session`, or `DetachError::Busy` with the stream unchanged, or `DetachError::Closed` if the number was already dead or the socket could not be deregistered (it is closed). |
 | `from_parts(sock, session, token)` | Makes a stream again from a socket number and a session `detach` or `into_parts` returned, on this thread or another. Call `start` after it. |
 
 Handlers must follow these four rules.

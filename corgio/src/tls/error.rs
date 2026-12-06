@@ -74,7 +74,9 @@ impl From<StartError> for io::Error {
 pub enum DetachError {
     /// Nothing was changed; the stream, given back in a box, goes on as before.
     Busy(Box<TlsStream>),
-    /// The socket could not be deregistered. It was closed and its number is dead.
+    /// [`Context::detach`](crate::Context::detach) failed with this error: the number was already dead
+    /// ([`NotFound`](io::ErrorKind::NotFound)), or the socket could not be deregistered and was closed. Either way
+    /// the number is dead.
     Closed(io::Error),
 }
 

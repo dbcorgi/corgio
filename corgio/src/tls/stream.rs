@@ -755,8 +755,9 @@ impl TlsStream {
     /// they bring if the handler wants it here, and call again. The receive the stream arms after `on_recv` can
     /// complete before the next call, so with a peer that keeps sending, it may keep refusing.
     ///
-    /// [`DetachError::Closed`] when [`Context::detach`] fails: the socket could not be deregistered, so it was
-    /// closed and its number is dead. The stream and its session are dropped.
+    /// [`DetachError::Closed`] when [`Context::detach`] fails: the number was already dead (the handler closed
+    /// the socket), or the socket could not be deregistered and was closed. Either way the number is dead, and
+    /// the stream and its session are dropped.
     pub fn detach<M>(
         self,
         cx: &mut Context<'_, M>,
