@@ -4,6 +4,7 @@ use crate::builder::Balance;
 use crate::handle::{Handle, Mail};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Interest, Registry, Token};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::io::{self, ErrorKind};
 use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
@@ -19,6 +20,33 @@ pub(crate) const ACCEPT_BATCH: usize = 64;
 // connection arrives (edge-triggered). It is the same value as the default of accept_mutex_delay (500ms,
 // ngx_event_accept.c), which nginx uses between disabling and re-enabling accept on EMFILE/ENFILE.
 pub(crate) const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+/// The `listen` backlog when [`Builder::listen_backlog`](crate::Builder::listen_backlog) is not called: the
+/// longest queue the kernel allows.
+///
+/// - Linux, macOS, FreeBSD, OpenBSD: -1. The kernel compares the backlog as an unsigned number (Linux) or treats
+///   a negative one as too large (the BSDs, macOS), and uses its limit instead: `net.core.somaxconn` on Linux,
+///   `kern.ipc.somaxconn` on macOS. The standard library passes -1 for Unix domain sockets on these OSes for the
+///   same purpose.
+/// - Windows: `SOMAXCONN` (0x7fffffff), which Winsock reads as "the largest reasonable value".
+/// - Other OSes: 128, the value mio and the standard library use, because what they do with -1 was not checked.
+#[cfg(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_vendor = "apple"
+))]
+pub(crate) const DEFAULT_BACKLOG: i32 = -1;
+#[cfg(windows)]
+pub(crate) const DEFAULT_BACKLOG: i32 = i32::MAX;
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_vendor = "apple",
+    windows
+)))]
+pub(crate) const DEFAULT_BACKLOG: i32 = 128;
 
 /// The thread that owns listening socket number `listener`. Several listening sockets are placed on threads in
 /// turn.
@@ -203,13 +231,31 @@ pub(crate) struct Listener {
 }
 
 impl Listener {
-    /// Binds to the address and starts listening, placing its connections by `balance`. The socket is
-    /// non-blocking.
-    pub(crate) fn bind(index: usize, addr: SocketAddr, balance: Balance) -> io::Result<Listener> {
+    /// Binds to the address and starts listening with `backlog` as the argument of `listen`, placing its
+    /// connections by `balance`. The socket is non-blocking.
+    ///
+    /// The socket is made here and not with mio's `TcpListener::bind`, which fixes the backlog at 128 (the value
+    /// the standard library uses for TCP). Apart from the backlog it is set up the way mio does it: close-on-exec
+    /// (not inherited on Windows), and `SO_REUSEADDR` on every OS but Windows, so that the address can be bound
+    /// again right after a restart. On Windows `SO_REUSEADDR` would let another process bind the same address
+    /// while this one listens on it, so it stays off there. This is the one place that makes listening sockets;
+    /// an option that must be set before `bind` (`SO_REUSEPORT`, for example) belongs here.
+    pub(crate) fn bind(
+        index: usize,
+        addr: SocketAddr,
+        balance: Balance,
+        backlog: i32,
+    ) -> io::Result<Listener> {
+        let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+        #[cfg(not(windows))]
+        socket.set_reuse_address(true)?;
+        socket.bind(&addr.into())?;
+        socket.listen(backlog)?;
+        socket.set_nonblocking(true)?;
         Ok(Listener {
             index,
             balance,
-            inner: TcpListener::bind(addr)?,
+            inner: TcpListener::from_std(socket.into()),
         })
     }
 

@@ -37,6 +37,9 @@ logging = ["rustls?/logging"]
 mio = { version = "1.2.5", default-features = false, features = ["os-poll", "net"] }
 rustls = { version = "0.23.46", default-features = false, features = ["std"], optional = true }
 openssl = { version = "0.10.82", optional = true }
+# src/poll/listen.rs creates the listening sockets with it, to choose the listen backlog (mio's
+# `TcpListener::bind` fixes it at 128). The tests already used it, so no new crate enters the dependency graph.
+socket2 = "0.6"
 
 # The two crates below are used for the OS calls with which src/affinity.rs pins threads to CPUs and
 # src/topology.rs reads the CPU layout. Both are the same versions mio already uses, so no new crate enters the

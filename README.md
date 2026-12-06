@@ -411,6 +411,16 @@ fn main() -> std::io::Result<()> {
 
 Sending (one send per socket at a time, resending the rest after a partial `Sent`), connecting (`Context::connect`), half-close (`Context::shutdown_write`), and waiting for buffers to come back (`after_completions`) are shown in `examples/redis_relay.rs`.
 
+### Listen backlog
+
+The backlog is how many connections the kernel keeps for a listening socket after their TCP handshake has finished and before the runtime accepts them. While that queue is full, the kernel completes no more handshakes: Linux drops them, and the client sends its SYN again after 1 second, then 3 and 7. One thread accepts for a listening socket, so the queue is what absorbs a burst, such as every client reconnecting after a failover or a restart.
+
+By default the backlog is the longest the kernel allows, and `Builder::listen_backlog(n)` sets it for every listening socket.
+
+- **The kernel's limit**: A larger value is cut down to the limit without an error. The limit is `net.core.somaxconn` on Linux (4096 by default since Linux 5.4, 128 before) and `kern.ipc.somaxconn` on macOS (128 by default). Raise it there if the queue must be longer.
+- **Checking it on Linux**: `ss -ltn` shows the backlog in effect (`Send-Q`) and the connections waiting now (`Recv-Q`). `nstat -az TcpExtListenOverflows TcpExtListenDrops` counts the times the queue was full.
+- **Why it is set here**: mio's `TcpListener::bind` and the standard library fix the TCP backlog at 128, so the runtime creates its listening sockets itself.
+
 ### Connection placement
 
 With the default (`Balance::RoundRobin`), connections accepted by the listening sockets are handed to threads in turn, in the order they were accepted. The nth connection placed in turn goes to thread n % N. If connection lifetimes vary widely, the number of connections per thread can drift apart. In that case, use `Builder::new().balance(Balance::FewestSources)` to hand each connection to the thread with the fewest sockets.
