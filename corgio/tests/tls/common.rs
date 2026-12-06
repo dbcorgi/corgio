@@ -49,6 +49,9 @@ pub const CLOSE: u64 = 1 << 40;
 /// The token of a plaintext receive the handler armed itself.
 pub const PLAIN: u64 = 1 << 41;
 
+/// The bit added to the token of a `cancel_recv`. It does not collide with stream tokens.
+pub const CANCEL: u64 = 1 << 42;
+
 /// The list of protocol versions given to a config.
 pub type Versions = &'static [&'static SupportedProtocolVersion];
 
@@ -512,6 +515,8 @@ pub struct Host {
     pub accepted: Vec<Sock>,
     /// The results of close requests. The key is the token with [`CLOSE`] subtracted.
     pub closed: HashMap<u64, io::Result<()>>,
+    /// The results of `cancel_recv` requests. The key is the token with [`CANCEL`] subtracted.
+    pub canceled: HashMap<u64, io::Result<()>>,
     /// The bytes received by plaintext receives (`PLAIN`).
     pub plain: Option<Vec<u8>>,
     /// Buffers the test holds.
@@ -528,14 +533,26 @@ impl Host {
         prefix: &[u8],
         policy: Policy,
     ) -> Result<u64, StartError> {
-        self.next += 1;
-        let id = self.next;
+        let id = self.take_id();
         let tls = accept.stream(sock, prefix, id)?;
-        let mut conn = Conn::new(id, sock, Some(tls), policy);
+        self.run(cx, id, tls, policy);
+        Ok(id)
+    }
+
+    /// A new stream token (connection key).
+    pub fn take_id(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    /// Starts `tls`, made with the token `id`, and keeps it as a connection.
+    pub fn run(&mut self, cx: &mut Context<'_, Job>, id: u64, tls: TlsStream, policy: Policy) {
+        let established = !tls.is_handshaking();
+        let mut conn = Conn::new(id, tls.sock(), Some(tls), policy);
+        conn.established = established;
         let progress = conn.tls().start(cx).unwrap();
         conn.apply(cx, progress);
         self.conns.insert(id, conn);
-        Ok(id)
     }
 
     /// Connects to `addr`, and once established, puts the TLS client side on it and starts it. Returns the stream
@@ -589,6 +606,13 @@ impl Handler for Host {
             self.closed.insert(token & !CLOSE, result);
             return;
         }
+        if token & CANCEL != 0 {
+            let Completion::Done(result) = completion else {
+                panic!("expected the cancel result, got {completion:?}");
+            };
+            self.canceled.insert(token & !CANCEL, result);
+            return;
+        }
         if token == PLAIN {
             if let Completion::Recv(Ok(Some(buf)), _) = completion {
                 self.plain = Some(cx.bytes(&buf).to_vec());
@@ -629,8 +653,13 @@ pub struct Server(Option<Runtime<Job>>);
 impl Server {
     /// Starts a runtime that handles accepted connections according to `server`.
     pub fn start(server: Option<(Accept, Policy)>) -> Server {
-        let runtime = Builder::new()
-            .threads(1)
+        Server::with(Builder::new().threads(1), server)
+    }
+
+    /// Starts a runtime from `builder` with one listening socket. Accepted connections are handled according to
+    /// `server`; the first one goes to thread 0.
+    pub fn with(builder: Builder, server: Option<(Accept, Policy)>) -> Server {
+        let runtime = builder
             .listen("127.0.0.1:0".parse().unwrap())
             .start(move |_cx| Host {
                 server: server.clone(),
@@ -638,6 +667,7 @@ impl Server {
                 next: 0,
                 accepted: Vec::new(),
                 closed: HashMap::new(),
+                canceled: HashMap::new(),
                 plain: None,
                 held: Vec::new(),
             })
@@ -653,23 +683,42 @@ impl Server {
         self.runtime().local_addrs()[0]
     }
 
-    /// Runs `f` on the runtime thread and fetches its value.
+    /// Runs `f` on thread 0 and fetches its value.
     pub fn call<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Host, &mut Context<'_, Job>) -> R + Send + 'static,
     ) -> R {
+        self.call_on(0, f)
+    }
+
+    /// Runs `f` on thread `thread` and fetches its value.
+    pub fn call_on<R: Send + 'static>(
+        &self,
+        thread: usize,
+        f: impl FnOnce(&mut Host, &mut Context<'_, Job>) -> R + Send + 'static,
+    ) -> R {
         let (reply, answer) = mpsc::channel();
         let job = Job(Box::new(move |host, cx| reply.send(f(host, cx)).unwrap()));
-        assert!(self.runtime().handle().send(0, job).is_ok());
+        assert!(self.runtime().handle().send(thread, job).is_ok());
         answer.recv_timeout(TIMEOUT).unwrap()
     }
 
-    /// Asks the runtime thread until `done` becomes true.
+    /// Asks thread 0 until `done` becomes true.
     pub fn wait(&self, what: &str, done: impl Fn(&mut Host) -> bool + Clone + Send + 'static) {
+        self.wait_on(0, what, done)
+    }
+
+    /// Asks thread `thread` until `done` becomes true.
+    pub fn wait_on(
+        &self,
+        thread: usize,
+        what: &str,
+        done: impl Fn(&mut Host) -> bool + Clone + Send + 'static,
+    ) {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let done = done.clone();
-            if self.call(move |host, _cx| done(host)) {
+            if self.call_on(thread, move |host, _cx| done(host)) {
                 return;
             }
             assert!(Instant::now() < deadline, "timed out waiting for {what}");

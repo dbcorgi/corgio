@@ -4,7 +4,7 @@ use crate::buf::{Buf, BufferStats, Buffers};
 use crate::engine::Engine;
 use crate::handle::Handle;
 use crate::poll::socks::Socks;
-use crate::sock::{check_token, Sock};
+use crate::sock::{check_token, Sock, SocketRef};
 use crate::timers::{Owner, TimerId, Timers};
 use std::cell::{Ref, RefMut};
 use std::fmt;
@@ -396,9 +396,36 @@ impl<M> Context<'_, M> {
         self.socks.local_addr(sock)
     }
 
+    /// Lends the OS socket of `sock` for setting socket options (TCP keepalive, buffer sizes, and so on). It works
+    /// for every live connection: accepted, connected (also while the connection is still being established), and
+    /// attached.
+    ///
+    /// Use it for socket options only. Reading, writing, closing, or changing the blocking mode through it breaks
+    /// the runtime's handling of the socket.
+    ///
+    /// ```
+    /// use corgio::{Context, Sock};
+    /// use socket2::{SockRef, TcpKeepalive};
+    /// use std::io;
+    /// use std::time::Duration;
+    ///
+    /// fn keepalive<M>(cx: &Context<'_, M>, sock: Sock) -> io::Result<()> {
+    ///     let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(60));
+    ///     SockRef::from(&cx.socket(sock)?).set_tcp_keepalive(&keepalive)
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`NotFound`](io::ErrorKind::NotFound) for a dead number.
+    pub fn socket(&self, sock: Sock) -> io::Result<SocketRef<'_>> {
+        self.socks.socket(sock)
+    }
+
     /// Removes the socket from this thread's table and returns it as a standard library connection. It is
     /// deregistered and the number dies. The socket stays non-blocking. Send it to another thread in a message
-    /// and attach it there with [`attach`](Context::attach).
+    /// and attach it there with [`attach_nonblocking`](Context::attach_nonblocking) (or
+    /// [`attach`](Context::attach)).
     ///
     /// # Errors
     ///
@@ -425,7 +452,28 @@ impl<M> Context<'_, M> {
     ///
     /// Returns the error if it cannot switch to non-blocking or cannot register. The socket is then closed.
     pub fn attach(&mut self, stream: std::net::TcpStream) -> io::Result<Sock> {
-        let sock = self.socks.attach(stream)?;
+        self.attach_stream(stream, true)
+    }
+
+    /// Attaches a standard library connection that is already non-blocking, such as one
+    /// [`detach`](Context::detach) returned, and returns its number. It is [`attach`](Context::attach) without
+    /// the system call that switches the connection to non-blocking.
+    ///
+    /// # A blocking connection
+    ///
+    /// The caller makes sure the connection is non-blocking. If it is not, the runtime's reads and writes on it
+    /// wait for the peer, and this thread's loop stops for as long as they wait.
+    ///
+    /// # Errors
+    ///
+    /// Returns the error if it cannot register. The socket is then closed.
+    pub fn attach_nonblocking(&mut self, stream: std::net::TcpStream) -> io::Result<Sock> {
+        self.attach_stream(stream, false)
+    }
+
+    // `attach` and `attach_nonblocking`: the same path, switching the connection to non-blocking if `switch`.
+    fn attach_stream(&mut self, stream: std::net::TcpStream, switch: bool) -> io::Result<Sock> {
+        let sock = self.socks.attach(stream, switch)?;
         self.add_source();
         Ok(sock)
     }

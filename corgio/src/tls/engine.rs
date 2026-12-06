@@ -292,10 +292,32 @@ impl Engine {
             Engine::Openssl(session) => Session::Openssl(session),
         }
     }
+
+    pub(super) fn from_session(session: Session) -> Engine {
+        match session {
+            #[cfg(feature = "rustls")]
+            Session::Rustls(session) => Engine::Rustls(session),
+            #[cfg(feature = "openssl")]
+            Session::Openssl(session) => Engine::Openssl(session),
+        }
+    }
 }
 
 // Wraps a TLS error in an io::Error. Uses the same kind as rustls's `complete_io` (InvalidData).
 #[cfg(feature = "rustls")]
 pub(super) fn tls_error(error: rustls::Error) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, error)
+}
+
+// A session goes to another thread in a message (`TlsStream::from_parts`). These fail to compile if a session of
+// either engine stops being `Send`.
+#[cfg(test)]
+mod tests {
+    const fn send<T: Send>() {}
+
+    const _: () = send::<super::Session>();
+    #[cfg(feature = "rustls")]
+    const _: () = send::<super::rustls::Connection>();
+    #[cfg(feature = "openssl")]
+    const _: () = send::<super::OpensslSession>();
 }

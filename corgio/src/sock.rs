@@ -2,6 +2,10 @@
 
 use crate::slab::Key;
 use std::io;
+#[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd};
+#[cfg(windows)]
+use std::os::windows::io::{AsSocket, BorrowedSocket};
 
 /// The largest user token value (48 bits). A request method panics if given a larger token.
 pub const MAX_TOKEN: u64 = (1 << 48) - 1;
@@ -45,6 +49,37 @@ impl Sock {
 /// Checks that the token is within [`MAX_TOKEN`].
 pub(crate) fn check_token(token: u64) {
     assert!(token <= MAX_TOKEN, "token {token} does not fit in 48 bits");
+}
+
+/// The OS socket of a live [`Sock`], lent for setting socket options. Returned by
+/// [`Context::socket`](crate::Context::socket).
+///
+/// It implements `AsFd` on Unix and `AsSocket` on Windows, so `socket2::SockRef::from(&socket)` and the
+/// standard library's borrowed handles work with it. Use it for socket options only: reading, writing, closing,
+/// or changing the blocking mode through it breaks the runtime's handling of the socket.
+#[derive(Debug)]
+pub struct SocketRef<'a> {
+    stream: &'a mio::net::TcpStream,
+}
+
+impl<'a> SocketRef<'a> {
+    pub(crate) fn new(stream: &'a mio::net::TcpStream) -> SocketRef<'a> {
+        SocketRef { stream }
+    }
+}
+
+#[cfg(unix)]
+impl AsFd for SocketRef<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.stream.as_fd()
+    }
+}
+
+#[cfg(windows)]
+impl AsSocket for SocketRef<'_> {
+    fn as_socket(&self) -> BorrowedSocket<'_> {
+        self.stream.as_socket()
+    }
 }
 
 /// The error of a cancelled request.

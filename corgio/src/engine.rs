@@ -3,7 +3,7 @@
 //! one exception: `Context::adopt`, which only the loop calls, puts an accepted connection in the socket table.
 
 use crate::buf::{Buf, BufferStats, Sizes};
-use crate::sock::Sock;
+use crate::sock::{Sock, SocketRef};
 use std::cell::{Ref, RefMut};
 use std::io;
 use std::net::SocketAddr;
@@ -16,9 +16,9 @@ pub(crate) trait Engine {
     /// result is a dead number and `Done(Err)`.
     fn connect(&mut self, addr: SocketAddr, token: u64) -> (Sock, bool);
 
-    /// Puts a standard library connection in the table and returns its number. Returns the error if it cannot
-    /// switch the connection to non-blocking or cannot put it in.
-    fn attach(&mut self, stream: std::net::TcpStream) -> io::Result<Sock>;
+    /// Puts a standard library connection in the table and returns its number, first switching it to
+    /// non-blocking if `switch`. Returns the error if it cannot switch the connection or cannot put it in.
+    fn attach(&mut self, stream: std::net::TcpStream, switch: bool) -> io::Result<Sock>;
 
     /// Detaches the socket. The second value tells whether its slot was removed from the table.
     fn detach(&mut self, sock: Sock) -> (io::Result<std::net::TcpStream>, bool);
@@ -60,6 +60,9 @@ pub(crate) trait Engine {
 
     /// The local address. `NotFound` for a dead number.
     fn local_addr(&self, sock: Sock) -> io::Result<SocketAddr>;
+
+    /// The OS socket, lent for socket options. `NotFound` for a dead number.
+    fn socket(&self, sock: Sock) -> io::Result<SocketRef<'_>>;
 
     /// The buffer metrics of the whole thread.
     fn buffer_stats(&self) -> BufferStats;

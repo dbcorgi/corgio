@@ -13,6 +13,7 @@ use crate::tls::openssl_engine::OpensslSession;
 use crate::tls::rustls::pki_types::ServerName;
 #[cfg(feature = "rustls")]
 use crate::tls::rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection};
+#[cfg(feature = "rustls")]
 use crate::tls::DEFAULT_BUFFER_LIMIT;
 use crate::{Buf, Context};
 use std::io::{self, ErrorKind};
@@ -100,7 +101,7 @@ enum Sending {
 /// [`Progress::needs_buffers`].
 ///
 /// The ciphertext the session queues for sending has a limit ([`set_buffer_limit`](TlsStream::set_buffer_limit),
-/// initially [`DEFAULT_BUFFER_LIMIT`]). When it is at the limit because the
+/// initially [`DEFAULT_BUFFER_LIMIT`](super::DEFAULT_BUFFER_LIMIT)). When it is at the limit because the
 /// peer does not read, [`write`](TlsStream::write) returns [`WouldBlock`](ErrorKind::WouldBlock).
 ///
 /// # Errors
@@ -217,7 +218,10 @@ impl TlsStream {
             return Err(StartError::new(error, sock));
         }
         match ServerConnection::new(config) {
-            Ok(session) => TlsStream::new(sock, Engine::Rustls(session.into()), prefix, token),
+            Ok(mut session) => {
+                session.set_buffer_limit(Some(DEFAULT_BUFFER_LIMIT));
+                TlsStream::new(sock, Engine::Rustls(session.into()), prefix, token)
+            }
             Err(error) => Err(StartError::new(tls_error(error), sock)),
         }
     }
@@ -242,7 +246,10 @@ impl TlsStream {
         token: u64,
     ) -> Result<TlsStream, StartError> {
         match ClientConnection::new(config, name) {
-            Ok(session) => TlsStream::new(sock, Engine::Rustls(session.into()), prefix, token),
+            Ok(mut session) => {
+                session.set_buffer_limit(Some(DEFAULT_BUFFER_LIMIT));
+                TlsStream::new(sock, Engine::Rustls(session.into()), prefix, token)
+            }
             Err(error) => Err(StartError::new(tls_error(error), sock)),
         }
     }
@@ -304,13 +311,74 @@ impl TlsStream {
         }
     }
 
+    /// Makes a stream from the parts [`into_parts`](TlsStream::into_parts) split a stream into, to carry a
+    /// connection to another thread. This call puts no requests on the socket. After it, call
+    /// [`start`](TlsStream::start).
+    ///
+    /// The steps, on the thread that has the stream:
+    ///
+    /// 1. Drain the ciphertext the stream holds: [`read`](TlsStream::read) until
+    ///    [`WouldBlock`](ErrorKind::WouldBlock), then [`resume`](TlsStream::resume), and repeat while `resume`
+    ///    reports [`Progress::readable`]. Keep the plaintext read here with the connection's own data.
+    /// 2. Cancel the receive the stream armed with [`cancel_recv`](Context::cancel_recv) (with a token other than
+    ///    the stream token), keep passing the completions with the stream token on as usual, and wait for the
+    ///    cancel's `Done` and for any send in progress to end with its `Sent`.
+    /// 3. If [`in_flight`](TlsStream::in_flight) is not 0 or
+    ///    [`buffered_plaintext`](TlsStream::buffered_plaintext) is above 0, go back to step 1: a receive that
+    ///    completed before the cancellation brought data, and the stream armed the next one.
+    /// 4. Split it with [`into_parts`](TlsStream::into_parts), take the socket out with
+    ///    [`detach`](Context::detach), and send the `TcpStream` and the [`Session`] to the other thread in a
+    ///    message.
+    ///
+    /// While the peer keeps sending, steps 1 to 3 repeat, so move a stream when its peer is quiet.
+    ///
+    /// After these steps `into_parts` returns no held `Buf`. If it does, the stream was split while it held
+    /// ciphertext that the session had no room for: those bytes cannot go into a session again, so the stream
+    /// cannot continue on another thread; release the `Buf` and close the socket.
+    ///
+    /// On the other thread, attach the `TcpStream` with
+    /// [`attach_nonblocking`](Context::attach_nonblocking) and pass its number as `sock` with the session.
+    /// `token` is the new stream token.
+    ///
+    /// The session keeps everything it had: plaintext not yet read, ciphertext not yet sent, plaintext the
+    /// OpenSSL engine holds back during a renegotiation, the peer's `close_notify` if it came, and the buffer limit.
+    /// `start` arms the receive and sends the ciphertext the session holds. When the handshake finished before
+    /// the move, `start` does not report [`Progress::established_now`]; it reports [`Progress::readable`] when
+    /// the session holds plaintext or the peer's `close_notify`.
+    ///
+    /// Pass a session from a stream on which [`close_write`](TlsStream::close_write) was not called. The new
+    /// stream knows only the session. What the old stream recorded outside it is not carried over: a receive
+    /// error it was holding to report late (such as the cancellation of step 2) is dropped, and the new stream
+    /// receives again. Its sending side counts as open too, but a session that sent `close_notify` cannot send
+    /// again: a rustls session takes plaintext and its send fails, because the socket's sending side was shut
+    /// down, and an OpenSSL session refuses it with an error wrapped in [`InvalidData`](ErrorKind::InvalidData).
+    ///
+    /// The end of the TCP stream and a TLS error are recorded in the session and stay there. A rustls session
+    /// that saw the TCP stream end is accepted, and its `read` returns [`UnexpectedEof`](ErrorKind::UnexpectedEof)
+    /// after the plaintext it holds; an OpenSSL session that saw it makes `from_parts` fail (see below). Either
+    /// way the handler closes the socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`StartError`] holding `sock` in the cases below. The session is dropped, together with the
+    /// plaintext it held; the handler closes the socket.
+    ///
+    /// - The session failed with a TLS error before the move: that error again, wrapped in
+    ///   [`InvalidData`](ErrorKind::InvalidData).
+    /// - An OpenSSL session whose stream saw the TCP stream end without `close_notify`: OpenSSL's error,
+    ///   wrapped in [`InvalidData`](ErrorKind::InvalidData).
+    pub fn from_parts(sock: Sock, session: Session, token: u64) -> Result<TlsStream, StartError> {
+        TlsStream::new(sock, Engine::from_session(session), &[], token)
+    }
+
+    // Builds the stream on `session` and feeds `prefix` to it. The session's buffer limit is left as it is: a new
+    // session comes with `DEFAULT_BUFFER_LIMIT`, and one from `from_parts` keeps its own.
     fn new(
         sock: Sock,
-        mut session: Engine,
+        session: Engine,
         prefix: &[u8],
         token: u64,
     ) -> Result<TlsStream, StartError> {
-        session.set_buffer_limit(DEFAULT_BUFFER_LIMIT);
         let mut stream = TlsStream {
             sock,
             session,
@@ -608,9 +676,10 @@ impl TlsStream {
     }
 
     /// Sets the limit, in bytes, on how much ciphertext to send the session queues. Initially
-    /// [`DEFAULT_BUFFER_LIMIT`]. rustls counts the limit in plaintext bytes, the OpenSSL engine in ciphertext
-    /// bytes. Both take whole `write` calls up to the limit, so the queue can pass it by about one call's worth
-    /// of record overhead, and handshake messages and alerts are queued regardless of the limit.
+    /// [`DEFAULT_BUFFER_LIMIT`](super::DEFAULT_BUFFER_LIMIT). rustls counts the limit in plaintext bytes, the
+    /// OpenSSL engine in ciphertext bytes. Both take whole `write` calls up to the limit, so the queue can pass it
+    /// by about one call's worth of record overhead, and handshake messages and alerts are queued regardless of
+    /// the limit.
     ///
     /// # Panics
     ///
@@ -635,6 +704,11 @@ impl TlsStream {
     /// Splits the stream into the socket number, the session, and the held ciphertext `Buf`. The handler returns
     /// the held `Buf` ("Shutting down" in [`TlsStream`]). If a receive is pending, its completion may carry a
     /// buffer, so call this when [`in_flight`](TlsStream::in_flight) is 0.
+    ///
+    /// [`from_parts`](TlsStream::from_parts) makes a stream again from the socket and the session, on this
+    /// thread or another. It takes no held ciphertext: before splitting a stream to continue it, drain it with
+    /// [`read`](TlsStream::read) and [`resume`](TlsStream::resume) and cancel its receive, as `from_parts`
+    /// describes, so that this returns no held `Buf`.
     ///
     /// # Panics
     ///

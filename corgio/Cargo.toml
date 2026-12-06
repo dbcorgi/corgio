@@ -67,8 +67,10 @@ features = ["seed", "camellia", "idea", "weak-crypto", "legacy", "ssl3"]
 # compiler).
 rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
 # The tls tests shrink socket buffers to create cases where writes block, and tests/runtime/recv.rs and
-# tests/tls/ending.rs set linger to 0 to cause a peer reset.
-socket2 = "0.6"
+# tests/tls/ending.rs set linger to 0 to cause a peer reset. tests/runtime/runtime.rs and the doc example of
+# Context::socket set TCP keepalive through it, and tests/runtime/runtime.rs reads the blocking mode with it
+# (`nonblocking`, which needs the `all` feature).
+socket2 = { version = "0.6", features = ["all"] }
 # tests/tls/legacy.rs takes the raw SSL pointer (`ForeignTypeRef::as_ptr`) to ask a server to renegotiate, which
 # the openssl crate has no safe call for. The same version openssl uses, so it is not a new crate.
 foreign-types = "0.3"

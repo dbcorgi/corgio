@@ -26,7 +26,8 @@
 //! - Each thread uses its own `Poll` alone and runs one event loop. Threads do not share them.
 //! - A connection is handled to the end on the thread that first took it. The runtime never moves a
 //!   connection to another thread (work stealing). To move one, user code detaches it with
-//!   [`Context::detach`], passes it over in a message, and attaches it with [`Context::attach`].
+//!   [`Context::detach`], passes it over in a message, and attaches it with [`Context::attach_nonblocking`]
+//!   (or [`Context::attach`] for a stream that may be blocking).
 //! - The handler puts requests (receive, send, close, and so on) into [`Context`], and the runtime carries them
 //!   out and passes the results to [`Handler::completed`]. The runtime owns the sockets, and the handler holds
 //!   only their numbers ([`Sock`]: a slot number and a generation). The number of a closed socket dies, and even
@@ -177,7 +178,7 @@ pub use builder::{Balance, Builder, Numa, Placement};
 pub use handle::{Handle, SendError};
 pub use handler::{Completion, Context, Handler};
 pub use runtime::Runtime;
-pub use sock::{Sock, MAX_SEND_BUFS, MAX_TOKEN};
+pub use sock::{Sock, SocketRef, MAX_SEND_BUFS, MAX_TOKEN};
 pub use timers::TimerId;
 
 // Compiles and runs the README examples as doctests so they do not drift from the code.

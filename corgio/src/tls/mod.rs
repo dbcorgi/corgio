@@ -279,7 +279,8 @@ pub use error::StartError;
 pub use openssl_engine::OpensslSession;
 pub use stream::{Progress, TlsStream};
 
-/// The buffer limit set when a [`TlsStream`] is created (64 KiB). Change it with [`TlsStream::set_buffer_limit`].
+/// The buffer limit a new TLS session starts with (64 KiB). Change it with [`TlsStream::set_buffer_limit`]. A
+/// stream made with [`TlsStream::from_parts`] keeps the limit its session had.
 pub const DEFAULT_BUFFER_LIMIT: usize = 64 * 1024;
 
 /// The `rustls` that `corgio` uses. Config and session types must come from this version.

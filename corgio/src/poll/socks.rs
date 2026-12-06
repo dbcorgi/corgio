@@ -47,7 +47,7 @@ use crate::handler::Completion;
 use crate::poll::pool::Pool;
 use crate::poll::run::COMPLETION_BATCH;
 use crate::slab::Slab;
-use crate::sock::{canceled, not_found, Sock, MAX_SEND_BUFS};
+use crate::sock::{canceled, not_found, Sock, SocketRef, MAX_SEND_BUFS};
 use mio::event::Event;
 use mio::net::TcpStream;
 use mio::{Interest, Registry};
@@ -659,8 +659,10 @@ impl Engine for Socks {
         }
     }
 
-    fn attach(&mut self, stream: std::net::TcpStream) -> io::Result<Sock> {
-        stream.set_nonblocking(true)?;
+    fn attach(&mut self, stream: std::net::TcpStream, switch: bool) -> io::Result<Sock> {
+        if switch {
+            stream.set_nonblocking(true)?;
+        }
         self.insert(TcpStream::from_std(stream), true, None)
     }
 
@@ -788,6 +790,11 @@ impl Engine for Socks {
     fn local_addr(&self, sock: Sock) -> io::Result<SocketAddr> {
         let entry = self.table.get(sock.key()).ok_or_else(not_found)?;
         entry.stream.local_addr()
+    }
+
+    fn socket(&self, sock: Sock) -> io::Result<SocketRef<'_>> {
+        let entry = self.table.get(sock.key()).ok_or_else(not_found)?;
+        Ok(SocketRef::new(&entry.stream))
     }
 
     fn buffer_stats(&self) -> BufferStats {
