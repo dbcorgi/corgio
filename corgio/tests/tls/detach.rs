@@ -18,7 +18,8 @@ use socket2::SockRef;
 use std::io::{self, ErrorKind, Read, Write};
 use std::mem::MaybeUninit;
 use std::net::{Shutdown, SocketAddr};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -198,11 +199,9 @@ fn quiet_server(
 }
 
 /// Dials the quiet server with `engine`, waits until it said `ready`, and then until the client-side stream has
-/// received and been passed the records the server sent after the handshake: nothing is in flight but the
-/// receive, its socket holds nothing unread (a message callback runs after the completions of earlier rounds
-/// were delivered), and a rustls session counts both tickets the server sends by default. An OpenSSL session
-/// does not count them, so with it the empty socket is the only sign, and a ticket the loopback has not handed
-/// to the socket yet can still come after.
+/// received and been passed both tickets the server sends by default, counted by the session (rustls) or by the
+/// client context's new-session callback (OpenSSL), and nothing is in flight but the receive. The server sends
+/// nothing else, so the stream is idle then.
 fn dial_until_tickets(
     server: &Server,
     pki: &Pki,
@@ -210,22 +209,24 @@ fn dial_until_tickets(
     addr: SocketAddr,
     readied: &mpsc::Receiver<()>,
 ) -> u64 {
-    let config = pki.connect(engine, TLS13);
+    let counted = Arc::new(AtomicUsize::new(0));
+    let config = pki.connect_counting_tickets(engine, TLS13, &counted);
     let id = server.call(move |host, cx| host.dial(cx, addr, config, NAME, Policy::COLLECT));
     readied.recv_timeout(TIMEOUT).unwrap();
     let deadline = Instant::now() + TIMEOUT;
     loop {
-        let idle = server.call(move |host, cx| {
+        let counted = Arc::clone(&counted);
+        let idle = server.call(move |host, _cx| {
             let conn = host.conn(id);
             let Some(tls) = conn.tls.as_ref() else {
                 return false;
             };
             let tickets = match tls.connection().rustls() {
-                Some(Connection::Client(client)) => client.tls13_tickets_received() == 2,
+                Some(Connection::Client(client)) => client.tls13_tickets_received() as usize,
                 Some(Connection::Server(_)) => unreachable!("the stream is the client side"),
-                None => true,
+                None => counted.load(Relaxed),
             };
-            conn.established && tickets && tls.in_flight() == 1 && socket_empty(cx, conn.sock)
+            conn.established && tickets == 2 && tls.in_flight() == 1
         });
         if idle {
             return id;

@@ -8,7 +8,10 @@
 #[cfg(feature = "openssl")]
 use corgio::tls::openssl::{
     pkey::PKey,
-    ssl::{self as openssl_ssl, Ssl, SslContext, SslMethod, SslVerifyMode, SslVersion},
+    ssl::{
+        self as openssl_ssl, Ssl, SslContext, SslContextBuilder, SslMethod, SslSessionCacheMode,
+        SslVerifyMode, SslVersion,
+    },
     x509::X509,
 };
 use corgio::tls::rustls::pki_types::{
@@ -181,6 +184,12 @@ pub fn openssl_server_context(
 /// An OpenSSL client context that trusts only `ca` (DER), allows only `versions`, and offers `alpn`.
 #[cfg(feature = "openssl")]
 pub fn openssl_client_context(ca: &[u8], versions: Versions, alpn: &[&[u8]]) -> SslContext {
+    openssl_client_builder(ca, versions, alpn).build()
+}
+
+// The builder of `openssl_client_context`.
+#[cfg(feature = "openssl")]
+fn openssl_client_builder(ca: &[u8], versions: Versions, alpn: &[&[u8]]) -> SslContextBuilder {
     let mut builder = SslContext::builder(SslMethod::tls_client()).unwrap();
     let version = Some(openssl_version(versions[0].version));
     builder.set_min_proto_version(version).unwrap();
@@ -194,7 +203,7 @@ pub fn openssl_client_context(ca: &[u8], versions: Versions, alpn: &[&[u8]]) -> 
     if !wire.is_empty() {
         builder.set_alpn_protos(&wire).unwrap();
     }
-    builder.build()
+    builder
 }
 
 // ALPN protocol names in wire format (each prefixed with its length).
@@ -283,6 +292,33 @@ impl Pki {
             Engine::Rustls => Connect::Rustls(self.client_config(versions)),
             #[cfg(feature = "openssl")]
             Engine::Openssl => Connect::Openssl(openssl_client_context(&self.ca, versions, &[])),
+        }
+    }
+
+    /// The same as [`connect`](Pki::connect), except that an OpenSSL client counts in `tickets` each session
+    /// ticket it receives (its new-session callback, with the client session cache on). A rustls client counts
+    /// them itself (`tls13_tickets_received`), so `tickets` is not used for it.
+    pub fn connect_counting_tickets(
+        &self,
+        engine: Engine,
+        versions: Versions,
+        tickets: &Arc<AtomicUsize>,
+    ) -> Connect {
+        match engine {
+            Engine::Rustls => {
+                let _ = tickets;
+                Connect::Rustls(self.client_config(versions))
+            }
+            #[cfg(feature = "openssl")]
+            Engine::Openssl => {
+                let mut builder = openssl_client_builder(&self.ca, versions, &[]);
+                builder.set_session_cache_mode(SslSessionCacheMode::CLIENT);
+                let tickets = Arc::clone(tickets);
+                builder.set_new_session_callback(move |_ssl, _session| {
+                    tickets.fetch_add(1, Relaxed);
+                });
+                Connect::Openssl(builder.build())
+            }
         }
     }
 }
