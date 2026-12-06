@@ -271,6 +271,17 @@ pub fn is_canceled(error: &io::Error) -> bool {
     error.raw_os_error() == Some(code)
 }
 
+/// Whether the error is a lack of socket buffer memory (`ENOBUFS`, `WSAENOBUFS` on Windows). macOS fails a send
+/// with it while the system's socket buffer memory (mbufs) runs short (send(2)); such a send may already have
+/// handed part of its bytes to TCP without counting them (xnu `sosend`, `sendit`, `fp_writev`).
+pub fn is_no_buffers(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    let code = libc::ENOBUFS;
+    #[cfg(windows)]
+    let code = windows_sys::Win32::Networking::WinSock::WSAENOBUFS;
+    error.raw_os_error() == Some(code)
+}
+
 /// Checks that it is the expected completion.
 pub fn expect_done(seen: Seen, token: u64) -> io::Result<()> {
     match seen {

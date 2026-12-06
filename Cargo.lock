@@ -135,6 +135,7 @@ dependencies = [
  "corgio",
  "libc",
  "rcgen",
+ "socket2",
 ]
 
 [[package]]

@@ -47,7 +47,7 @@ use crate::handler::Completion;
 use crate::poll::pool::Pool;
 use crate::poll::run::COMPLETION_BATCH;
 use crate::slab::Slab;
-use crate::sock::{canceled, not_found, Sock, SocketRef, MAX_SEND_BUFS};
+use crate::sock::{canceled, is_no_buffers, not_found, Sock, SocketRef, MAX_SEND_BUFS};
 use mio::event::Event;
 use mio::net::TcpStream;
 use mio::{Interest, Registry};
@@ -393,13 +393,31 @@ impl Socks {
 
     // Writes the pending send until it blocks: with `write_vectored` while more than one part is left, and with
     // `write` when one is left. If even one byte was written or an error occurred, queues the result, with the
-    // parts moved into it.
+    // parts moved into it. An error after bytes were written reports those bytes, except a lack of the OS's buffer
+    // memory: a write failing with it may have handed bytes to TCP without counting them (`Context::send`), so
+    // no count would be right and the error is reported.
     fn write(&mut self, sock: Sock) {
         let entry = self.table.get_mut(sock.key()).expect("live socket");
         let send = &mut entry.send;
         let result = loop {
             let wrote = match &send.parts[send.at..] {
                 [] => break Some(Ok(())),
+                // A write a test changes (`run::WRITE_FAULTS`): `Some(n)` writes only the first `n` bytes left in
+                // the current part, `None` fails with the OS's lack of buffer memory without writing.
+                #[cfg(test)]
+                [part, ..]
+                    if super::run::WRITE_FAULTS.with(|faults| !faults.borrow().is_empty()) =>
+                {
+                    match super::run::WRITE_FAULTS
+                        .with(|faults| faults.borrow_mut().pop_front().unwrap())
+                    {
+                        Some(n) => {
+                            let storage = self.pool.whole(part.bid);
+                            (&entry.stream).write(&storage[part.start as usize..][..n])
+                        }
+                        None => Err(crate::sock::no_buffers()),
+                    }
+                }
                 [part] => {
                     let storage = self.pool.whole(part.bid);
                     (&entry.stream).write(&storage[part.start as usize..part.end as usize])
@@ -437,7 +455,7 @@ impl Socks {
             // Blocked, but if something was written before, reports that much. Otherwise waits for a write event.
             None if written == 0 => return,
             None | Some(Ok(())) => Ok(written),
-            Some(Err(_)) if written > 0 => Ok(written),
+            Some(Err(error)) if written > 0 && !is_no_buffers(&error) => Ok(written),
             Some(Err(error)) => Err(error),
         };
         send.finished = true;

@@ -25,6 +25,9 @@ pub enum Completion {
     /// counted across the send's buffers in order, which can be less than their used ranges together; the
     /// handler sends the rest ([`Context::send_vectored`] shows how to find it). Once this completion arrives,
     /// the send's buffers can be returned or sent again.
+    /// `Err` with the OS's lack of buffer memory (`ENOBUFS` on Linux and macOS, `WSAENOBUFS` on Windows) comes
+    /// even after part of the send was written: the connection's byte stream is then unknown and the handler
+    /// closes it ([`Context::send`]).
     Sent(io::Result<usize>),
     /// The result of the other requests ([`Context::connect`], [`Context::cancel_recv`],
     /// [`Context::shutdown_write`], [`Context::close`]).
@@ -298,6 +301,10 @@ impl<M> Context<'_, M> {
     /// starts `n` bytes into the buffer, [`Buf::advance`]). Until that completion arrives the buffer is "sending"
     /// and cannot be returned. If the socket has room to write, it writes on the spot; otherwise it writes when
     /// room opens up. For a dead number it is `Sent(Err(NotFound))` and the buffer does not become sending.
+    /// On Linux, macOS and Windows, a write the OS refuses for lack of buffer memory (`ENOBUFS`, `WSAENOBUFS`)
+    /// ends the send with that error, also when earlier writes of the send succeeded, and is not retried: on
+    /// macOS such a write may already have handed part of the bytes to TCP without counting them (xnu `sosend`,
+    /// `sendit`, `fp_writev`), so the connection's byte stream is unknown and the handler closes it.
     /// [`send_vectored`](Context::send_vectored) is the same request with several buffers.
     ///
     /// # Panics
@@ -314,7 +321,8 @@ impl<M> Context<'_, M> {
     /// It is [`send`](Context::send) with several buffers: the socket has one send in progress, every buffer in
     /// `bufs` is "sending" until the request's one [`Completion::Sent`] arrives, it writes on the spot if the
     /// socket has room and otherwise when room opens up, and for a dead number it is `Sent(Err(NotFound))` and no
-    /// buffer becomes sending. Buffers whose used range is empty are skipped.
+    /// buffer becomes sending. Buffers whose used range is empty are skipped. A lack of the OS's buffer memory
+    /// ends it with that error as for `send`, and the handler closes the socket.
     ///
     /// `Sent(Ok(n))` counts the bytes written across the buffers in order, and `n` can be less than their total.
     /// What is left is the tail of the buffer the count ends in, then the buffers after it. This finds it, returns

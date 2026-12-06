@@ -11,6 +11,10 @@
 //! `-buffer-size` and `-buffer-memory` are the settings of the same name on `corgio::Builder` (the size of one
 //! buffer, and the buffer memory per thread). If not given, the runtime's defaults apply.
 //!
+//! With the environment variable `REDIS_RELAY_TRACE` set, each connection ended by an error (a failed connect,
+//! receive, send, or write shutdown) prints one line to stderr: the connection, the side, and the error with its
+//! kind and OS code.
+//!
 //! A connection consists of two sockets (the client side and the target side) and two directions. The direction
 //! of side `s` receives from `socks[s]` and sends to `socks[1 - s]`. Once connected to the target, continuous
 //! receives are armed on both sockets, and each received buffer is sent unchanged to the other side. Each socket
@@ -203,6 +207,8 @@ struct Relay {
     connect_timeout: Duration,
     idle_timeout: Option<Duration>,
     stats: bool,
+    // Print why a connection ends with an error (`REDIS_RELAY_TRACE`).
+    trace: bool,
 }
 
 // The live connection a slot and generation point to.
@@ -446,6 +452,7 @@ impl Relay {
                 Ok(()) => connected = true,
                 Err(e) => {
                     eprintln!("connect {}: {e}", conn.target);
+                    trace(self.trace, slot, s, "connect", &e);
                     conn.broken = true;
                 }
             },
@@ -483,7 +490,10 @@ impl Relay {
                             Relay::recv(cx, conn, slot, generation, s);
                         }
                     }
-                    Err(_) => conn.broken = true,
+                    Err(e) => {
+                        trace(self.trace, slot, s, "recv", &e);
+                        conn.broken = true;
+                    }
                 }
             }
             (SEND, Completion::Sent(result)) => {
@@ -513,7 +523,8 @@ impl Relay {
                             Relay::finish(cx, conn, (slot, generation), s, starved);
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
+                        trace(self.trace, slot, s, "send", &e);
                         cx.release(buf);
                         conn.broken = true;
                     }
@@ -522,8 +533,11 @@ impl Relay {
             (OTHER, Completion::Done(result)) => {
                 // If the write shutdown failed, ends the connection. There is nothing to check in the results of
                 // receive cancels and closes.
-                if result.is_err() && !conn.closing && conn.dirs[s].done {
-                    conn.broken = true;
+                if let Err(e) = result {
+                    if !conn.closing && conn.dirs[s].done {
+                        trace(self.trace, slot, s, "shutdown_write", &e);
+                        conn.broken = true;
+                    }
                 }
             }
             (_, completion) => unreachable!("unexpected completion {completion:?}"),
@@ -1204,6 +1218,7 @@ fn relay(
     connect_timeout: Duration,
     idle_timeout: Option<Duration>,
     stats: bool,
+    trace: bool,
 ) -> Relay {
     Relay {
         targets: Arc::clone(targets),
@@ -1215,6 +1230,18 @@ fn relay(
         connect_timeout,
         idle_timeout,
         stats,
+        trace,
+    }
+}
+
+// Prints why connection `slot` ends with an error on side `s`, if `on`.
+fn trace(on: bool, slot: usize, s: usize, what: &str, e: &io::Error) {
+    if on {
+        let (kind, code) = (e.kind(), e.raw_os_error());
+        eprintln!(
+            "redis_relay trace: conn {slot} {} {what}: {kind:?} os {code:?}: {e}",
+            SIDES[s]
+        );
     }
 }
 
@@ -1256,6 +1283,7 @@ fn main() -> io::Result<()> {
         let (targets, counters) = (Arc::clone(&targets), Arc::clone(&counters));
         let (connect_timeout, idle_timeout, stats) =
             (args.connect_timeout, args.idle_timeout, args.stats);
+        let trace = std::env::var_os("REDIS_RELAY_TRACE").is_some();
         builder.start(move |cx| {
             if stats {
                 cx.set_timer_after(STATS_PERIOD, STATS_TIMER);
@@ -1267,6 +1295,7 @@ fn main() -> io::Result<()> {
                 connect_timeout,
                 idle_timeout,
                 stats,
+                trace,
             )
         })?
     };
@@ -1324,14 +1353,16 @@ mod tests {
             .iter()
             .map(|&addr| Target { addr, tls: None })
             .collect();
-        start_targets(targets, None, threads)
+        start_targets(targets, None, threads, false)
     }
 
-    // Starts with the target and the client-side TLS config. The same as what main builds, with `-stats` off.
+    // Starts with the target and the client-side TLS config. The same as what main builds, with `-stats` off and
+    // `REDIS_RELAY_TRACE` as `trace`.
     fn start_targets(
         targets: Vec<Target>,
         client_tls: Option<Arc<ServerConfig>>,
         threads: usize,
+        trace: bool,
     ) -> corgio::Runtime<()> {
         let targets: Arc<[Target]> = targets.into();
         let counters: Arc<[Counters]> =
@@ -1341,7 +1372,17 @@ mod tests {
             builder = builder.listen("127.0.0.1:0".parse().unwrap());
         }
         builder
-            .start(move |_cx| relay(&targets, &client_tls, &counters, TIMEOUT, None, false))
+            .start(move |_cx| {
+                relay(
+                    &targets,
+                    &client_tls,
+                    &counters,
+                    TIMEOUT,
+                    None,
+                    false,
+                    trace,
+                )
+            })
             .unwrap()
     }
 
@@ -1620,7 +1661,7 @@ mod tests {
         let target = Target { addr, tls };
         let accepting =
             client_tls.then(|| server_config(&path(&pem.cert), &path(&pem.key)).unwrap());
-        let runtime = start_targets(vec![target], accepting, 2);
+        let runtime = start_targets(vec![target], accepting, 2, false);
         let (seen, seen_by_backend) = mpsc::channel();
         let backend_config = backend_tls.then(|| pem.backend_config());
         let backend =
@@ -1687,13 +1728,15 @@ mod tests {
         tls_round_trip(false, true);
     }
 
-    // A target that sends back what it receives unchanged. One thread per connection.
+    // A target that sends back what it receives unchanged. One thread per connection. Its connections have the
+    // stress test's fixed buffers (`bound_buffers`).
     fn echo_backend() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(conn) = conn else { return };
+                bound_buffers(&conn);
                 thread::spawn(move || {
                     let (mut reader, mut writer) = (&conn, &conn);
                     let _ = io::copy(&mut reader, &mut writer);
@@ -1729,6 +1772,17 @@ mod tests {
     // That test's connection count and the number of bytes passed per connection.
     const STRESS_CONNS: usize = 100;
     const STRESS_LEN: usize = 8 * 1024 * 1024;
+    // The send and receive buffer size of the stress test's peer sockets. macOS grows the buffers of a busy
+    // loopback connection by itself, up to several MiB each, and 100 such connections can exhaust the socket
+    // buffer memory of a small machine. Sends then fail with ENOBUFS, after which a connection's byte stream is
+    // unknown and the relay closes it (`Context::send`). Fixed buffers bound what each connection holds.
+    const STRESS_SOCKET_BUFFER: usize = 64 * 1024;
+
+    fn bound_buffers(stream: &std::net::TcpStream) {
+        let socket = socket2::SockRef::from(stream);
+        socket.set_send_buffer_size(STRESS_SOCKET_BUFFER).unwrap();
+        socket.set_recv_buffer_size(STRESS_SOCKET_BUFFER).unwrap();
+    }
 
     // When one thread handles many busy connections, the completions to deliver in a round exceed 256 (one
     // connection produces up to two receives and two sends, four completions, per round). Undelivered completions
@@ -1752,20 +1806,35 @@ mod tests {
             .spawn()
             .unwrap();
         let mut lines = BufReader::new(peer.stdout.take().unwrap()).lines();
-        // The value of a `<head> <value>` line the child reports. Other lines libtest prints are skipped.
+        // The value of a `<head> <value>` line the child reports. The child's `FAILURE` lines are kept for the
+        // assertion message; other lines libtest prints are skipped.
+        let mut failures = Vec::new();
         let mut value = |head: &str| loop {
             let line = lines.next().expect("the peer ended early").unwrap();
             if let Some(value) = line.strip_prefix(head) {
                 return value.trim().to_string();
             }
+            if line.starts_with("FAILURE") {
+                failures.push(line);
+            }
         };
         let backend: SocketAddr = value("BACKEND").parse().unwrap();
-        let runtime = start_on(backend, 1);
+        // The relay runs in this process; its trace lines go to stderr.
+        let target = Target {
+            addr: backend,
+            tls: None,
+        };
+        let runtime = start_targets(vec![target], None, 1, true);
         let mut stdin = peer.stdin.take().unwrap();
         writeln!(stdin, "{}", runtime.local_addrs()[0]).unwrap();
         let result = value("RESULT");
         peer.wait().unwrap();
-        assert_eq!(result, format!("0 of {STRESS_CONNS} failed"));
+        assert_eq!(
+            result,
+            format!("0 of {STRESS_CONNS} failed"),
+            "{}",
+            failures.join("\n")
+        );
         runtime.stop();
         runtime.join().unwrap();
     }
@@ -1786,7 +1855,11 @@ mod tests {
         // Starts sending together after all connections are established. They are established one at a time, so
         // macOS's listen queue (128) is not exceeded.
         let streams: Vec<_> = (0..STRESS_CONNS)
-            .map(|_| std::net::TcpStream::connect_timeout(&relay, TIMEOUT).unwrap())
+            .map(|_| {
+                let stream = std::net::TcpStream::connect_timeout(&relay, TIMEOUT).unwrap();
+                bound_buffers(&stream);
+                stream
+            })
             .collect();
         let clients: Vec<_> = streams
             .into_iter()
@@ -1797,7 +1870,7 @@ mod tests {
             .into_iter()
             .filter_map(|client| client.join().unwrap().err())
             .collect();
-        for failure in failures.iter().take(5) {
+        for failure in &failures {
             println!("FAILURE {failure}");
         }
         println!("RESULT {} of {STRESS_CONNS} failed", failures.len());

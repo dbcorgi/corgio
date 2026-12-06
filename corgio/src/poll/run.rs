@@ -43,6 +43,9 @@ thread_local! {
     /// check that several buffers are filled after a full read.
     pub(crate) static READS: std::cell::RefCell<Vec<(usize, usize)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// Changes to the next writes on this thread, in order (`Socks::write`).
+    pub(crate) static WRITE_FAULTS: std::cell::RefCell<std::collections::VecDeque<Option<usize>>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
 }
 
 // The token of a listening socket. Its slot part is u32::MAX, so it does not overlap socket numbers (`Sock`), and
@@ -356,7 +359,7 @@ mod tests {
     use crate::engine::BufferStore;
     use crate::{Balance, Builder, Runtime, TimerId};
     use crate::{Buf, Completion, Context, Handler, Sock};
-    use std::io::Write;
+    use std::io::{self, Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::atomic::Ordering::Relaxed;
     use std::sync::mpsc::{self, Receiver, Sender};
@@ -379,6 +382,8 @@ mod tests {
         held: Vec<Buf>,
         // Accepted connections.
         socks: Vec<Sock>,
+        // The results of the sends, in the order they arrived.
+        sent: Vec<io::Result<usize>>,
     }
 
     impl Handler for Probe {
@@ -390,9 +395,13 @@ mod tests {
         }
 
         fn completed(&mut self, cx: &mut Context<'_, Job>, _token: u64, completion: Completion) {
-            if let Completion::Recv(Ok(Some(buf)), _) = completion {
-                self.seen.send(cx.bytes(&buf).to_vec()).unwrap();
-                cx.release(buf);
+            match completion {
+                Completion::Recv(Ok(Some(buf)), _) => {
+                    self.seen.send(cx.bytes(&buf).to_vec()).unwrap();
+                    cx.release(buf);
+                }
+                Completion::Sent(result) => self.sent.push(result),
+                _ => {}
             }
         }
 
@@ -408,6 +417,7 @@ mod tests {
                 seen: seen.clone(),
                 held: Vec::new(),
                 socks: Vec::new(),
+                sent: Vec::new(),
             })
             .unwrap();
         (runtime, seen_rx)
@@ -477,6 +487,56 @@ mod tests {
     fn wakeups(runtime: &Runtime<Job>) -> usize {
         thread::sleep(Duration::from_millis(50));
         call(runtime, 0, |_probe, _cx| POLL_WAKEUPS.get())
+    }
+
+    /// Defect caught: a send whose write fails for lack of the OS's buffer memory after earlier writes of the same
+    /// send succeeded reports the bytes counted so far, as other errors do. Such a write may have handed bytes on
+    /// without counting them, so the handler would send the rest from a short count and repeat bytes. The send
+    /// must end with the error. The first write here takes 5 bytes, the next fails with that error.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn a_lack_of_os_buffer_memory_after_a_partial_write_ends_the_send_with_the_error() {
+        let (runtime, _seen) = start(
+            Builder::new()
+                .threads(1)
+                .listen("127.0.0.1:0".parse().unwrap()),
+        );
+        let mut client = TcpStream::connect(runtime.local_addrs()[0]).unwrap();
+        client.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let sock = loop {
+            if let Some(sock) = call(&runtime, 0, |probe, _cx| probe.socks.first().copied()) {
+                break sock;
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        call(&runtime, 0, move |probe, cx| {
+            super::WRITE_FAULTS.with(|faults| faults.borrow_mut().extend([Some(5), None]));
+            let mut buf = cx.alloc().expect("a free buffer");
+            cx.spare(&mut buf)[..11].copy_from_slice(b"hello world");
+            buf.fill(11);
+            cx.send(sock, &buf, 1);
+            probe.held.push(buf);
+        });
+        let sent = loop {
+            let sent = call(&runtime, 0, |probe, cx| {
+                let sent = probe.sent.pop()?;
+                for buf in probe.held.drain(..) {
+                    cx.release(buf);
+                }
+                Some(sent)
+            });
+            if let Some(sent) = sent {
+                break sent;
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        let error = sent.expect_err("the send ends with the error");
+        assert!(crate::sock::is_no_buffers(&error), "{error}");
+        let mut got = [0; 5];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"hello");
+        runtime.stop();
+        runtime.join().unwrap();
     }
 
     // An idle connection with a receive armed does not wake the thread. On Windows `mio` re-enables every

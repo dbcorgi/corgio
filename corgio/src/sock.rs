@@ -88,9 +88,14 @@ pub(crate) fn canceled() -> io::Error {
 }
 
 /// The error of TLS work that found no free buffer.
-#[cfg(any(feature = "rustls", feature = "openssl"))]
+#[cfg(any(feature = "rustls", feature = "openssl", test))]
 pub(crate) fn no_buffers() -> io::Error {
     errno::error(errno::NO_BUFFERS, "no free buffer")
+}
+
+/// Whether the error is the OS's lack of buffer memory (`ENOBUFS`, `WSAENOBUFS` on Windows).
+pub(crate) fn is_no_buffers(error: &io::Error) -> bool {
+    matches!(errno::NO_BUFFERS, Some(code) if error.raw_os_error() == Some(code))
 }
 
 /// The error of a request made with a dead [`Sock`].
@@ -105,28 +110,25 @@ mod errno {
 
     #[cfg(target_os = "linux")]
     pub(super) const CANCELED: Option<i32> = Some(125);
-    #[cfg(all(any(feature = "rustls", feature = "openssl"), target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     pub(super) const NO_BUFFERS: Option<i32> = Some(105);
 
     #[cfg(target_os = "macos")]
     pub(super) const CANCELED: Option<i32> = Some(89);
-    #[cfg(all(any(feature = "rustls", feature = "openssl"), target_os = "macos"))]
+    #[cfg(target_os = "macos")]
     pub(super) const NO_BUFFERS: Option<i32> = Some(55);
 
     /// ERROR_OPERATION_ABORTED: the value IOCP returns for cancelled I/O.
     #[cfg(windows)]
     pub(super) const CANCELED: Option<i32> = Some(995);
     /// WSAENOBUFS.
-    #[cfg(all(any(feature = "rustls", feature = "openssl"), windows))]
+    #[cfg(windows)]
     pub(super) const NO_BUFFERS: Option<i32> = Some(10055);
 
     /// The numbers were not checked on other Unixes. An error without a number is carried.
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub(super) const CANCELED: Option<i32> = None;
-    #[cfg(all(
-        any(feature = "rustls", feature = "openssl"),
-        not(any(target_os = "linux", target_os = "macos", windows))
-    ))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     pub(super) const NO_BUFFERS: Option<i32> = None;
 
     pub(super) fn error(code: Option<i32>, message: &'static str) -> io::Error {
@@ -144,7 +146,6 @@ mod errno {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             {
                 assert_eq!(super::CANCELED, Some(libc::ECANCELED));
-                #[cfg(any(feature = "rustls", feature = "openssl"))]
                 assert_eq!(super::NO_BUFFERS, Some(libc::ENOBUFS));
             }
         }
@@ -155,11 +156,33 @@ mod errno {
             use windows_sys::Win32::Foundation::ERROR_OPERATION_ABORTED;
 
             assert_eq!(super::CANCELED, Some(ERROR_OPERATION_ABORTED as i32));
-            #[cfg(any(feature = "rustls", feature = "openssl"))]
             assert_eq!(
                 super::NO_BUFFERS,
                 Some(windows_sys::Win32::Networking::WinSock::WSAENOBUFS)
             );
+        }
+
+        // The check matches the OS's own error for lack of buffer memory and no other.
+        #[test]
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        fn is_no_buffers_matches_only_the_platform_error() {
+            use crate::sock::is_no_buffers;
+            use std::io;
+
+            #[cfg(unix)]
+            let (no_buffers, others) = (libc::ENOBUFS, [libc::EAGAIN, libc::EPIPE]);
+            #[cfg(windows)]
+            let (no_buffers, others) = {
+                use windows_sys::Win32::Networking::WinSock::{
+                    WSAECONNRESET, WSAENOBUFS, WSAEWOULDBLOCK,
+                };
+                (WSAENOBUFS, [WSAEWOULDBLOCK, WSAECONNRESET])
+            };
+            assert!(is_no_buffers(&io::Error::from_raw_os_error(no_buffers)));
+            for code in others {
+                assert!(!is_no_buffers(&io::Error::from_raw_os_error(code)));
+            }
+            assert!(!is_no_buffers(&io::Error::other("no number")));
         }
     }
 }

@@ -122,6 +122,11 @@ fn send_vectored_writes_its_buffers_as_one_stream_in_order() {
 
 /// Defect caught: a partial write of a send of several buffers is counted wrongly or leaves the parts at the
 /// wrong place, so the rest the handler sends from the count loses, repeats, or reorders bytes.
+///
+/// On Linux and macOS a non-blocking send takes what fits in the socket's send buffer, so the first send here is
+/// partial. Windows buffers a whole non-blocking send while what the socket holds is below its send buffer size,
+/// and fails the next one with `WSAEWOULDBLOCK` until it drops below again: there the first send takes everything
+/// and the rest of the test checks the stream of that one send.
 #[test]
 fn send_vectored_reports_a_partial_write_and_the_rest_follows_from_the_count() {
     let server = Server::start(1);
@@ -159,6 +164,7 @@ fn send_vectored_reports_a_partial_write_and_the_rest_follows_from_the_count() {
         Seen::Sent(1, Ok(n)) => n,
         other => panic!("{other:?}"),
     };
+    #[cfg(not(windows))]
     assert!(n < total, "the socket took all {total} bytes at once");
 
     // The client reads everything while the handler sends what is left, found from each count.

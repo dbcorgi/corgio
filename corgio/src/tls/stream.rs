@@ -1,6 +1,6 @@
 //! The TLS stream on runtime buffers, [`TlsStream`], and the progress reported to the handler, [`Progress`].
 
-use crate::sock::{no_buffers, Sock};
+use crate::sock::{is_no_buffers, no_buffers, Sock};
 #[cfg(feature = "rustls")]
 use crate::tls::engine::tls_error;
 use crate::tls::engine::{Engine, Session, SessionRef, Take};
@@ -505,7 +505,7 @@ impl TlsStream {
             Err(error) => {
                 cx.release(buf);
                 self.send_failed = true;
-                self.send_error.get_or_insert(error);
+                self.send_error.get_or_insert(send_error(error));
             }
         }
         self.progress(cx, self.session.is_handshaking())
@@ -851,6 +851,17 @@ impl TlsStream {
     }
 }
 
+// The error a failed send leaves on the stream for `write`, `flush` and `close_write`. The OS's lack of buffer
+// memory is wrapped (its source kept): its number is the one those calls give for "no free buffer, retry",
+// while after such a send the connection's byte stream is unknown ([`Context::send`]).
+fn send_error(error: io::Error) -> io::Error {
+    if is_no_buffers(&error) {
+        io::Error::other(error)
+    } else {
+        error
+    }
+}
+
 #[cfg(all(test, feature = "rustls"))]
 mod tests {
     use super::*;
@@ -865,6 +876,23 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
+
+    // Defect caught: a send that failed for lack of the OS's buffer memory comes back from `write`, `flush` and
+    // `close_write` with the number they use for "no free buffer, retry", so the handler retries a stream whose
+    // byte stream is unknown.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    fn a_send_failed_for_lack_of_os_buffer_memory_is_not_reported_as_no_free_buffer() {
+        let wrapped = send_error(no_buffers());
+        assert!(!is_no_buffers(&wrapped));
+        let source = wrapped
+            .get_ref()
+            .and_then(|source| source.downcast_ref::<io::Error>());
+        assert!(source.is_some_and(is_no_buffers), "{wrapped:?}");
+        // Other errors are kept as they are.
+        let reset = send_error(io::Error::from(ErrorKind::ConnectionReset));
+        assert_eq!(reset.kind(), ErrorKind::ConnectionReset);
+    }
 
     const TIMEOUT: Duration = Duration::from_secs(10);
     const TOKEN: u64 = 1;

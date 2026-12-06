@@ -3,7 +3,7 @@
 //!
 //! Everything runs end to end over loopback connections and is checked within generous bounds.
 
-use crate::common::{connect, TIMEOUT};
+use crate::common::{connect, is_no_buffers, TIMEOUT};
 use corgio::{Builder, Completion, Context, Handler, Runtime, Sock, TimerId};
 use std::io::{self, Write};
 use std::net::TcpStream;
@@ -192,7 +192,10 @@ impl Fixture {
         }
     }
 
-    // Opens `count` connections that write without pause to listening socket number `listener`.
+    // Opens `count` connections that write without pause to listening socket number `listener`. A peer stops
+    // writing only at an error that ends its connection: a send that fails for lack of the system's socket buffer
+    // memory (`is_no_buffers`) is tried again, so the connection stays open. Part of such a send may have gone
+    // out already, which does not matter here: the bytes are only counted.
     fn pour(&mut self, listener: usize, count: usize) {
         for _ in 0..count {
             let (mut client, _, _) = self.accept(listener);
@@ -200,8 +203,12 @@ impl Fixture {
             self.writers.push(thread::spawn(move || {
                 let chunk = vec![7; CHUNK];
                 while !stop.load(Relaxed) {
-                    if client.write_all(&chunk).is_err() {
-                        return;
+                    match client.write(&chunk) {
+                        Ok(_) => {}
+                        Err(error) if is_no_buffers(&error) => {
+                            thread::sleep(Duration::from_millis(1))
+                        }
+                        Err(_) => return,
                     }
                 }
             }));
@@ -255,7 +262,15 @@ impl Fixture {
                             *written += n as u64;
                             wrote_at = Instant::now();
                         }
-                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                        // Both mean nothing fits now: the send buffer is full, or the system is short of socket
+                        // buffer memory. Bytes such a send may have handed on uncounted only add to what waits,
+                        // so `waiting` stays a lower bound.
+                        Err(error)
+                            if error.kind() == io::ErrorKind::WouldBlock
+                                || is_no_buffers(&error) =>
+                        {
+                            break
+                        }
                         Err(error) => panic!("filling failed: {error}"),
                     }
                 }
