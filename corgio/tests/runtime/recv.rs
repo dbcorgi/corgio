@@ -6,6 +6,7 @@ use crate::common::*;
 use corgio::{BufferStats, Sock};
 use std::io::{ErrorKind, Write};
 use std::net::Shutdown;
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -222,10 +223,18 @@ fn a_receive_rearmed_right_after_cancel_recv_keeps_every_byte() {
     expect_done(server.next(), 2).unwrap();
     let data: Vec<u8> = (0..LEN).map(|at| (at % 251) as u8).collect();
     let sent = data.clone();
+    // The writer sends the next piece after each completed cancel, so cycles happen however fast bytes arrive;
+    // once the test drops `more`, it sends the rest without waiting.
+    let (more, pieces) = mpsc::channel::<()>();
+    let mut more = Some(more);
     let writer = thread::spawn(move || {
-        client.write_all(&sent).unwrap();
+        for piece in sent.chunks(LEN / (CYCLES as usize + 1)) {
+            let _ = pieces.recv();
+            client.write_all(piece).unwrap();
+        }
         client
     });
+    more.as_ref().unwrap().send(()).unwrap();
     let mut got = Vec::with_capacity(LEN);
     // The token of the current receive, the token of the old receive waiting to end after the cancel, and the
     // token of the cancel request not yet completed.
@@ -242,6 +251,11 @@ fn a_receive_rearmed_right_after_cancel_recv_keeps_every_byte() {
             Seen::Done(t, result) if Some(t) == cancel => {
                 result.unwrap();
                 cancel = None;
+                if cycles < CYCLES {
+                    more.as_ref().unwrap().send(()).unwrap();
+                } else {
+                    more = None;
+                }
             }
             Seen::Recv(t, Ok(Some(bytes)), true) if t == current => {
                 assert!(old.is_none(), "the new receive overtook the canceled one");
