@@ -287,13 +287,3 @@ pub fn expect_done(seen: Seen, token: u64) -> io::Result<()> {
         other => panic!("expected Done for token {token}, got {other:?}"),
     }
 }
-
-/// The send and receive buffer size [`bound_buffers`] sets.
-pub const SOCKET_BUFFER: usize = 64 * 1024;
-
-/// Fixes the send and receive buffer sizes of a test's own socket.
-pub fn bound_buffers(stream: &TcpStream) {
-    let socket = socket2::SockRef::from(stream);
-    socket.set_send_buffer_size(SOCKET_BUFFER).unwrap();
-    socket.set_recv_buffer_size(SOCKET_BUFFER).unwrap();
-}

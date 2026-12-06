@@ -2,6 +2,12 @@
 //! messages, stop, and accepts are not held up while connections keep the thread receiving.
 //!
 //! Everything runs end to end over loopback connections and is checked within generous bounds.
+//!
+//! These tests keep connections full and so use much of the system's socket buffer memory. They are a separate
+//! binary so that they do not run at the same time as other tests.
+
+#[path = "../runtime/common/mod.rs"]
+mod common;
 
 use crate::common::{connect, is_no_buffers, TIMEOUT};
 use corgio::{Builder, Completion, Context, Handler, Runtime, Sock, TimerId};

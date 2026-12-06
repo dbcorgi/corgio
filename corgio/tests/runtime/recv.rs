@@ -207,7 +207,6 @@ fn a_receive_rearmed_right_after_cancel_recv_keeps_every_byte() {
     const CYCLES: u64 = 50;
     let server = Server::start(1);
     let (mut client, sock) = server.accept();
-    bound_buffers(&client);
     // Once before data arrives: arm a receive, let the round pass, cancel, and re-arm right away. There is no data
     // to receive, so the old receive ends only with `ECANCELED`.
     server.post(0, move |_t, cx| cx.recv(sock, 1));
@@ -275,7 +274,6 @@ fn a_receive_canceled_inside_its_own_completion_keeps_every_byte() {
     const LEN: usize = 16 << 20;
     let server = Server::start(1);
     let (mut client, sock) = server.accept();
-    bound_buffers(&client);
     // Tokens: receives are 1, 3, 5…, and the `Done` of the cancel that ends a receive is the receive token + 1.
     server.post(0, move |t, cx| {
         let (mut current, mut seen) = (1u64, 0u32);
