@@ -24,9 +24,26 @@ fn zero_values_are_rejected() {
     for builder in [
         Builder::new().threads(0),
         Builder::new().threads(1).event_capacity(0),
+        Builder::new().threads(1).listen_backlog(0),
     ] {
         let error = builder.start(|_cx| Idle).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    }
+}
+
+/// Defect caught: a backlog at either end of the range is rejected, or a value beyond a C int reaches `listen`
+/// as a negative or truncated number and fails there.
+#[test]
+fn any_backlog_from_one_up_starts() {
+    for backlog in [1, 128, u32::MAX] {
+        let runtime = Builder::new()
+            .threads(1)
+            .listen("127.0.0.1:0".parse().unwrap())
+            .listen_backlog(backlog)
+            .start(|_cx| Idle)
+            .unwrap();
+        runtime.stop();
+        runtime.join().unwrap();
     }
 }
 

@@ -2,6 +2,7 @@
 
 use crate::buf::{Sizes, DEFAULT_BUFFER_MEMORY, DEFAULT_BUFFER_SIZE, DEFAULT_READ_SIZE};
 use crate::handler::{Context, Handler};
+use crate::poll::listen::DEFAULT_BACKLOG;
 use crate::runtime::{Config, Runtime};
 use crate::topology;
 use std::io;
@@ -126,6 +127,8 @@ pub struct Builder {
     event_capacity: usize,
     // Each listening socket's address and its own balance; `None` takes `balance`.
     listen: Vec<(SocketAddr, Option<Balance>)>,
+    // If not set, it is the longest queue the kernel allows (`DEFAULT_BACKLOG`).
+    listen_backlog: Option<u32>,
     placement: Placement,
     balance: Balance,
     buffer_size: usize,
@@ -136,13 +139,14 @@ pub struct Builder {
 
 impl Builder {
     /// Default settings: the thread count is [`std::thread::available_parallelism`], 1024 event slots, no
-    /// listening sockets, no CPU pinning, connections handed to threads in turn, 16 KiB per buffer, 64 KiB read
-    /// at a time, and 128 MiB of buffer memory per thread.
+    /// listening sockets, the longest listen backlog the kernel allows, no CPU pinning, connections handed to
+    /// threads in turn, 16 KiB per buffer, 64 KiB read at a time, and 128 MiB of buffer memory per thread.
     pub fn new() -> Builder {
         Builder {
             threads: None,
             event_capacity: DEFAULT_EVENT_CAPACITY,
             listen: Vec::new(),
+            listen_backlog: None,
             placement: Placement::Unpinned,
             balance: Balance::RoundRobin,
             buffer_size: DEFAULT_BUFFER_SIZE,
@@ -188,6 +192,27 @@ impl Builder {
     /// socket number is its place among the `listen` and `listen_with` calls (from 0).
     pub fn listen_with(mut self, addr: SocketAddr, balance: Balance) -> Builder {
         self.listen.push((addr, Some(balance)));
+        self
+    }
+
+    /// The backlog of every listening socket (the argument of `listen(2)`): how many connections the kernel
+    /// keeps for a listening socket after their TCP handshake has finished and before the runtime accepts them.
+    ///
+    /// While the queue is full the kernel completes no more handshakes. Linux drops them, and the client sends
+    /// its SYN again after 1 second, then 3 and 7, so the connection takes that long to open. The queue fills
+    /// when connections arrive faster than the thread that owns the listening socket accepts them: clients
+    /// reconnecting all at once after a failover or a restart, for example.
+    ///
+    /// If this is not called, the backlog is the longest the kernel allows. The kernel also cuts a larger value
+    /// down to that limit without an error: `net.core.somaxconn` on Linux (4096 by default since Linux 5.4, 128
+    /// before) and `kern.ipc.somaxconn` on macOS (128 by default). Raise that setting if the queue must be
+    /// longer. On Linux, `ss -ltn` shows the backlog in effect (`Send-Q`) and the connections waiting now
+    /// (`Recv-Q`), and `nstat -az TcpExtListenOverflows` counts the times the queue was full.
+    ///
+    /// It must be at least 1. Otherwise [`start`](Builder::start) returns
+    /// [`InvalidInput`](io::ErrorKind::InvalidInput).
+    pub fn listen_backlog(mut self, connections: u32) -> Builder {
+        self.listen_backlog = Some(connections);
         self
     }
 
@@ -271,8 +296,8 @@ impl Builder {
     ///
     /// # Errors
     ///
-    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) if the thread count or event capacity is 0. The
-    /// same holds when the [`Placement::Cpus`] list is empty, holds the same CPU twice, or has a length different
+    /// Returns [`InvalidInput`](io::ErrorKind::InvalidInput) if the thread count, event capacity, or
+    /// [`listen_backlog`](Builder::listen_backlog) is 0. The same holds when the [`Placement::Cpus`] list is empty, holds the same CPU twice, or has a length different
     /// from the thread count set with [`threads`](Builder::threads), and when the thread count is larger than the
     /// candidate CPU count with [`Placement::Auto`]. The same holds when [`buffer_size`](Builder::buffer_size),
     /// [`read_size`](Builder::read_size), or [`buffer_memory`](Builder::buffer_memory) breaks its rule (the error
@@ -333,6 +358,17 @@ impl Builder {
                 ));
             }
         }
+        // `listen` takes a C int. A value beyond it means "as long as the kernel allows" all the same.
+        let backlog = match self.listen_backlog {
+            Some(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "listen_backlog must be at least 1",
+                ))
+            }
+            Some(connections) => i32::try_from(connections).unwrap_or(i32::MAX),
+            None => DEFAULT_BACKLOG,
+        };
         let config = Config {
             threads,
             event_capacity: self.event_capacity,
@@ -341,6 +377,7 @@ impl Builder {
                 .into_iter()
                 .map(|(addr, balance)| (addr, balance.unwrap_or(self.balance)))
                 .collect(),
+            backlog,
             cpus,
             sizes,
         };
