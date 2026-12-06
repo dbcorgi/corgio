@@ -3,7 +3,7 @@
 //! receives the rest, and events beyond the event buffer are not lost.
 //! The last three were moved from the old readiness-based tests (`tests/echo.rs`).
 
-use crate::common::{connect, TIMEOUT};
+use crate::common::{bound_buffers, connect, TIMEOUT};
 use corgio::{Buf, Completion, Context, Handler, Sock};
 use corgio::{Builder, Runtime};
 use std::io::{Read, Write};
@@ -87,6 +87,7 @@ fn echoes_large_payloads_on_many_connections() {
             thread::spawn(move || {
                 let payload: Vec<u8> = (0..LEN).map(|i| ((i + seed) % 251) as u8).collect();
                 let mut stream = connect(addr);
+                bound_buffers(&stream);
                 let mut reader = stream.try_clone().unwrap();
                 let expected = payload.clone();
                 let reading = thread::spawn(move || {
@@ -125,6 +126,7 @@ fn echoes_one_mebibyte_at_every_buffer_size() {
             .unwrap();
         let payload = payload(LEN);
         let mut stream = connect(runtime.local_addrs()[0]);
+        bound_buffers(&stream);
         let mut reader = stream.try_clone().unwrap();
         let reading = thread::spawn(move || {
             let mut echoed = vec![0; LEN];
@@ -196,6 +198,7 @@ fn half_closed_client_still_receives_the_rest() {
     // after the connection is established can be treated as not yet connected, and shutting down sending on it
     // can fail with an error (WSAENOTCONN).
     let client = connect(addr);
+    bound_buffers(&client);
     let received = thread::scope(|scope| {
         scope.spawn(|| {
             (&client).write_all(&sent).unwrap();

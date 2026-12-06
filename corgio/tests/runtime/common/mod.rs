@@ -271,9 +271,7 @@ pub fn is_canceled(error: &io::Error) -> bool {
     error.raw_os_error() == Some(code)
 }
 
-/// Whether the error is a lack of socket buffer memory (`ENOBUFS`, `WSAENOBUFS` on Windows). macOS fails a send
-/// with it while the system's socket buffer memory (mbufs) runs short (send(2)); such a send may already have
-/// handed part of its bytes to TCP without counting them (xnu `sosend`, `sendit`, `fp_writev`).
+/// Whether the error is a lack of socket buffer memory (`ENOBUFS`, `WSAENOBUFS` on Windows).
 pub fn is_no_buffers(error: &io::Error) -> bool {
     #[cfg(unix)]
     let code = libc::ENOBUFS;
@@ -288,4 +286,14 @@ pub fn expect_done(seen: Seen, token: u64) -> io::Result<()> {
         Seen::Done(t, result) if t == token => result,
         other => panic!("expected Done for token {token}, got {other:?}"),
     }
+}
+
+/// The send and receive buffer size [`bound_buffers`] sets.
+pub const SOCKET_BUFFER: usize = 64 * 1024;
+
+/// Fixes the send and receive buffer sizes of a test's own socket.
+pub fn bound_buffers(stream: &TcpStream) {
+    let socket = socket2::SockRef::from(stream);
+    socket.set_send_buffer_size(SOCKET_BUFFER).unwrap();
+    socket.set_recv_buffer_size(SOCKET_BUFFER).unwrap();
 }

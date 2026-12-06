@@ -1728,8 +1728,8 @@ mod tests {
         tls_round_trip(false, true);
     }
 
-    // A target that sends back what it receives unchanged. One thread per connection. Its connections have the
-    // stress test's fixed buffers (`bound_buffers`).
+    // A target that sends back what it receives unchanged. One thread per connection. Its connections have fixed
+    // buffers (`bound_buffers`).
     fn echo_backend() -> SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1772,16 +1772,13 @@ mod tests {
     // That test's connection count and the number of bytes passed per connection.
     const STRESS_CONNS: usize = 100;
     const STRESS_LEN: usize = 8 * 1024 * 1024;
-    // The send and receive buffer size of the stress test's peer sockets. macOS grows the buffers of a busy
-    // loopback connection by itself, up to several MiB each, and 100 such connections can exhaust the socket
-    // buffer memory of a small machine. Sends then fail with ENOBUFS, after which a connection's byte stream is
-    // unknown and the relay closes it (`Context::send`). Fixed buffers bound what each connection holds.
-    const STRESS_SOCKET_BUFFER: usize = 64 * 1024;
+    // The send and receive buffer size of the test peers' sockets.
+    const SOCKET_BUFFER: usize = 64 * 1024;
 
     fn bound_buffers(stream: &std::net::TcpStream) {
         let socket = socket2::SockRef::from(stream);
-        socket.set_send_buffer_size(STRESS_SOCKET_BUFFER).unwrap();
-        socket.set_recv_buffer_size(STRESS_SOCKET_BUFFER).unwrap();
+        socket.set_send_buffer_size(SOCKET_BUFFER).unwrap();
+        socket.set_recv_buffer_size(SOCKET_BUFFER).unwrap();
     }
 
     // When one thread handles many busy connections, the completions to deliver in a round exceed 256 (one
@@ -1889,6 +1886,7 @@ mod tests {
         let expected = payload.clone();
         let backend = thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
+            bound_buffers(&conn);
             conn.set_read_timeout(Some(TIMEOUT)).unwrap();
             // While the target does not read, the proxy's send blocks.
             thread::sleep(Duration::from_millis(300));
@@ -1900,6 +1898,7 @@ mod tests {
 
         let mut client =
             std::net::TcpStream::connect_timeout(&runtime.local_addrs()[0], TIMEOUT).unwrap();
+        bound_buffers(&client);
         client.set_read_timeout(Some(TIMEOUT)).unwrap();
         client.set_write_timeout(Some(TIMEOUT)).unwrap();
         client.write_all(&payload).unwrap();
@@ -1931,6 +1930,7 @@ mod tests {
         thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(conn) = conn else { return };
+                bound_buffers(&conn);
                 thread::spawn(move || {
                     let (mut reader, mut writer) = (&conn, &conn);
                     let _ = writer.write_all(&[tag]);
@@ -1958,6 +1958,7 @@ mod tests {
             .map(|(at, &addr)| {
                 thread::spawn(move || {
                     let stream = std::net::TcpStream::connect_timeout(&addr, TIMEOUT).unwrap();
+                    bound_buffers(&stream);
                     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
                     let mut tag = [0];
                     (&stream).read_exact(&mut tag).unwrap();

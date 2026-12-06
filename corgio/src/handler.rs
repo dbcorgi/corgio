@@ -304,9 +304,8 @@ impl<M> Context<'_, M> {
     /// and cannot be returned. If the socket has room to write, it writes on the spot; otherwise it writes when
     /// room opens up. For a dead number it is `Sent(Err(NotFound))` and the buffer does not become sending.
     /// On Linux, macOS and Windows, a write the OS refuses for lack of buffer memory (`ENOBUFS`, `WSAENOBUFS`)
-    /// ends the send with that error, also when earlier writes of the send succeeded, and is not retried: on
-    /// macOS such a write may already have handed part of the bytes to TCP without counting them (xnu `sosend`,
-    /// `sendit`, `fp_writev`), so the connection's byte stream is unknown and the handler closes it.
+    /// ends the send with that error even after part of it was written, and is not retried: the connection's byte
+    /// stream is then unknown, and the handler closes the socket.
     /// [`send_vectored`](Context::send_vectored) is the same request with several buffers.
     ///
     /// # Panics

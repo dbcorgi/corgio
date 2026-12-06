@@ -262,9 +262,7 @@ impl Fixture {
                             *written += n as u64;
                             wrote_at = Instant::now();
                         }
-                        // Both mean nothing fits now: the send buffer is full, or the system is short of socket
-                        // buffer memory. Bytes such a send may have handed on uncounted only add to what waits,
-                        // so `waiting` stays a lower bound.
+                        // Nothing fits now: the send buffer is full, or socket buffer memory is short.
                         Err(error)
                             if error.kind() == io::ErrorKind::WouldBlock
                                 || is_no_buffers(&error) =>
