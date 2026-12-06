@@ -93,7 +93,7 @@ fn move_conn(server: &Server, id: u64, drain: bool, policy: Policy) -> Moved {
 
 /// A runtime with two threads, and a client whose connection runs on thread 0 with `policy`. Returns the
 /// connection key on thread 0 once the handshake finished.
-fn connected(
+pub(crate) fn connected(
     builder: Builder,
     pki: &Pki,
     engine: Engine,
@@ -111,7 +111,7 @@ fn connected(
 }
 
 /// Sends `bytes` and reads them back from the echoing stream.
-fn echo(client: &mut BlockingClient, bytes: &[u8]) {
+pub(crate) fn echo(client: &mut BlockingClient, bytes: &[u8]) {
     client.write_all(bytes).unwrap();
     client.flush().unwrap();
     let mut back = vec![0; bytes.len()];
@@ -120,7 +120,7 @@ fn echo(client: &mut BlockingClient, bytes: &[u8]) {
 }
 
 /// Ends with `close_notify` and checks that the echoing stream on thread 1 ends the same way.
-fn close(server: &Server, client: &mut BlockingClient, id: u64) {
+pub(crate) fn close(server: &Server, client: &mut BlockingClient, id: u64) {
     client.conn.send_close_notify();
     client.flush().unwrap();
     let mut rest = Vec::new();

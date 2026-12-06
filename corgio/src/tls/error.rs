@@ -1,6 +1,8 @@
-//! The error when a stream could not be started, [`StartError`].
+//! The error when a stream could not be started, [`StartError`], and the error when a stream could not be
+//! detached, [`DetachError`].
 
 use crate::sock::Sock;
+use crate::tls::TlsStream;
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -64,5 +66,32 @@ impl Error for StartError {}
 impl From<StartError> for io::Error {
     fn from(error: StartError) -> io::Error {
         error.error
+    }
+}
+
+/// The error [`TlsStream::detach`] returns.
+#[derive(Debug)]
+pub enum DetachError {
+    /// Nothing was changed; the stream, given back in a box, goes on as before.
+    Busy(Box<TlsStream>),
+    /// The socket could not be deregistered. It was closed and its number is dead.
+    Closed(io::Error),
+}
+
+impl fmt::Display for DetachError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DetachError::Busy(_) => f.write_str("the TLS stream is not idle"),
+            DetachError::Closed(error) => error.fmt(f),
+        }
+    }
+}
+
+impl Error for DetachError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            DetachError::Busy(_) => None,
+            DetachError::Closed(error) => Some(error),
+        }
     }
 }

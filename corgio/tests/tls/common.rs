@@ -521,7 +521,13 @@ pub struct Host {
     pub plain: Option<Vec<u8>>,
     /// Buffers the test holds.
     pub held: Vec<Buf>,
+    /// Work to call after each completion is handled, with its token. It stays set while it returns `true`. Set
+    /// on the runtime thread.
+    pub react: Option<Box<React>>,
 }
+
+/// The work of [`Host::react`].
+pub type React = dyn FnMut(&mut Host, &mut Context<'_, Job>, u64) -> bool;
 
 impl Host {
     /// Puts the TLS server side on `sock` and starts it. Returns the stream token (the connection's key).
@@ -545,14 +551,21 @@ impl Host {
         self.next
     }
 
-    /// Starts `tls`, made with the token `id`, and keeps it as a connection.
-    pub fn run(&mut self, cx: &mut Context<'_, Job>, id: u64, tls: TlsStream, policy: Policy) {
+    /// Starts `tls`, made with the token `id`, and keeps it as a connection. Returns what `start` reported.
+    pub fn run(
+        &mut self,
+        cx: &mut Context<'_, Job>,
+        id: u64,
+        tls: TlsStream,
+        policy: Policy,
+    ) -> Progress {
         let established = !tls.is_handshaking();
         let mut conn = Conn::new(id, tls.sock(), Some(tls), policy);
         conn.established = established;
         let progress = conn.tls().start(cx).unwrap();
         conn.apply(cx, progress);
         self.conns.insert(id, conn);
+        progress
     }
 
     /// Connects to `addr`, and once established, puts the TLS client side on it and starts it. Returns the stream
@@ -584,21 +597,9 @@ impl Host {
         let sock = self.conn(id).sock;
         cx.close(sock, id | CLOSE);
     }
-}
 
-impl Handler for Host {
-    type Message = Job;
-
-    fn accepted(&mut self, cx: &mut Context<'_, Job>, _listener: usize, sock: Sock) {
-        match self.server.clone() {
-            Some((accept, policy)) => {
-                self.serve(cx, sock, &accept, &[], policy).unwrap();
-            }
-            None => self.accepted.push(sock),
-        }
-    }
-
-    fn completed(&mut self, cx: &mut Context<'_, Job>, token: u64, completion: Completion) {
+    // Records the result of a close, a cancel, or a plaintext receive, or passes the completion to its stream.
+    fn handle(&mut self, cx: &mut Context<'_, Job>, token: u64, completion: Completion) {
         if token & CLOSE != 0 {
             let Completion::Done(result) = completion else {
                 panic!("expected the close result, got {completion:?}");
@@ -621,6 +622,28 @@ impl Handler for Host {
             return;
         }
         self.conn(token).complete(cx, completion);
+    }
+}
+
+impl Handler for Host {
+    type Message = Job;
+
+    fn accepted(&mut self, cx: &mut Context<'_, Job>, _listener: usize, sock: Sock) {
+        match self.server.clone() {
+            Some((accept, policy)) => {
+                self.serve(cx, sock, &accept, &[], policy).unwrap();
+            }
+            None => self.accepted.push(sock),
+        }
+    }
+
+    fn completed(&mut self, cx: &mut Context<'_, Job>, token: u64, completion: Completion) {
+        self.handle(cx, token, completion);
+        if let Some(mut react) = self.react.take() {
+            if react(self, cx, token) {
+                self.react = Some(react);
+            }
+        }
     }
 
     fn after_completions(&mut self, cx: &mut Context<'_, Job>) {
@@ -670,6 +693,7 @@ impl Server {
                 canceled: HashMap::new(),
                 plain: None,
                 held: Vec::new(),
+                react: None,
             })
             .unwrap();
         Server(Some(runtime))

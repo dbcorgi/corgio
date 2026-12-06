@@ -4,7 +4,7 @@ use crate::sock::{is_no_buffers, no_buffers, Sock};
 #[cfg(feature = "rustls")]
 use crate::tls::engine::tls_error;
 use crate::tls::engine::{Engine, Session, SessionRef, Take};
-use crate::tls::error::StartError;
+use crate::tls::error::{DetachError, StartError};
 #[cfg(feature = "openssl")]
 use crate::tls::openssl::ssl::Ssl;
 #[cfg(feature = "openssl")]
@@ -311,11 +311,15 @@ impl TlsStream {
         }
     }
 
-    /// Makes a stream from the parts [`into_parts`](TlsStream::into_parts) split a stream into, to carry a
-    /// connection to another thread. This call puts no requests on the socket. After it, call
-    /// [`start`](TlsStream::start).
+    /// Makes a stream from a socket number and a session, to carry a connection to another thread. This call puts
+    /// no requests on the socket. After it, call [`start`](TlsStream::start).
     ///
-    /// The steps, on the thread that has the stream:
+    /// An idle stream is moved with [`detach`](TlsStream::detach) on the thread that has the stream: it returns
+    /// the `TcpStream` and the [`Session`] to send to the other thread in a message. When it refuses, pass on
+    /// the completions with the stream token as usual and call it again.
+    ///
+    /// A stream that is not idle (it holds ciphertext the session had no room for, or its peer keeps sending) is
+    /// moved with these steps, on the thread that has the stream:
     ///
     /// 1. Drain the ciphertext the stream holds: [`read`](TlsStream::read) until
     ///    [`WouldBlock`](ErrorKind::WouldBlock), then [`resume`](TlsStream::resume), and repeat while `resume`
@@ -336,7 +340,7 @@ impl TlsStream {
     /// ciphertext that the session had no room for: those bytes cannot go into a session again, so the stream
     /// cannot continue on another thread; release the `Buf` and close the socket.
     ///
-    /// On the other thread, attach the `TcpStream` with
+    /// Either way, on the other thread, attach the `TcpStream` with
     /// [`attach_nonblocking`](Context::attach_nonblocking) and pass its number as `sock` with the session.
     /// `token` is the new stream token.
     ///
@@ -348,10 +352,11 @@ impl TlsStream {
     ///
     /// Pass a session from a stream on which [`close_write`](TlsStream::close_write) was not called. The new
     /// stream knows only the session. What the old stream recorded outside it is not carried over: a receive
-    /// error it was holding to report late (such as the cancellation of step 2) is dropped, and the new stream
-    /// receives again. Its sending side counts as open too, but a session that sent `close_notify` cannot send
-    /// again: a rustls session takes plaintext and its send fails, because the socket's sending side was shut
-    /// down, and an OpenSSL session refuses it with an error wrapped in [`InvalidData`](ErrorKind::InvalidData).
+    /// error it was holding to report late (such as the cancellation of step 2) and a send error are dropped, and
+    /// the new stream receives again. Its sending side counts as open too, but a session that sent
+    /// `close_notify` cannot send again: a rustls session takes plaintext and its send fails, because the
+    /// socket's sending side was shut down, and an OpenSSL session refuses it with an error wrapped in
+    /// [`InvalidData`](ErrorKind::InvalidData).
     ///
     /// The end of the TCP stream and a TLS error are recorded in the session and stay there. A rustls session
     /// that saw the TCP stream end is accepted, and its `read` returns [`UnexpectedEof`](ErrorKind::UnexpectedEof)
@@ -706,9 +711,11 @@ impl TlsStream {
     /// buffer, so call this when [`in_flight`](TlsStream::in_flight) is 0.
     ///
     /// [`from_parts`](TlsStream::from_parts) makes a stream again from the socket and the session, on this
-    /// thread or another. It takes no held ciphertext: before splitting a stream to continue it, drain it with
-    /// [`read`](TlsStream::read) and [`resume`](TlsStream::resume) and cancel its receive, as `from_parts`
-    /// describes, so that this returns no held `Buf`.
+    /// thread or another. An idle stream is carried to another thread with [`detach`](TlsStream::detach), which
+    /// splits it and takes the socket out in one call. `from_parts` takes no held ciphertext: before splitting a
+    /// stream that is not idle to continue it, drain it with [`read`](TlsStream::read) and
+    /// [`resume`](TlsStream::resume) and cancel its receive, as `from_parts` describes, so that this returns no
+    /// held `Buf`.
     ///
     /// # Panics
     ///
@@ -719,6 +726,52 @@ impl TlsStream {
             "into_parts while a send of this TLS stream is pending"
         );
         (self.sock, self.session.into_session(), self.held)
+    }
+
+    /// Takes an idle stream off this thread, in one call: disarms the stream's receive
+    /// ([`disarm_recv`](Context::disarm_recv)) if one is armed, splits the stream, and
+    /// [`detach`](Context::detach)es the socket. Returns the standard library connection and the session. On
+    /// another thread, attach the connection with [`attach_nonblocking`](Context::attach_nonblocking), make the
+    /// stream with [`from_parts`](TlsStream::from_parts), and call [`start`](TlsStream::start).
+    ///
+    /// Plaintext the session holds does not make it refuse: the session carries it, and the new stream's `start`
+    /// reports [`Progress::readable`]. What the stream records outside the session (a receive error or a send
+    /// error not yet reported) is dropped, as `from_parts` describes. A stream whose receiving has ended (EOF, an
+    /// error, the peer's `close_notify`) or whose session does not want to read has no receive armed, and is
+    /// detached directly.
+    ///
+    /// # Errors
+    ///
+    /// [`DetachError::Busy`] gives the stream back with nothing changed (its receive stays armed) when:
+    ///
+    /// - a send of the stream is in flight, or a write shutdown is pending: until its `Sent` or `Done` is passed
+    ///   to [`on_sent`](TlsStream::on_sent) or [`on_done`](TlsStream::on_done);
+    /// - the stream holds ciphertext the session had no room for: until [`read`](TlsStream::read) and
+    ///   [`resume`](TlsStream::resume) feed it in;
+    /// - the runtime already read data, EOF, or an error for the stream's receive and its completion waits for
+    ///   delivery: until it is passed to [`on_recv`](TlsStream::on_recv).
+    ///
+    /// These refusals are temporary: pass on the completions with the stream token as usual, read the plaintext
+    /// they bring if the handler wants it here, and call again. The receive the stream arms after `on_recv` can
+    /// complete before the next call, so with a peer that keeps sending, it may keep refusing.
+    ///
+    /// [`DetachError::Closed`] when [`Context::detach`] fails: the socket could not be deregistered, so it was
+    /// closed and its number is dead. The stream and its session are dropped.
+    pub fn detach<M>(
+        self,
+        cx: &mut Context<'_, M>,
+    ) -> Result<(std::net::TcpStream, Session), DetachError> {
+        // Checked before the receive is disarmed, so that a refusal leaves the stream with its receive.
+        if self.out.is_some() || self.shutting || self.held.is_some() {
+            return Err(DetachError::Busy(Box::new(self)));
+        }
+        if self.receiving && cx.disarm_recv(self.sock).is_err() {
+            return Err(DetachError::Busy(Box::new(self)));
+        }
+        match cx.detach(self.sock) {
+            Ok(stream) => Ok((stream, self.session.into_session())),
+            Err(error) => Err(DetachError::Closed(error)),
+        }
     }
 
     // Checks whether the handshake has finished.

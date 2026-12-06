@@ -274,7 +274,7 @@ mod openssl_engine;
 mod stream;
 
 pub use engine::{Session, SessionRef};
-pub use error::StartError;
+pub use error::{DetachError, StartError};
 #[cfg(feature = "openssl")]
 pub use openssl_engine::OpensslSession;
 pub use stream::{Progress, TlsStream};

@@ -325,6 +325,7 @@ Implement `Handler` and start it with `Builder`. There is one handler per thread
 - `Context::send_vectored` sends several buffers in order with one request (at most `MAX_SEND_BUFS`, the most buffers one read can deliver); like `Context::send` it is the socket's one send, and its one `Sent` counts the bytes written across the buffers.
 - A request on a closed or detached `Sock` does not panic; it ends with `NotFound`.
 - `Context::detach` takes a socket with no request armed out of the thread's table as a non-blocking `std::net::TcpStream`; send it to another thread in a message and put it in that thread's table with `Context::attach_nonblocking`. `Context::attach` does the same for any `TcpStream` and first switches it to non-blocking; `attach_nonblocking` skips that system call, so a blocking stream given to it would stop the thread's loop while the runtime reads or writes it.
+- `Context::disarm_recv` disarms a one-shot receive (`recv_once`) on the spot, with no completion, no system call, and no allocation. `Ok(())` means the runtime read nothing for it, so the socket can be detached right after with nothing left to arrive for it. It refuses with `NotFound` when no receive is armed (none was, or the runtime already read its buffer, EOF, or error and the completion is queued or delivered) and with `InvalidInput` for a continuing receive (`recv`); then nothing is changed. `cancel_recv` also disarms on the spot, but what the runtime already read for the receive still arrives after a detach, for the dead number; a handler that moves a connection uses `disarm_recv` or waits for the cancel's `Done`.
 - `Context::socket(sock)` lends the OS socket of a live connection (accepted, connected, or attached) for socket options. Use it for options only: reading, writing, closing, or changing the blocking mode through it breaks the runtime's handling of the socket. TCP keepalive with `socket2`:
 
 ```rust
@@ -772,7 +773,8 @@ For full isolation, start one `Runtime` per class, each with its own listening s
 | `connection()` | The session, as `SessionRef::Rustls(&rustls::Connection)` or `SessionRef::Openssl(&SslRef)` (or with `.rustls()` / `.openssl()`). Read handshake results such as protocol version, cipher suite, ALPN, peer certificates, and SNI here. |
 | `sock()` | The socket number, for closing the socket or asking for addresses. Putting a receive or send on it directly breaks the stream. |
 | `into_parts()` | Splits the stream into socket number, session (`Session`, one variant per engine), and the ciphertext `Buf` it holds. Unread plaintext stays in the session. |
-| `from_parts(sock, session, token)` | Makes a stream again from a socket number and a session `into_parts` returned, on this thread or another. Call `start` after it. |
+| `detach(cx)` | Takes an idle stream off the thread in one call: disarms its receive, splits it, and detaches the socket. Returns the `TcpStream` and the `Session`, or `DetachError::Busy` with the stream unchanged, or `DetachError::Closed` if the socket could not be deregistered (it is closed). |
+| `from_parts(sock, session, token)` | Makes a stream again from a socket number and a session `detach` or `into_parts` returned, on this thread or another. Call `start` after it. |
 
 Handlers must follow these four rules.
 
@@ -783,19 +785,21 @@ Handlers must follow these four rules.
 
 To finish, the handler closes the socket with a token other than the stream's, keeps handing over the completions (cancellations) that come with the stream's token, and once `in_flight()` is 0, takes the held ciphertext `Buf` out with `into_parts` and releases it.
 
-To move a stream to another thread:
+To move an idle stream to another thread, call `detach(cx)` and send the `TcpStream` and the `Session` it returns to the other thread in a message. There, `attach_nonblocking` the `TcpStream`, then `from_parts(sock, session, token)` and `start`. Plaintext the session holds moves with it, and `start` reports it as `readable`. `detach` refuses with `DetachError::Busy`, giving the stream back with nothing changed, while a send or a write shutdown of the stream is in flight, while the stream holds ciphertext the session had no room for, and when the runtime already read data, EOF, or an error for the stream's receive and its completion waits for delivery. These refusals are temporary: hand over the completions as usual, read what they bring, and call again. With a peer that keeps sending, a new receive can complete before each call, so it may keep refusing.
+
+A stream that is not idle (it holds ciphertext, or its peer keeps sending) can be moved with these steps:
 
 1. Drain the ciphertext the stream holds: `read` until `WouldBlock`, then `resume`, and repeat while `resume` reports `readable`. Keep the plaintext read here with the connection's own data.
 2. `cancel_recv` the receive the stream armed, with a token other than the stream's, hand over the completions as usual, and wait for the cancel's `Done` and for any `Sent`.
 3. If `in_flight()` is not 0 or `buffered_plaintext()` is above 0, go back to step 1: a receive that completed before the cancel brought data, and the stream armed the next one.
-4. `into_parts`, `detach` the socket, and send the `TcpStream` and the `Session` to the other thread in a message.
+4. `into_parts`, `Context::detach` the socket, and send the `TcpStream` and the `Session` to the other thread in a message.
 5. There, `attach_nonblocking` the `TcpStream`, then `from_parts(sock, session, token)` and `start`.
 
 While the peer keeps sending, steps 1 to 3 repeat, so move a stream when its peer is quiet.
 
 After these steps `into_parts` returns no held ciphertext `Buf`. If it does, those bytes cannot go into a session again and the stream cannot continue on another thread: release the `Buf` and close the socket.
 
-The session keeps its unread plaintext, unsent ciphertext, and buffer limit, and `start` sends what is pending and arms the receive. A receive error the old stream was holding to report (such as the cancellation) is not carried over. Do not move a stream after `close_write`: it cannot send again. The end of the TCP stream and a TLS error stay in the session: a rustls session that saw the TCP stream end is accepted and its `read` returns `UnexpectedEof` after its plaintext, while an OpenSSL session that saw it, or any session that failed with a TLS error, makes `from_parts` return `InvalidData`. Either way the handler closes the socket.
+Either way, the session keeps its unread plaintext, unsent ciphertext, and buffer limit, and `start` sends what is pending and arms the receive. A receive or send error the old stream was holding to report (such as the cancellation) is not carried over. Do not move a stream after `close_write`: it cannot send again. The end of the TCP stream and a TLS error stay in the session: a rustls session that saw the TCP stream end is accepted and its `read` returns `UnexpectedEof` after its plaintext, while an OpenSSL session that saw it, or any session that failed with a TLS error, makes `from_parts` return `InvalidData`. Either way the handler closes the socket.
 
 TLS errors come wrapped in an `io::Error` of kind `InvalidData`, and can be extracted with `downcast_ref::<rustls::Error>()` or `downcast_ref::<openssl::ssl::Error>()`, depending on the engine. If received bytes cause a TLS error, the stream tries once to send the alert the engine queued, and `on_recv` or `resume` returns the error right away; the socket stays open, so the handler closes it. Receive-side errors (a receive error, bytes after the peer's `close_notify`, a TCP end without `close_notify` as `UnexpectedEof`) are reported by `read` after all the plaintext before them. Send-side errors are reported by the next `write`, `flush`, or `close_write`, never by `read`, so the plaintext and `close_notify` the peer sent before closing can be read first.
 

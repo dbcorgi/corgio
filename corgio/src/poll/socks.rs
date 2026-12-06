@@ -27,7 +27,8 @@
 //! A read takes buffers only while more than [`RESERVED_BUFS`] are free; the rest are left to `alloc`. A socket
 //! about to read when no more are free goes to the back of the wait queue (`waiting`) and leaves the read queue.
 //! The wait queue is a doubly linked list through the entries of the socket table ([`WaitList`]), so a socket
-//! joins it, leaves it from the front, or leaves it from anywhere (`close`, `cancel_recv`) in constant time.
+//! joins it, leaves it from the front, or leaves it from anywhere (`close`, `cancel_recv`, `disarm_recv`) in
+//! constant time.
 //! At the start of each round's reading, the sockets at the front of the wait queue are read, in order, while
 //! more than `RESERVED_BUFS` buffers are free. So buffers returned before the reading step (timers, messages,
 //! accepts) are read into in the same round, and those returned after it (completions, `after_completions`) in
@@ -729,6 +730,21 @@ impl Engine for Socks {
             None => {
                 let none = io::Error::new(ErrorKind::NotFound, "no receive is pending");
                 self.push(token, Completion::Done(Err(none)));
+            }
+        }
+    }
+
+    // The errors carry only their kind, so building them allocates nothing. A socket left in the read queue is
+    // passed over there, as after `cancel_recv`.
+    fn disarm_recv(&mut self, sock: Sock) -> io::Result<()> {
+        let entry = self.table.get_mut(sock.key()).ok_or(ErrorKind::NotFound)?;
+        match &entry.recv {
+            None => Err(ErrorKind::NotFound.into()),
+            Some(recv) if !recv.once => Err(ErrorKind::InvalidInput.into()),
+            Some(_) => {
+                entry.recv = None;
+                self.waiting.remove(&mut self.table, sock);
+                Ok(())
             }
         }
     }

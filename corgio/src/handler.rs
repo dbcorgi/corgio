@@ -289,6 +289,12 @@ impl<M> Context<'_, M> {
     /// Buffers the runtime already read for the cancelled receive but has not yet delivered still arrive, as
     /// `Recv(Ok(Some(buf)), true)` with its token, before its `ECANCELED`.
     ///
+    /// A one-shot receive for which the runtime already read its buffer, EOF, or error has ended: its completion
+    /// arrives as usual, and this request ends with `Done(Err(NotFound))`. The completions the runtime queued
+    /// before this request arrive even if the socket is [`detach`](Context::detach)ed right after it.
+    /// [`disarm_recv`](Context::disarm_recv) tells on return whether the runtime read anything for a one-shot
+    /// receive.
+    ///
     /// If a socket error (such as a reset by the peer) occurs at the same time as the cancel, the old receive can
     /// end with that error instead of `ECANCELED`. A socket error is cleared once it is read, so
     /// the re-armed receive does not see the error again and can see EOF. In that case this request ends with
@@ -297,6 +303,28 @@ impl<M> Context<'_, M> {
     pub fn cancel_recv(&mut self, sock: Sock, token: u64) {
         check_token(token);
         self.socks.cancel_recv(sock, token);
+    }
+
+    /// Disarms the one-shot receive ([`recv_once`](Context::recv_once)) armed on the socket, waiting for buffers
+    /// or not, and answers on return. It queues no completion, makes no system call, and allocates nothing, in
+    /// every case.
+    ///
+    /// `Ok(())` means the receive was armed and is now disarmed: the runtime read nothing for it, and no
+    /// completion comes for it. A receive can be armed again right after, and the socket can be
+    /// [`detach`](Context::detach)ed right after if no send and no connection being established is armed.
+    ///
+    /// # Errors
+    ///
+    /// Nothing is changed in either case.
+    ///
+    /// - [`NotFound`](io::ErrorKind::NotFound) for a dead number, or when no receive is armed: none was armed, or
+    ///   it has already ended (the runtime read its buffer, EOF, or error, and its completion is queued or was
+    ///   delivered). A queued completion arrives as usual.
+    /// - [`InvalidInput`](io::ErrorKind::InvalidInput) when the armed receive is a continuing one
+    ///   ([`recv`](Context::recv)). It keeps receiving. Buffers it already read may wait for delivery, so it has
+    ///   no "nothing was read" answer; [`cancel_recv`](Context::cancel_recv) ends it.
+    pub fn disarm_recv(&mut self, sock: Sock) -> io::Result<()> {
+        self.socks.disarm_recv(sock)
     }
 
     /// Sends the used range of `buf`. The number sent arrives as [`Completion::Sent`] (it can send less; the rest
@@ -492,9 +520,12 @@ impl<M> Context<'_, M> {
     /// buffers, send, a connection being established); nothing is changed. If deregistration fails, the socket is
     /// closed, the number dies, and that error is returned.
     ///
-    /// [`cancel_recv`](Context::cancel_recv) disarms the receive on the spot, and
-    /// [`shutdown_write`](Context::shutdown_write) leaves nothing armed, so the socket can be detached right after
-    /// either.
+    /// [`disarm_recv`](Context::disarm_recv) and [`cancel_recv`](Context::cancel_recv) disarm the receive on the
+    /// spot, and [`shutdown_write`](Context::shutdown_write) leaves nothing armed, so the socket can be detached
+    /// right after any of them. But buffers, EOF, or an error the runtime already read for a receive that
+    /// `cancel_recv` ended still arrive after the detach, with that receive's token, for the dead number. A
+    /// handler that moves the connection therefore uses `disarm_recv`, which refuses when the runtime already
+    /// read something for the receive, or waits for the cancel's `Done`, which comes after them.
     pub fn detach(&mut self, sock: Sock) -> io::Result<std::net::TcpStream> {
         let (detached, removed) = self.socks.detach(sock);
         if removed {
