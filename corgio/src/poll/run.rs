@@ -269,10 +269,11 @@ fn close_listening(listening: &mut Vec<Listening>, timers: &mut Timers, registry
 }
 
 /// One turn of a listening socket. Accepts until there are no connections left to accept, but after accepting up
-/// to the limit, finishes the rest in the next round. A connection this thread takes is put in the socket table
+/// to the limit, finishes the rest in the next round. A listening socket with `Balance::Handler` asks the handler
+/// (`place`) which thread takes each connection. A connection this thread takes is put in the socket table
 /// and given to the handler; otherwise it goes into its thread's message queue. On an error that is not
 /// limited to one connection, sets the retry timer, pauses until then, and reports to the handler. Returns
-/// `true` if the handler was called.
+/// `true` if the handler was called (`place` included).
 fn accept<H: Handler>(
     handler: &mut H,
     cx: &mut Context<'_, H::Message>,
@@ -282,10 +283,16 @@ fn accept<H: Handler>(
     let index = listening.listener.index();
     let mut delivered = false;
     listening.again = false;
+    let (handle, thread, count_sources) = (cx.handle, cx.thread, cx.count_sources);
     for _ in 0..ACCEPT_BATCH {
+        // `place` is called only for a listening socket with `Balance::Handler`.
+        let place = |peer| {
+            delivered = true;
+            handler.place(cx, index, peer)
+        };
         match listening
             .listener
-            .accept_one(cx.handle, cx.thread, cx.count_sources)
+            .accept_one(handle, thread, count_sources, place)
         {
             Accept::Local(stream) => {
                 deliver(handler, cx, index, stream);

@@ -35,11 +35,12 @@ struct Shared<M> {
     remotes: Box<[Remote<M>]>,
     // RUNNING, NOT_LISTENING or STOPPED. It only moves forward in that order.
     state: AtomicU8,
-    // The sequence number of connections the runtime accepted.
+    // The sequence number of connections the runtime placed in turn (every accepted connection except those
+    // Handler::place placed).
     accepted: AtomicUsize,
     // Per thread, the number of registered sockets plus the number of accepted connections picked for that thread
     // but not yet put in its socket table.
-    // Counted only with Balance::FewestSources.
+    // Counted only when a listening socket uses Balance::FewestSources.
     sources: Box<[AtomicUsize]>,
 }
 
@@ -179,7 +180,7 @@ impl<M> Handle<M> {
         Ok(())
     }
 
-    /// Draws the next sequence number of connections the runtime accepted. Starts at 0.
+    /// Draws the next sequence number of connections the runtime places in turn. Starts at 0.
     pub(crate) fn next_accepted(&self) -> usize {
         self.shared.accepted.fetch_add(1, Ordering::Relaxed)
     }

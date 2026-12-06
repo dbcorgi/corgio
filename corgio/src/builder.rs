@@ -76,13 +76,15 @@ pub enum Numa {
     Interleave,
 }
 
-/// Which thread an accepted connection is handed to. Set with [`Builder::balance`].
+/// Which thread an accepted connection is handed to. Set for every [`Builder::listen`] socket with
+/// [`Builder::balance`], or for one listening socket with [`Builder::listen_with`].
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Balance {
-    /// Hands connections to threads in turn, in the order they are accepted. The `n`th connection the runtime
-    /// accepts (from 0, counted across all listening sockets) goes to thread `n % thread count`. The default.
-    /// Nothing is counted between threads.
+    /// Hands connections to threads in turn, in the order they are accepted. The `n`th connection placed in turn
+    /// (from 0, counted across all listening sockets; connections [`Handler::place`] placed are not counted) goes
+    /// to thread `n % thread count`. The default. Nothing is counted between threads unless another listening
+    /// socket uses [`FewestSources`](Balance::FewestSources).
     #[default]
     RoundRobin,
     /// Hands the connection to the thread with the fewest registered sockets.
@@ -103,10 +105,18 @@ pub enum Balance {
     /// removing a socket. The goal is not to pick the thread with the fewest exactly, but to keep the socket
     /// count roughly even across threads.
     ///
+    /// Counting is on when any listening socket uses this balance. Then connections the other listening sockets
+    /// place are counted too.
+    ///
     /// The cost of counting is one atomic operation each time a connection is placed, a socket is connected or
     /// attached, and a socket is closed or detached, and reading as many atomic values as there are threads
-    /// each time a connection is placed.
+    /// each time this balance places a connection.
     FewestSources,
+    /// Hands the connection to the thread [`Handler::place`] picks. The thread that owns the listening socket
+    /// calls it for each connection with the listening socket number and the peer address. If it returns
+    /// `None`, the connection is placed in turn, as with [`RoundRobin`](Balance::RoundRobin). `place` is not
+    /// called for listening sockets with another balance.
+    Handler,
 }
 
 /// Collects runtime settings and starts the runtime with [`start`](Builder::start).
@@ -114,7 +124,8 @@ pub enum Balance {
 pub struct Builder {
     threads: Option<usize>,
     event_capacity: usize,
-    listen: Vec<SocketAddr>,
+    // Each listening socket's address and its own balance; `None` takes `balance`.
+    listen: Vec<(SocketAddr, Option<Balance>)>,
     placement: Placement,
     balance: Balance,
     buffer_size: usize,
@@ -157,16 +168,26 @@ impl Builder {
     }
 
     /// Accepts TCP connections on this address. Calling it several times creates that many listening sockets,
-    /// and the call order (from 0) is the listening socket number passed to [`Handler::accepted`].
+    /// and the call order (from 0, shared with [`listen_with`](Builder::listen_with)) is the listening socket
+    /// number passed to [`Handler::accepted`].
     ///
     /// Listening socket number `k` is owned by thread `k % thread count`, which accepts on it and hands each
     /// connection to the thread [`balance`](Builder::balance) picks.
     ///
     /// [`balance`](Builder::balance) decides which thread takes an accepted connection. With the default,
-    /// [`Balance::RoundRobin`], the `n`th connection the runtime accepts (from 0, counted across all listening
-    /// sockets) goes to thread `n % thread count`.
+    /// [`Balance::RoundRobin`], the `n`th connection placed in turn (from 0, counted across all listening
+    /// sockets) goes to thread `n % thread count`. The balance set with `balance` applies whether `balance` is
+    /// called before or after this.
     pub fn listen(mut self, addr: SocketAddr) -> Builder {
-        self.listen.push(addr);
+        self.listen.push((addr, None));
+        self
+    }
+
+    /// Accepts TCP connections on this address, and hands them to threads by `balance` instead of the one set
+    /// with [`balance`](Builder::balance). Otherwise the same as [`listen`](Builder::listen): the listening
+    /// socket number is its place among the `listen` and `listen_with` calls (from 0).
+    pub fn listen_with(mut self, addr: SocketAddr, balance: Balance) -> Builder {
+        self.listen.push((addr, Some(balance)));
         self
     }
 
@@ -176,7 +197,8 @@ impl Builder {
         self
     }
 
-    /// Which thread an accepted connection is handed to. The default is [`Balance::RoundRobin`].
+    /// Which thread a connection accepted on a [`listen`](Builder::listen) socket is handed to. The default is
+    /// [`Balance::RoundRobin`]. A [`listen_with`](Builder::listen_with) socket keeps its own balance.
     pub fn balance(mut self, balance: Balance) -> Builder {
         self.balance = balance;
         self
@@ -314,9 +336,12 @@ impl Builder {
         let config = Config {
             threads,
             event_capacity: self.event_capacity,
-            listen: self.listen,
+            listen: self
+                .listen
+                .into_iter()
+                .map(|(addr, balance)| (addr, balance.unwrap_or(self.balance)))
+                .collect(),
             cpus,
-            balance: self.balance,
             sizes,
         };
         Ok((config, unread))

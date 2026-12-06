@@ -48,12 +48,48 @@ pub trait Handler {
     type Message: Send + 'static;
 
     /// This thread took connection `sock`, accepted on listening socket number `listener` (the order in which
-    /// [`Builder::listen`](crate::Builder::listen) was called, from 0). `TCP_NODELAY` is on. Closing it is the
-    /// handler's job ([`Context::close`]). Get the peer address with [`Context::peer_addr`].
+    /// [`Builder::listen`](crate::Builder::listen) and [`Builder::listen_with`](crate::Builder::listen_with)
+    /// were called, from 0). `TCP_NODELAY` is on. Closing it is the handler's job ([`Context::close`]). Get the
+    /// peer address with [`Context::peer_addr`].
     ///
     /// In a round of the loop, connections are delivered here before sockets are read, so a receive armed here
     /// can read in the same round.
     fn accepted(&mut self, cx: &mut Context<'_, Self::Message>, listener: usize, sock: Sock);
+
+    /// Picks the thread that takes a connection accepted on listening socket number `listener`, whose peer
+    /// address is `peer`. It is called only for a listening socket whose balance is [`Balance::Handler`]
+    /// ([`Builder::listen_with`], [`Builder::balance`]), once per connection, before
+    /// [`accepted`](Handler::accepted), on the thread that owns the listening socket.
+    ///
+    /// - `Some(thread)`: thread `thread` takes the connection. `Some(cx.thread())` keeps it on this thread
+    ///   without a message between threads.
+    /// - `None`: the connection is placed in turn, as with [`Balance::RoundRobin`].
+    ///
+    /// [`accepted`](Handler::accepted) does not always follow: if the thread that takes the connection cannot
+    /// put it in its socket table, it gets [`accept_error`](Handler::accept_error) instead, and a runtime that is
+    /// stopping may deliver nothing.
+    ///
+    /// The default implementation returns `None`.
+    ///
+    /// # Panics
+    ///
+    /// The runtime panics on this thread if the returned thread number is [`cx.threads()`](Context::threads) or
+    /// more, with the message `Handler::place returned thread <thread>, but the runtime has <threads> threads`.
+    /// The panic stops the runtime, and [`Runtime::join`](crate::Runtime::join) raises it.
+    ///
+    /// [`Balance::Handler`]: crate::Balance::Handler
+    /// [`Balance::RoundRobin`]: crate::Balance::RoundRobin
+    /// [`Builder::listen_with`]: crate::Builder::listen_with
+    /// [`Builder::balance`]: crate::Builder::balance
+    fn place(
+        &mut self,
+        cx: &mut Context<'_, Self::Message>,
+        listener: usize,
+        peer: SocketAddr,
+    ) -> Option<usize> {
+        let _ = (cx, listener, peer);
+        None
+    }
 
     /// A connection could not be accepted on listening socket number `listener`. It is called in two cases.
     ///
@@ -91,8 +127,9 @@ pub trait Handler {
     );
 
     /// Called once at the end of a round of the loop if that round delivered anything to the handler
-    /// (completions, accepts, messages, timers) or there was a [`Context::request_turn`]. Do work that is needed
-    /// only once per round here (processing batched work, retrying sends that found no buffer with `alloc`).
+    /// (completions, accepts, [`place`](Handler::place) calls, messages, timers) or there was a
+    /// [`Context::request_turn`]. Do work that is needed only once per round here (processing batched work,
+    /// retrying sends that found no buffer with `alloc`).
     ///
     /// The default implementation does nothing.
     fn after_completions(&mut self, cx: &mut Context<'_, Self::Message>) {
@@ -160,7 +197,7 @@ pub struct Context<'a, M> {
     pub(crate) handle: &'a Handle<M>,
     pub(crate) thread: usize,
     pub(crate) cpu: Option<usize>,
-    // Whether to count this thread's sockets (Balance::FewestSources).
+    // Whether to count this thread's sockets (a listening socket uses Balance::FewestSources).
     pub(crate) count_sources: bool,
 }
 

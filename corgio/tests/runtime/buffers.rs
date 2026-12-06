@@ -5,38 +5,16 @@
 
 use crate::common::*;
 use corgio::{Buf, Context, Sock, MAX_SEND_BUFS};
-use std::any::Any;
 use std::io::{Read, Write};
-use std::panic::{self, AssertUnwindSafe};
-use std::sync::mpsc;
 use std::thread;
 
-// The panic message.
-fn message(payload: Box<dyn Any + Send>) -> String {
-    match payload.downcast::<String>() {
-        Ok(text) => *text,
-        Err(payload) => payload
-            .downcast::<&str>()
-            .map(|text| text.to_string())
-            .unwrap_or_default(),
-    }
-}
-
-// Waits for the runtime to end with the handler's panic and fetches its message. `join` waits on another thread.
-// If no panic occurs and the runtime does not end, the test does not hang but fails with "join did not return"
-// (⑥-2 A review P3-9).
+// Waits for the runtime to end with the handler's panic and fetches its message ([`runtime_panic`]). The
+// handler's reports are kept receivable until then, so the handler does not panic on a closed channel first.
 fn join_panic(server: Server) -> String {
     let Server { runtime, seen } = server;
-    let (joined, join) = mpsc::channel();
-    thread::spawn(move || {
-        let result = panic::catch_unwind(AssertUnwindSafe(|| runtime.join()));
-        let _ = joined.send(result.map_err(message));
-    });
-    let joined = join
-        .recv_timeout(TIMEOUT)
-        .expect("join did not return: the handler did not panic");
+    let text = runtime_panic(runtime);
     drop(seen);
-    joined.expect_err("the handler panic reaches join")
+    text
 }
 
 #[test]

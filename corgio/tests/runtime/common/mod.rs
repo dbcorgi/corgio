@@ -8,13 +8,42 @@
 
 use corgio::{Buf, Completion, Context, Handler, Sock};
 use corgio::{Builder, Runtime, TimerId};
+use std::any::Any;
 use std::io;
 use std::net::{SocketAddr, TcpStream};
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
 use std::time::Duration;
 
 /// The time limit that makes a test fail instead of hanging when the runtime does not answer.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+// The panic message.
+fn message(payload: Box<dyn Any + Send>) -> String {
+    match payload.downcast::<String>() {
+        Ok(text) => *text,
+        Err(payload) => payload
+            .downcast::<&str>()
+            .map(|text| text.to_string())
+            .unwrap_or_default(),
+    }
+}
+
+/// Waits for the runtime to end with a panic on one of its threads and fetches the panic message. `join` waits on
+/// another thread. If no panic occurs and the runtime does not end, the test does not hang but fails with "join did
+/// not return".
+pub fn runtime_panic<M: Send + 'static>(runtime: Runtime<M>) -> String {
+    let (joined, join) = mpsc::channel();
+    thread::spawn(move || {
+        let result = panic::catch_unwind(AssertUnwindSafe(|| runtime.join()));
+        let _ = joined.send(result.map_err(message));
+    });
+    let joined = join
+        .recv_timeout(TIMEOUT)
+        .expect("join did not return: the runtime did not panic");
+    joined.expect_err("the panic reaches join")
+}
 
 /// Work to run on a runtime thread.
 pub struct Job(pub Box<Work>);

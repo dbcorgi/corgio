@@ -67,7 +67,7 @@ flowchart LR
 
 ### Process layout
 
-A process has N threads, and each thread has its own event loop and handler. Listening socket k (a socket that accepts new connections, numbered in the order of the `Builder::listen` calls) is owned by thread k % N, so a single listening socket is owned by thread 0. By default the nth connection goes to thread n % N; with `Builder::balance(Balance::FewestSources)` it goes to the thread with the fewest sockets (see "Connection placement" below).
+A process has N threads, and each thread has its own event loop and handler. Listening socket k (a socket that accepts new connections, numbered in the order of the `Builder::listen` and `Builder::listen_with` calls) is owned by thread k % N, so a single listening socket is owned by thread 0. By default the nth connection goes to thread n % N; with `Balance::FewestSources` it goes to the thread with the fewest sockets, and with `Balance::Handler` to the thread the handler picks. Each listening socket can have its own balance (see "Connection placement" below).
 
 ```mermaid
 flowchart TB
@@ -90,7 +90,7 @@ flowchart TB
       HN["Handler<br/>[user code]"]
       EN <--> HN
     end
-    L -->|"to thread<br/>n % N"| E0
+    L -->|"to the thread<br/>its balance picks"| E0
     L -.->|"message queue"| E1
     L -.->|"message queue"| EN
   end
@@ -101,7 +101,7 @@ flowchart TB
   HN ==> UP
 ```
 
-- Threads share almost no state. Poll, sockets, buffers, timers, and connection state all belong to one thread. So handlers and their state need not be `Send`, and there is nothing to lock. Besides the message queues, the threads share only the run state (running, not listening, stopped), the counter that numbers accepted connections, and, with `Balance::FewestSources`, one atomic per thread that counts its sockets.
+- Threads share almost no state. Poll, sockets, buffers, timers, and connection state all belong to one thread. So handlers and their state need not be `Send`, and there is nothing to lock. Besides the message queues, the threads share only the run state (running, not listening, stopped), the counter that numbers connections placed in turn, and, when a listening socket uses `Balance::FewestSources`, one atomic per thread that counts its sockets.
 - The only path between threads is a message queue. It is used only when the thread that owns a listening socket hands an accepted connection to another thread, and when a handler sends a message (a detached socket included) to another thread. The sender pushes onto the message queue and wakes the receiving thread.
 - A thread with nothing to do sleeps. It waits in Poll until the next event or the nearest timer deadline, and does not wake periodically. The one exception is returning buffer memory: while more than 4 MiB of buffers have memory attached, the thread wakes once every 10 seconds to look for unused memory, and every 10 ms while it has some to return.
 
@@ -176,7 +176,7 @@ flowchart TB
 | `poll::socks` | The socket table: each socket's pending requests, the reading done for them, and the queue of completions to deliver |
 | `poll::pool` | Each thread's buffer pool: the buffer memory and the stack of free buffers (the buffer returned last is reused first) |
 | `poll::wait` | Each thread's Poll, waker, and message queue, and how long to wait in Poll |
-| `poll::listen` | Hands connections accepted by the listening sockets to threads, round-robin or to the thread with the fewest sockets. If an accept fails for lack of file descriptors, it retries 0.5 seconds later |
+| `poll::listen` | Hands connections accepted by the listening sockets to threads by each socket's balance: round-robin, to the thread with the fewest sockets, or to the thread the handler picks. If an accept fails for lack of file descriptors, it retries 0.5 seconds later |
 | `handler` | The `Handler` trait users implement, the `Context` lent to each call, and `Completion` |
 | `engine` | The contract between `Context` and the code that drives the sockets: the requests a handler makes (`Engine`) and the buffer store they use (`BufferStore`) |
 | `handle` | Used inside and outside the runtime threads to send messages to threads or stop the runtime |
@@ -410,12 +410,51 @@ Sending (one send per socket at a time, resending the rest after a partial `Sent
 
 ### Connection placement
 
-With the default (`Balance::RoundRobin`), connections accepted by the listening sockets are handed to threads in turn, in the order they were accepted. The nth connection goes to thread n % N. If connection lifetimes vary widely, the number of connections per thread can drift apart. In that case, use `Builder::new().balance(Balance::FewestSources)` to hand each connection to the thread with the fewest sockets.
+With the default (`Balance::RoundRobin`), connections accepted by the listening sockets are handed to threads in turn, in the order they were accepted. The nth connection placed in turn goes to thread n % N. If connection lifetimes vary widely, the number of connections per thread can drift apart. In that case, use `Builder::new().balance(Balance::FewestSources)` to hand each connection to the thread with the fewest sockets.
 
 - **What is counted**: Every socket in that thread's table (accepted connections, `connect`, `attach`) that has not yet left it with `close` or `detach` (client, backend, idle connections, and so on), plus accepted connections picked for that thread but not yet delivered to the handler. Listening sockets are not counted.
 - **Ties**: The starting point shifts with each connection, so ties are broken round-robin.
 - **Accuracy**: Approximate. With several listening sockets, threads accepting at the same time can pick the same thread.
-- **`RoundRobin`**: Counts nothing.
+- **`RoundRobin`**: Counts nothing, unless another listening socket uses `FewestSources`.
+
+`Builder::balance` sets the balance of every `Builder::listen` socket, whether it is called before or after `listen`. `Builder::listen_with(addr, balance)` gives one listening socket its own balance. When any listening socket uses `FewestSources`, the connections every listening socket places are counted, so it sees them all.
+
+With `Balance::Handler`, the thread that owns the listening socket calls `Handler::place` for each connection with the listening socket number and the peer address, before `accepted`. `Some(thread)` hands the connection to that thread, and `Some(cx.thread())` keeps it on this thread without a message between threads. `None` places it in turn, as `RoundRobin` does; a connection that `place` gave a thread does not use up a turn. A thread number of `cx.threads()` or more panics. `place` is never called for a listening socket with another balance. The example below spreads a busy port in turn and keeps every connection of a quiet port on thread 1, which owns its listening socket:
+
+```rust
+use corgio::{Balance, Builder, Completion, Context, Handler, Sock};
+use std::net::SocketAddr;
+
+struct Proxy;
+
+impl Handler for Proxy {
+    type Message = ();
+
+    // Called only for listening socket 1, the one with `Balance::Handler`.
+    fn place(&mut self, cx: &mut Context<'_, ()>, _listener: usize, _peer: SocketAddr) -> Option<usize> {
+        Some(cx.thread())
+    }
+
+    fn accepted(&mut self, cx: &mut Context<'_, ()>, _listener: usize, sock: Sock) {
+        cx.close(sock, 0);
+    }
+
+    fn completed(&mut self, _cx: &mut Context<'_, ()>, _token: u64, _completion: Completion) {}
+}
+
+fn main() -> std::io::Result<()> {
+    let any = "127.0.0.1:0".parse().unwrap();
+    let runtime = Builder::new()
+        .threads(4)
+        // Listening socket 0, owned by thread 0: busy, placed in turn.
+        .listen(any)
+        // Listening socket 1, owned by thread 1: quiet, kept on thread 1.
+        .listen_with(any, Balance::Handler)
+        .start(|_cx| Proxy)?;
+    runtime.stop();
+    runtime.join()
+}
+```
 
 ### Stopping
 

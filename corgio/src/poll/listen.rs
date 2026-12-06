@@ -1,5 +1,6 @@
 //! Listening sockets: accept connections and distribute them to threads.
 
+use crate::builder::Balance;
 use crate::handle::{Handle, Mail};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Interest, Registry, Token};
@@ -195,16 +196,19 @@ pub(crate) enum Accept {
 }
 
 pub(crate) struct Listener {
-    // The order in which Builder::listen was called.
+    // The order in which Builder::listen and Builder::listen_with were called.
     index: usize,
+    balance: Balance,
     inner: TcpListener,
 }
 
 impl Listener {
-    /// Binds to the address and starts listening. The socket is non-blocking.
-    pub(crate) fn bind(index: usize, addr: SocketAddr) -> io::Result<Listener> {
+    /// Binds to the address and starts listening, placing its connections by `balance`. The socket is
+    /// non-blocking.
+    pub(crate) fn bind(index: usize, addr: SocketAddr, balance: Balance) -> io::Result<Listener> {
         Ok(Listener {
             index,
+            balance,
             inner: TcpListener::bind(addr)?,
         })
     }
@@ -213,7 +217,8 @@ impl Listener {
         self.inner.local_addr()
     }
 
-    /// The order in which [`Builder::listen`](crate::Builder::listen) was called.
+    /// The order in which [`Builder::listen`](crate::Builder::listen) and
+    /// [`Builder::listen_with`](crate::Builder::listen_with) were called.
     pub(crate) fn index(&self) -> usize {
         self.index
     }
@@ -229,40 +234,60 @@ impl Listener {
         let _ = registry.deregister(&mut self.inner);
     }
 
-    /// Accepts one connection and picks the thread to take it. It picks in turn by the sequence number of the
-    /// connections the runtime accepted (`assign`), or, when socket counts are tracked (`count_sources`), scans
-    /// from the thread of that sequence number and picks the thread with the smallest count (`fewest`). If the
-    /// picked thread is `thread` (this thread), it is [`Accept::Local`]; otherwise [`Accept::Remote`].
+    /// Accepts one connection and picks the thread to take it by the listening socket's balance.
+    /// `RoundRobin` picks in turn by the sequence number of the connections placed in turn (`assign`).
+    /// `FewestSources` scans from the thread of that sequence number and picks the thread with the smallest
+    /// count (`fewest`). `Handler` picks the thread `place` returns for the peer address, or in turn if it
+    /// returns `None`. If the picked thread is `thread` (this thread), it is [`Accept::Local`]; otherwise
+    /// [`Accept::Remote`].
     ///
-    /// When socket counts are tracked, the connection is added to the picked thread's count here. The caller
-    /// must pass it on to [`Context::adopt`](crate::Context::adopt) or [`hand_over`], which subtract it again if
-    /// it does not reach that thread's socket table.
+    /// When socket counts are tracked (`count_sources`, always so for a `FewestSources` socket), the
+    /// connection is added to the picked thread's count here, whatever the balance. The caller must pass it on
+    /// to [`Context::adopt`](crate::Context::adopt) or [`hand_over`], which subtract it again if it does not
+    /// reach that thread's socket table.
     ///
     /// Handing over the connection, calling the handler, the retry timer, and the next turn are up to the caller.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `place` returns a thread number that is not less than the thread count.
     pub(crate) fn accept_one<M>(
         &self,
         handle: &Handle<M>,
         thread: usize,
         count_sources: bool,
+        place: impl FnOnce(SocketAddr) -> Option<usize>,
     ) -> Accept {
         match self.inner.accept() {
-            Ok((stream, _peer)) => {
-                let start = assign(handle.next_accepted(), handle.threads());
-                let chosen = if count_sources {
-                    // A value another thread changes while this one reads is accepted as is (the value is
-                    // approximate).
-                    let sources = handle.sources();
-                    let chosen = fewest(sources.len(), start, |thread| {
-                        sources[thread].load(Ordering::Relaxed)
-                    });
-                    // Counted right after it is chosen, so every choice that starts after this line sees it. A
-                    // choice another thread makes between the scan above and this line does not (the value is
-                    // approximate).
-                    handle.add_source(chosen);
-                    chosen
-                } else {
-                    start
+            Ok((stream, peer)) => {
+                let chosen = match self.balance {
+                    Balance::RoundRobin => assign(handle.next_accepted(), handle.threads()),
+                    Balance::FewestSources => {
+                        let start = assign(handle.next_accepted(), handle.threads());
+                        // A value another thread changes while this one reads is accepted as is (the value is
+                        // approximate).
+                        let sources = handle.sources();
+                        fewest(sources.len(), start, |thread| {
+                            sources[thread].load(Ordering::Relaxed)
+                        })
+                    }
+                    Balance::Handler => match place(peer) {
+                        Some(chosen) => {
+                            let threads = handle.threads();
+                            assert!(
+                                chosen < threads,
+                                "Handler::place returned thread {chosen}, but the runtime has {threads} threads"
+                            );
+                            chosen
+                        }
+                        None => assign(handle.next_accepted(), handle.threads()),
+                    },
                 };
+                // Counted right after it is chosen, so every choice that starts after this line sees it. A choice
+                // another thread makes between this choice and this line does not (the value is approximate).
+                if count_sources {
+                    handle.add_source(chosen);
+                }
                 if chosen == thread {
                     Accept::Local(stream)
                 } else {
