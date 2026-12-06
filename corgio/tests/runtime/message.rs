@@ -4,8 +4,10 @@
 
 use crate::common::TIMEOUT;
 use corgio::{Builder, Completion, Context, Handler, SendError, Sock};
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
 
 const THREADS: usize = 3;
 
@@ -127,4 +129,91 @@ fn burst_larger_than_one_inbox_batch_arrives_in_order() {
     runtime.stop();
     runtime.join().unwrap();
     assert_eq!(reports.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+}
+
+// A handler that counts the messages it receives.
+struct Count {
+    arrived: Arc<AtomicUsize>,
+}
+
+impl Handler for Count {
+    type Message = ();
+
+    fn accepted(&mut self, _cx: &mut Context<'_, ()>, _listener: usize, _sock: Sock) {}
+
+    fn completed(&mut self, _cx: &mut Context<'_, ()>, _token: u64, _completion: Completion) {}
+
+    fn message(&mut self, _cx: &mut Context<'_, ()>, _message: ()) {
+        self.arrived.fetch_add(1, Relaxed);
+    }
+}
+
+/// Defect caught: mail put in while the thread empties its queue or goes back to sleep stays there with nothing
+/// to wake the thread. A sender wakes the thread only if no wake is on its way, so the thread must say "wake me
+/// again" before it takes its mail out; saying it after the queue was seen empty strands mail put in between.
+/// (`mail_put_in_behind_a_pending_wake_does_not_wake_again_and_all_of_it_arrives` in `src/poll/run.rs` pins that
+/// order; this test looks for stranded mail under real timing.)
+///
+/// In each round two threads send one message each, the second a varying moment after the first so that it
+/// arrives around the time the thread finishes with the first. Then nobody sends until both have arrived, so
+/// mail left behind in any round fails the test instead of being picked up by the wake of a later message.
+#[test]
+fn mail_sent_as_the_thread_goes_back_to_sleep_is_never_left_in_the_queue() {
+    const ROUNDS: usize = 50_000;
+    // The second sender's delay sweeps this many steps of busy work.
+    const STEPS: usize = 256;
+    let arrived = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&arrived);
+    let runtime = Builder::new()
+        .threads(1)
+        .start(move |_cx| Count {
+            arrived: Arc::clone(&counter),
+        })
+        .unwrap();
+
+    // The main thread and the two senders meet at the barrier at the start of each round.
+    let barrier = Barrier::new(3);
+    let stop = AtomicBool::new(false);
+    let stranded = thread::scope(|scope| {
+        for late in [false, true] {
+            let (handle, barrier, stop) = (runtime.handle().clone(), &barrier, &stop);
+            scope.spawn(move || {
+                for round in 0.. {
+                    barrier.wait();
+                    if stop.load(Relaxed) {
+                        return;
+                    }
+                    if late {
+                        for _ in 0..round % STEPS {
+                            std::hint::spin_loop();
+                        }
+                    }
+                    handle.send(0, ()).unwrap();
+                }
+            });
+        }
+        let mut stranded = None;
+        'rounds: for round in 0..ROUNDS {
+            barrier.wait();
+            let expected = 2 * (round + 1);
+            let deadline = Instant::now() + TIMEOUT;
+            while arrived.load(Relaxed) < expected {
+                if Instant::now() >= deadline {
+                    stranded = Some((round, arrived.load(Relaxed), expected));
+                    break 'rounds;
+                }
+                std::hint::spin_loop();
+            }
+        }
+        // Lets the senders end, also when a round failed: a panic in here would wait for them forever.
+        stop.store(true, Relaxed);
+        barrier.wait();
+        stranded
+    });
+
+    runtime.stop();
+    runtime.join().unwrap();
+    if let Some((round, arrived, expected)) = stranded {
+        panic!("round {round}: {arrived} of {expected} messages arrived");
+    }
 }

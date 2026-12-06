@@ -102,7 +102,7 @@ flowchart TB
 ```
 
 - Threads share almost no state. Poll, sockets, buffers, timers, and connection state all belong to one thread. So handlers and their state need not be `Send`, and there is nothing to lock. Besides the message queues, the threads share only the run state (running, not listening, stopped), the counter that numbers connections placed in turn, and, when a listening socket uses `Balance::FewestSources`, one atomic per thread that counts its sockets.
-- The only path between threads is a message queue. It is used only when the thread that owns a listening socket hands an accepted connection to another thread, and when a handler sends a message (a detached socket included) to another thread. The sender pushes onto the message queue and wakes the receiving thread.
+- The only path between threads is a message queue. It is used only when the thread that owns a listening socket hands an accepted connection to another thread, and when a handler sends a message (a detached socket included) to another thread. The sender pushes onto the message queue and wakes the receiving thread, unless a wake is already on its way to it: a burst of messages or handed-over connections costs one wake (a system call), not one each.
 - A thread with nothing to do sleeps. It waits in Poll until the next event or the nearest timer deadline, and does not wake periodically. The one exception is returning buffer memory: while more than 4 MiB of buffers have memory attached, the thread wakes once every 10 seconds to look for unused memory, and every 10 ms while it has some to return.
 
 ### Module layout
@@ -296,7 +296,7 @@ The runtime reads and writes the sockets itself, so the Windows rule against spi
 
 ```text
 corgio/          Runtime crate. src/tls/ (tls module) is enabled by features
-corgio/tests/    Integration tests: runtime/ and tls/ (one binary each), accept_retry.rs and signal.rs (separate binaries), bench.rs (ignored measurements), tidy.rs (repository text rules)
+corgio/tests/    Integration tests: runtime/ and tls/ (one binary each), accept_retry.rs and signal.rs (separate binaries), bench.rs and bench_wake.rs (ignored measurements), tidy.rs (repository text rules)
 examples/        Examples built only on the public API (redis_relay: a Redis relay server)
 ```
 
@@ -880,7 +880,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 Building with `--workspace` also enables on `corgio` the features the examples enable (`aws-lc-rs`, `logging`). To check each feature combination, pick features with `-p corgio`. The combinations CI runs are in `.github/workflows/ci.yml`.
 
-The tests the two `--ignored` commands run are skipped by default. `stress` is a 12-second load test. `bench` (Unix only) prints measurements to stderr; `CORGIO_BENCH_BUFFER` sets the buffer size in bytes (the runtime's default if unset) and `CORGIO_BENCH_HEAVY` the number of heavy connections in `bench_mixed` (32 if unset).
+The tests the two `--ignored` commands run are skipped by default. `stress` is a 12-second load test. `bench` (Unix only) prints measurements to stderr; `CORGIO_BENCH_BUFFER` sets the buffer size in bytes (the runtime's default if unset) and `CORGIO_BENCH_HEAVY` the number of heavy connections in `bench_mixed` (32 if unset). `bench_wake` (Unix only, run the same way with `--test bench_wake --test-threads 1`) measures handing messages and connections to another thread in bursts of `CORGIO_BENCH_BURST` (64 if unset).
 
 The crypto backends of the TLS features and OpenSSL are written in C, so a C compiler is required (`openssl-vendored` also needs perl and make). If you use `corgio` as a dependency without enabling these features, it is not needed. However, `corgio`'s tests need a C compiler even without features, because of the dev-dependencies that generate certificates (rcgen, aws-lc-rs). On Windows, building aws-lc-rs without the `aws-lc-rs` feature (no features, or `ring`) also needs NASM (an assembler); with the feature on, rustls makes aws-lc-rs use prebuilt NASM objects. To avoid installing NASM, set `AWS_LC_SYS_PREBUILT_NASM=1` as CI does.
 

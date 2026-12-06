@@ -340,11 +340,16 @@ fn deliver<H: Handler>(
 
 /// Takes messages from the message queue up to the limit and gives them to the handler. The first value is
 /// `true` if the limit was reached and messages may remain, and the second is `true` if the handler was called.
+///
+/// Before taking anything out, it tells the senders that mail put in from now on must wake this thread again
+/// ([`Handle::opening_mail`](crate::Handle::opening_mail)). Doing that after the queue is seen empty would strand
+/// mail put in between the two.
 pub(crate) fn open_mail<H: Handler>(
     inbox: &Receiver<Mail<H::Message>>,
     handler: &mut H,
     cx: &mut Context<'_, H::Message>,
 ) -> (bool, bool) {
+    cx.handle.opening_mail(cx.thread);
     let mut opened = false;
     for _ in 0..INBOX_BATCH {
         match inbox.try_recv() {
@@ -735,6 +740,58 @@ mod tests {
         // Only the query wakes it.
         assert_eq!(ask(), before + 3);
 
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+
+    /// Defect caught: every piece of mail wakes the thread with a system call of its own even when a wake is
+    /// already on its way, or mail put in behind that wake is not delivered.
+    #[test]
+    fn mail_put_in_behind_a_pending_wake_does_not_wake_again_and_all_of_it_arrives() {
+        const MESSAGES: usize = 100;
+        let (runtime, _seen) = start(Builder::new().threads(1));
+        let handle = runtime.handle().clone();
+        // Holds the thread inside a message. The thread has turned its flag off before taking this message out,
+        // so the next piece of mail wakes it.
+        let (entered, holding) = mpsc::channel();
+        let (release, held) = mpsc::channel::<()>();
+        let hold = Job(Box::new(move |_probe, _cx| {
+            entered.send(()).unwrap();
+            let _ = held.recv_timeout(TIMEOUT);
+        }));
+        assert!(handle.send(0, hold).is_ok());
+        holding.recv_timeout(TIMEOUT).unwrap();
+
+        let before = handle.wakes();
+        let (arrived, arrivals) = mpsc::channel();
+        for n in 0..MESSAGES {
+            let arrived = arrived.clone();
+            let job = Job(Box::new(move |_probe, _cx| arrived.send(n).unwrap()));
+            assert!(handle.send(0, job).is_ok());
+        }
+        // Only the first of them found the flag off.
+        assert_eq!(handle.wakes() - before, 1);
+
+        release.send(()).unwrap();
+        for n in 0..MESSAGES {
+            assert_eq!(arrivals.recv_timeout(TIMEOUT).unwrap(), n);
+        }
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+
+    /// Defect caught: the thread does not turn its flag off when it takes its mail out, so mail sent after it
+    /// has gone back to sleep wakes nobody.
+    #[test]
+    fn mail_for_a_thread_that_went_back_to_sleep_wakes_it_each_time() {
+        let (runtime, _seen) = start(Builder::new().threads(1));
+        for _ in 0..3 {
+            // Gives the thread time to empty its queue and fall asleep.
+            thread::sleep(Duration::from_millis(50));
+            let before = runtime.handle().wakes();
+            call(&runtime, 0, |_probe, _cx| ());
+            assert_eq!(runtime.handle().wakes() - before, 1);
+        }
         runtime.stop();
         runtime.join().unwrap();
     }
