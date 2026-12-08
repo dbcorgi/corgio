@@ -1,0 +1,33 @@
+name: Release
+
+# Publishes corgio to crates.io when a version tag (v*) is pushed. The token comes from crates.io trusted publishing
+# (rust-lang/crates-io-auth-action): a short-lived token for this run only, revoked when the job ends. No crates.io
+# token is stored in the repository. The `release` environment holds the job until a maintainer approves it.
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      # The tag must name the version in corgio/Cargo.toml, so that v0.2.0 cannot publish 0.1.1 by mistake.
+      - run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "corgio") | .version')
+          test "v$version" = "$GITHUB_REF_NAME" || { echo "tag $GITHUB_REF_NAME != corgio $version"; exit 1; }
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish -p corgio --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
