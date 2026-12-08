@@ -1,6 +1,7 @@
-// Tests for releasing memory. In test builds `KEEP_WINDOW` is 200 ms. B-2a, b, and c run on Linux and macOS, where
-// buffer memory is mmap. The memory left is checked with `resident` (mincore) on Linux and with the pool state
-// (the number of buffers with memory attached) on macOS. On macOS, resident does not drop even after release.
+// Tests for releasing memory. In test builds `KEEP_WINDOW` is 200 ms. The three tests of memory kept and released
+// run on Linux and macOS, where buffer memory is mmap. The memory left is checked with `resident` (mincore) on
+// Linux and with the pool state (the number of buffers with memory attached) on macOS. On macOS, resident does not
+// drop even after release.
 
 use super::keep_bufs;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -287,7 +288,7 @@ fn received(runtime: &Runtime<Job>) -> usize {
     call(runtime, |probe, _cx| probe.received)
 }
 
-/// B-2a. The defect it catches: unused buffer memory is not released. After using and returning three times
+/// The defect it catches: unused buffer memory is not released. After using and returning three times
 /// `KEEP_MIN` and then doing nothing, the memory kept drops to at most `KEEP_MIN` + buffers in use within 3
 /// seconds.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -308,7 +309,7 @@ fn unused_buffer_memory_is_returned() {
         }
     };
     eprintln!(
-        "B-2a: kept before {before}, after use {peak}, after {:?} {after} (limit {limit})",
+        "unused_buffer_memory_is_returned: kept before {before}, after use {peak}, after {:?} {after} (limit {limit})",
         started.elapsed()
     );
     assert!(after <= limit, "{after} bytes kept, limit {limit}");
@@ -316,8 +317,9 @@ fn unused_buffer_memory_is_returned() {
     runtime.join().unwrap();
 }
 
-/// B-2b. The defect it catches: a busy thread does not release. After using and returning as in B-2a, it drops
-/// to the same bound within 3 seconds even while a socket pair exchanges a 1 KiB message without pause.
+/// The defect it catches: a busy thread does not release. After using and returning as in
+/// `unused_buffer_memory_is_returned`, it drops to the same bound within 3 seconds even while a socket pair
+/// exchanges a 1 KiB message without pause.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn a_busy_thread_still_returns_unused_memory() {
@@ -339,7 +341,7 @@ fn a_busy_thread_still_returns_unused_memory() {
     };
     let exchanged = received(&runtime) - first;
     eprintln!(
-        "B-2b: kept before {before}, after use {peak}, after {:?} {after} (limit {limit}), {exchanged} receives meanwhile",
+        "a_busy_thread_still_returns_unused_memory: kept before {before}, after use {peak}, after {:?} {after} (limit {limit}), {exchanged} receives meanwhile",
         started.elapsed()
     );
     assert!(exchanged > 0, "the pair exchanged nothing");
@@ -348,7 +350,7 @@ fn a_busy_thread_still_returns_unused_memory() {
     runtime.join().unwrap();
 }
 
-/// B-2c. The defect it catches: what was recently used is not kept. When using three times `KEEP_MIN` and
+/// The defect it catches: what was recently used is not kept. When using three times `KEEP_MIN` and
 /// returning it right away is repeated every 50 ms for 2 seconds, from the second time on that much stays
 /// resident even right before use.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -374,12 +376,12 @@ fn memory_in_recent_use_is_kept() {
         rounds += 1;
         thread::sleep(Duration::from_millis(50));
     }
-    eprintln!("B-2c: {rounds} uses, least kept before a use {least}");
+    eprintln!("memory_in_recent_use_is_kept: {rounds} uses, least kept before a use {least}");
     runtime.stop();
     runtime.join().unwrap();
 }
 
-/// B-5. The defect it catches: the thread wakes up to release even when there is nothing to release. A thread that
+/// The defect it catches: the thread wakes up to release even when there is nothing to release. A thread that
 /// has used almost no buffers (one receive) does not wake up more than 4 times in 300 ms.
 #[test]
 fn no_excess_means_no_release_wakeups() {

@@ -446,7 +446,7 @@ mod tests {
         answer.recv_timeout(TIMEOUT).unwrap()
     }
 
-    /// B-9. Defects caught: reading one buffer at a time even after a full read, filling several even after a
+    /// Defects caught: reading one buffer at a time even after a full read, filling several even after a
     /// read that was not full, or the completions of several buffers coming out of order. While receiving a large
     /// transfer, checks (buffers taken out to fill, bytes read) for each read.
     #[test]
