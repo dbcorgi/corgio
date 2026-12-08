@@ -47,7 +47,7 @@ fn any_backlog_from_one_up_starts() {
     }
 }
 
-/// B-7. Defect caught: the rules for buffer size, read size, and buffer memory are not checked, or boundary
+/// Defect caught: the rules for buffer size, read size, and buffer memory are not checked, or boundary
 /// values are rejected.
 #[test]
 fn buffer_settings_are_checked_at_start() {
