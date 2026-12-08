@@ -111,7 +111,7 @@ fn echoes_large_payloads_on_many_connections() {
     runtime.join().unwrap();
 }
 
-/// B-8. The defect it catches: when the buffer size is not the default, the range of received bytes or the range
+/// The defect it catches: when the buffer size is not the default, the range of received bytes or the range
 /// to send disagrees with the buffer size, and bytes are lost or changed. It gets 1 MiB back with 16 KiB, 64 KiB,
 /// and 256 KiB buffers (`read_size` is not set, so it is `max(64 KiB, buffer_size)`).
 #[test]

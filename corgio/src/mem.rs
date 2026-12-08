@@ -30,7 +30,7 @@ pub(crate) struct BufMem {
 
 /// The page size of this system in bytes.
 pub(crate) fn page_size() -> usize {
-    // SAFETY: the call takes only an argument.
+    // SAFETY: `sysconf` takes an integer and reads or writes no memory of ours.
     let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
     usize::try_from(size).expect("sysconf(_SC_PAGESIZE)")
 }
@@ -64,8 +64,9 @@ impl BufMem {
         self.cells.len() * self.buffer
     }
 
-    /// The start address of buffer `bid`.
-    pub(crate) fn ptr(&self, bid: u16) -> *mut u8 {
+    // The start address of buffer `bid`. Private: outside this file, buffers are reached only through `get` and
+    // `get_mut`, whose borrow cells keep a write from overlapping a borrow.
+    fn ptr(&self, bid: u16) -> *mut u8 {
         assert!(
             (bid as usize) < self.cells.len(),
             "buffer {bid} out of range"

@@ -1,9 +1,9 @@
 //! Pins a thread to one CPU.
 //!
 //! CPU pinning can be done only with OS system calls (`sched_setaffinity` on Linux, `SetThreadGroupAffinity` on
-//! Windows), and neither the standard library nor `mio` has a safe wrapper for them. So in this crate `unsafe`
-//! appears only in this module and in [`topology`](crate::topology), which reads the CPU layout. It exposes only
-//! one safe function, [`pin_current_thread`].
+//! Windows), and neither the standard library nor `mio` has a safe wrapper for them. So this module uses `unsafe`
+//! for those calls, like [`topology`](crate::topology), which reads the CPU layout, and the Linux and macOS buffer
+//! memory (`mem`). It exposes only one safe function, [`pin_current_thread`].
 
 #![allow(unsafe_code)]
 
