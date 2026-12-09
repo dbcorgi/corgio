@@ -539,9 +539,8 @@ mod tests {
     use std::time::Duration;
 
     const TIMEOUT: Duration = Duration::from_secs(10);
-    // The upper bound on wakeups allowed while idle, beyond those of the buffer pool's clock (`idle_wakeups`).
-    // One or two spurious events and one wakeup for the query do not break the guarantee. A spinning loop wakes
-    // thousands of times in this time.
+    // The upper bound on wakeups allowed while idle. One or two spurious events and one wakeup for the query do
+    // not break the guarantee. A spinning loop wakes thousands of times in this time.
     const IDLE_WAKEUPS: usize = 4;
 
     type Work = dyn for<'a> FnOnce(&mut Probe, &mut Context<'a, Job>) + Send;
@@ -662,15 +661,21 @@ mod tests {
         call(runtime, 0, |_probe, _cx| POLL_WAKEUPS.get())
     }
 
-    // Sleeps `time` and returns how many times the thread woke meanwhile, not counting the wakeups the buffer
-    // pool's clock explains. In test builds the pool makes the thread read the clock every `KEEP_WINDOW` (200 ms)
-    // while buffers have memory attached, and a slow machine stretches the sleeps, so the number of those
-    // wakeups follows the time that really passed.
+    // Sleeps `time` and returns how many times the thread woke meanwhile.
     fn idle_wakeups(runtime: &Runtime<Job>, time: Duration) -> usize {
         let before = wakeups(runtime);
-        let start = std::time::Instant::now();
         thread::sleep(time);
-        let woke = wakeups(runtime) - before;
+        wakeups(runtime) - before
+    }
+
+    // As `idle_wakeups`, for a thread whose buffer pool has its release window open, not counting the wakeups
+    // of the pool's clock: with more than `keep_min` buffers holding memory, the pool makes the thread read the
+    // clock every `KEEP_WINDOW` (200 ms in test builds). A slow machine stretches the sleeps, so the number of
+    // those wakeups follows the time that really passed. Not for a thread whose window is off: there a wakeup
+    // by the clock is the defect to catch.
+    fn idle_wakeups_beside_the_pool_clock(runtime: &Runtime<Job>, time: Duration) -> usize {
+        let start = std::time::Instant::now();
+        let woke = idle_wakeups(runtime, time);
         let ticks =
             (start.elapsed().as_nanos() / crate::release::KEEP_WINDOW.as_nanos()) as usize + 1;
         woke.saturating_sub(ticks)
@@ -771,6 +776,8 @@ mod tests {
                 probe.held.push(buf);
             }
         });
+        // Every buffer is taken out, so more than `keep_min` hold memory and the pool's release window is open:
+        // the wakeups counted below leave out those of its clock.
         // An accepted connection gets a receive armed right away (`Probe::accepted`).
         let mut client = TcpStream::connect(runtime.local_addrs()[0]).unwrap();
         let deadline = std::time::Instant::now() + TIMEOUT;
@@ -778,7 +785,7 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
         }
-        let woke = idle_wakeups(&runtime, Duration::from_millis(300));
+        let woke = idle_wakeups_beside_the_pool_clock(&runtime, Duration::from_millis(300));
         assert!(
             woke <= IDLE_WAKEUPS,
             "woke {woke} times: {}",
@@ -787,7 +794,7 @@ mod tests {
 
         client.write_all(b"x").unwrap();
         thread::sleep(Duration::from_millis(50));
-        let woke = idle_wakeups(&runtime, Duration::from_millis(300));
+        let woke = idle_wakeups_beside_the_pool_clock(&runtime, Duration::from_millis(300));
         assert!(
             woke <= IDLE_WAKEUPS,
             "woke {woke} times: {}",

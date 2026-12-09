@@ -406,13 +406,8 @@ fn no_excess_means_no_release_wakeups() {
         })
     };
     let before = wakeups();
-    let start = Instant::now();
     thread::sleep(Duration::from_millis(300));
     let woke = wakeups() - before;
-    // The pool makes the thread read the clock every `KEEP_WINDOW` while buffers have memory attached, and a
-    // slow machine stretches the sleeps, so those wakeups are taken off by the time that really passed.
-    let ticks = (start.elapsed().as_nanos() / super::KEEP_WINDOW.as_nanos()) as usize + 1;
-    let woke = woke.saturating_sub(ticks);
     assert!(
         woke <= IDLE_WAKEUPS,
         "woke {woke} times: {}",
