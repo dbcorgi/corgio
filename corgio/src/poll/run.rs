@@ -42,6 +42,10 @@ pub(crate) const COMPLETION_BATCH: usize = 256;
 thread_local! {
     /// How many times this thread's completion poll loop returned from Poll. Tests check that it does not spin.
     pub(crate) static POLL_WAKEUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The last returns from Poll on this thread, oldest first ([`Wake`]). A test that counts wakeups prints
+    /// them when it fails, to say why the thread woke.
+    pub(crate) static POLL_LOG: std::cell::RefCell<std::collections::VecDeque<Wake>> =
+        const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     /// For each read on this thread, (buffers taken out to fill, bytes read, or 0 if blocked or an error). Tests
     /// check that several buffers are filled after a full read.
     pub(crate) static READS: std::cell::RefCell<Vec<(usize, usize)>> =
@@ -49,6 +53,80 @@ thread_local! {
     /// Changes to the next writes on this thread, in order (`Socks::write`).
     pub(crate) static WRITE_FAULTS: std::cell::RefCell<std::collections::VecDeque<Option<usize>>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+}
+
+/// One return from Poll, for [`POLL_LOG`].
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct Wake {
+    /// When Poll returned.
+    at: Instant,
+    /// The timeout Poll was given.
+    timeout: Option<std::time::Duration>,
+    /// How many events Poll returned.
+    events: usize,
+    /// The first events: the token, whether it is readable, and whether it is writable.
+    first: [(usize, bool, bool); 4],
+}
+
+/// Puts one return from Poll into [`POLL_LOG`], keeping the last 16.
+#[cfg(test)]
+fn log_wake(timeout: Option<std::time::Duration>, events: &Events) {
+    let mut first = [(0, false, false); 4];
+    for (slot, event) in first.iter_mut().zip(events.iter()) {
+        *slot = (event.token().0, event.is_readable(), event.is_writable());
+    }
+    POLL_LOG.with(|log| {
+        let mut log = log.borrow_mut();
+        if log.len() == 16 {
+            log.pop_front();
+        }
+        log.push_back(Wake {
+            at: Instant::now(),
+            timeout,
+            events: events.iter().count(),
+            first,
+        });
+    });
+}
+
+/// The returns from Poll in [`POLL_LOG`] as text: for each, how long ago it was, the timeout, and the events
+/// (`w` is the waker, `l<number>` a listening socket, the others a socket's token; `r` readable, `w` writable).
+#[cfg(test)]
+pub(crate) fn wake_log() -> String {
+    let now = Instant::now();
+    POLL_LOG.with(|log| {
+        log.borrow()
+            .iter()
+            .map(|wake| {
+                let events: Vec<String> = wake.first[..wake.events.min(4)]
+                    .iter()
+                    .map(|&(token, readable, writable)| {
+                        let name = if Token(token) == WAKER {
+                            "w".to_string()
+                        } else if let Some(number) = listener_number(Token(token)) {
+                            format!("l{number}")
+                        } else {
+                            format!("{token:#x}")
+                        };
+                        let (r, w) = (
+                            if readable { "r" } else { "" },
+                            if writable { "w" } else { "" },
+                        );
+                        format!("{name}:{r}{w}")
+                    })
+                    .collect();
+                format!(
+                    "[{:?} ago, timeout {:?}, {} events {}]",
+                    now.duration_since(wake.at),
+                    wake.timeout,
+                    wake.events,
+                    events.join(" ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    })
 }
 
 // The token of a listening socket. Its slot part is u32::MAX, so it does not overlap socket numbers (`Sock`), and
@@ -200,7 +278,10 @@ impl<M> Prepared<M> {
                 wait::poll_timeout(busy, release::earliest(timers.next_deadline(), release_at));
             wait::wait(&mut poll, &mut events, timeout)?;
             #[cfg(test)]
-            POLL_WAKEUPS.with(|wakeups| wakeups.set(wakeups.get() + 1));
+            {
+                POLL_WAKEUPS.with(|wakeups| wakeups.set(wakeups.get() + 1));
+                log_wake(timeout, &events);
+            }
             let state = handle.state();
             if state == STOPPED {
                 return Ok(());
@@ -458,8 +539,9 @@ mod tests {
     use std::time::Duration;
 
     const TIMEOUT: Duration = Duration::from_secs(10);
-    // The upper bound on wakeups allowed while idle. One or two spurious events and one wakeup for the query do
-    // not break the guarantee. A spinning loop wakes thousands of times in this time.
+    // The upper bound on wakeups allowed while idle, beyond those of the buffer pool's clock (`idle_wakeups`).
+    // One or two spurious events and one wakeup for the query do not break the guarantee. A spinning loop wakes
+    // thousands of times in this time.
     const IDLE_WAKEUPS: usize = 4;
 
     type Work = dyn for<'a> FnOnce(&mut Probe, &mut Context<'a, Job>) + Send;
@@ -580,6 +662,25 @@ mod tests {
         call(runtime, 0, |_probe, _cx| POLL_WAKEUPS.get())
     }
 
+    // Sleeps `time` and returns how many times the thread woke meanwhile, not counting the wakeups the buffer
+    // pool's clock explains. In test builds the pool makes the thread read the clock every `KEEP_WINDOW` (200 ms)
+    // while buffers have memory attached, and a slow machine stretches the sleeps, so the number of those
+    // wakeups follows the time that really passed.
+    fn idle_wakeups(runtime: &Runtime<Job>, time: Duration) -> usize {
+        let before = wakeups(runtime);
+        let start = std::time::Instant::now();
+        thread::sleep(time);
+        let woke = wakeups(runtime) - before;
+        let ticks =
+            (start.elapsed().as_nanos() / crate::release::KEEP_WINDOW.as_nanos()) as usize + 1;
+        woke.saturating_sub(ticks)
+    }
+
+    // Why the thread woke lately, for the message of a failed wakeup count.
+    fn woke_by(runtime: &Runtime<Job>) -> String {
+        call(runtime, 0, |_probe, _cx| super::wake_log())
+    }
+
     /// Defect caught: a send whose write fails for lack of the OS's buffer memory after earlier writes of the same
     /// send succeeded reports the bytes counted so far, as other errors do. Such a write may have handed bytes on
     /// without counting them, so the handler would send the rest from a short count and repeat bytes. The send
@@ -644,10 +745,12 @@ mod tests {
         client.write_all(b"x").unwrap();
         assert_eq!(seen.recv_timeout(TIMEOUT).unwrap(), b"x");
 
-        let before = wakeups(&runtime);
-        thread::sleep(Duration::from_millis(300));
-        let woke = wakeups(&runtime) - before;
-        assert!(woke <= IDLE_WAKEUPS, "woke {woke} times");
+        let woke = idle_wakeups(&runtime, Duration::from_millis(300));
+        assert!(
+            woke <= IDLE_WAKEUPS,
+            "woke {woke} times: {}",
+            woke_by(&runtime)
+        );
 
         runtime.stop();
         runtime.join().unwrap();
@@ -675,17 +778,21 @@ mod tests {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(10));
         }
-        let before = wakeups(&runtime);
-        thread::sleep(Duration::from_millis(300));
-        let woke = wakeups(&runtime) - before;
-        assert!(woke <= IDLE_WAKEUPS, "woke {woke} times");
+        let woke = idle_wakeups(&runtime, Duration::from_millis(300));
+        assert!(
+            woke <= IDLE_WAKEUPS,
+            "woke {woke} times: {}",
+            woke_by(&runtime)
+        );
 
         client.write_all(b"x").unwrap();
         thread::sleep(Duration::from_millis(50));
-        let before = wakeups(&runtime);
-        thread::sleep(Duration::from_millis(300));
-        let woke = wakeups(&runtime) - before;
-        assert!(woke <= IDLE_WAKEUPS, "woke {woke} times");
+        let woke = idle_wakeups(&runtime, Duration::from_millis(300));
+        assert!(
+            woke <= IDLE_WAKEUPS,
+            "woke {woke} times: {}",
+            woke_by(&runtime)
+        );
         assert!(
             seen.try_recv().is_err(),
             "nothing is received without a buffer"
