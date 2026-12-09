@@ -23,7 +23,7 @@ The runtime never moves a connection off the thread it was handed to. Between th
 | **Contents** | A single crate, `corgio`, with connection accept and thread placement, runtime-owned buffers, timers, messages between threads, file requests that do not block the loop, and CPU pinning with automatic NUMA placement. TLS (`corgio::tls`) is an optional feature (see "Features" below) |
 | **Dependencies** | mio, plus `libc` (Linux, macOS) and `windows-sys` (Windows) called directly for CPU pinning and, on Linux and macOS, buffer memory (both the same versions mio uses). The TLS features add [rustls](https://github.com/rustls/rustls) (`rustls`, `aws-lc-rs`, `ring`) or the [openssl](https://github.com/rust-openssl/rust-openssl) crate (`openssl`, `openssl-vendored`) |
 | **Safety** | `unsafe` appears only in the two OS-call modules for CPU pinning and reading the CPU layout (`affinity`, `topology`), and in the Linux and macOS buffer memory (`mem`: mmap, `madvise`). `corgio::tls` uses `#![forbid(unsafe_code)]` |
-| **Status** | 0.2.0, on [crates.io](https://crates.io/crates/corgio). The public API may change |
+| **Status** | 0.2.1, on [crates.io](https://crates.io/crates/corgio). The public API may change |
 
 ## Design
 
