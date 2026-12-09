@@ -1129,6 +1129,8 @@ mod tests {
                     self.apply(cx, progress);
                 }
                 Completion::Done(result) => tls.on_done(cx, result).unwrap(),
+                // A variant this handler never requests.
+                other => panic!("unexpected completion: {other:?}"),
             }
         }
 

@@ -2,6 +2,7 @@
 
 use crate::buf::{Buf, BufferStats, Buffers};
 use crate::engine::Engine;
+use crate::file::{FileId, FileOptions, Files};
 use crate::handle::Handle;
 use crate::loop_stats::{LoopMeter, LoopStats};
 use crate::poll::socks::Socks;
@@ -11,6 +12,7 @@ use std::cell::{Ref, RefMut};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// The result of one request. Each request method's documentation says which variant it gets.
@@ -30,8 +32,16 @@ pub enum Completion {
     /// even after part of the send was written: the connection's byte stream is then unknown and the handler
     /// closes it ([`Context::send`]).
     Sent(io::Result<usize>),
+    /// The result of [`Context::open_file`]: the new file's number.
+    Opened(io::Result<FileId>),
+    /// The result of [`Context::write_file`]: the bytes written, and the bytes given to the request, handed
+    /// back for reuse. On success the count is the whole length. `Err` comes after part may have been written;
+    /// what follows the written part in the file is then unknown.
+    Written(io::Result<usize>, Vec<u8>),
+    /// The result of [`Context::sync_file`] and [`Context::sync_dir`].
+    Synced(io::Result<()>),
     /// The result of the other requests ([`Context::connect`], [`Context::cancel_recv`],
-    /// [`Context::shutdown_write`], [`Context::close`]).
+    /// [`Context::shutdown_write`], [`Context::close`], [`Context::close_file`]).
     Done(io::Result<()>),
 }
 
@@ -42,7 +52,8 @@ pub enum Completion {
 /// # Delivery guarantees
 ///
 /// - Every request gets exactly one final completion: a [`Completion::Recv`] with `more` false, or a
-///   [`Completion::Sent`] or [`Completion::Done`].
+///   [`Completion::Sent`], [`Completion::Opened`], [`Completion::Written`], [`Completion::Synced`], or
+///   [`Completion::Done`].
 /// - Completions are delivered after the request method returns. The handler is never called again from inside
 ///   a request method.
 /// - One round of the loop delivers at most 256 completions; the rest are delivered in the next round without
@@ -165,8 +176,8 @@ pub trait Handler {
 /// Where the handler makes requests to the runtime. Each handler method receives its thread's context.
 ///
 /// The request methods (`connect`, `recv`, `recv_once`, `cancel_recv`, `send`, `send_vectored`,
-/// `shutdown_write`, `close`) all take a user token and hand it back to [`Handler::completed`] with that
-/// request's completion.
+/// `shutdown_write`, `close`, `open_file`, `write_file`, `sync_file`, `sync_dir`, `close_file`) all take a user
+/// token and hand it back to [`Handler::completed`] with that request's completion.
 ///
 /// # Panics
 ///
@@ -196,6 +207,7 @@ pub trait Handler {
 ///    [`Builder::buffer_memory`](crate::Builder::buffer_memory).
 pub struct Context<'a, M> {
     pub(crate) socks: &'a mut Socks,
+    pub(crate) files: &'a mut Files,
     pub(crate) buffers: &'a Buffers,
     pub(crate) timers: &'a mut Timers,
     pub(crate) meter: &'a mut LoopMeter,
@@ -408,6 +420,71 @@ impl<M> Context<'_, M> {
         if self.socks.close(sock, token) {
             self.remove_source();
         }
+    }
+
+    /// Opens or creates the file at `path` with `options`, without blocking this thread. The result arrives as
+    /// [`Completion::Opened`].
+    ///
+    /// The file requests of this thread are carried out by a file thread that this thread starts when it opens
+    /// its first file. It is pinned to this thread's CPU when this thread is pinned ([`Context::cpu`]).
+    ///
+    /// When the runtime stops, the file thread ends after the call it is in and drops its open files. Requests
+    /// not finished by then are dropped (a write among them may be partly written), and no completion arrives
+    /// after the stop.
+    ///
+    /// # Panics
+    ///
+    /// If the file thread cannot be started.
+    pub fn open_file(&mut self, path: PathBuf, options: FileOptions, token: u64) {
+        check_token(token);
+        self.files.open(path, options, token);
+    }
+
+    /// Writes `bytes` at `offset` in the file. A short write is continued until every byte is written or an
+    /// error comes. The result arrives as [`Completion::Written`], which hands `bytes` back.
+    ///
+    /// A file takes one request at a time: write, sync, and close each wait for the completion of the one before.
+    /// So a sync started after a write's completion covers that write.
+    ///
+    /// # Panics
+    ///
+    /// If a request is already pending on the file.
+    pub fn write_file(&mut self, file: FileId, offset: u64, bytes: Vec<u8>, token: u64) {
+        check_token(token);
+        self.files.write(self.socks, file, offset, bytes, token);
+    }
+
+    /// Makes the bytes written to the file durable: what the standard library's `File::sync_data` does:
+    /// `fdatasync` on Linux, `F_FULLFSYNC` on macOS, `FlushFileBuffers` on Windows. Covers the writes whose
+    /// completion arrived before this call. The result arrives as [`Completion::Synced`].
+    ///
+    /// # Panics
+    ///
+    /// If a request is already pending on the file.
+    pub fn sync_file(&mut self, file: FileId, token: u64) {
+        check_token(token);
+        self.files.sync(self.socks, file, token);
+    }
+
+    /// Makes the entries of the directory at `path` durable, so that a file created in it survives a crash of
+    /// the machine. On Windows it does nothing and succeeds. The result arrives as [`Completion::Synced`].
+    ///
+    /// # Panics
+    ///
+    /// If the file thread cannot be started.
+    pub fn sync_dir(&mut self, path: PathBuf, token: u64) {
+        check_token(token);
+        self.files.sync_dir(path, token);
+    }
+
+    /// Closes the file. The number is dead at once. The result arrives as [`Completion::Done`].
+    ///
+    /// # Panics
+    ///
+    /// If a request is already pending on the file.
+    pub fn close_file(&mut self, file: FileId, token: u64) {
+        check_token(token);
+        self.files.close(self.socks, file, token);
     }
 
     /// Makes the next round start without waiting and makes sure [`Handler::after_completions`] is called in the

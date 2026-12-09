@@ -16,6 +16,7 @@
 //! not read.
 
 use crate::buf::{Buffers, Sizes};
+use crate::file::Files;
 use crate::handle::{Handle, Mail, NOT_LISTENING, STOPPED};
 use crate::handler::{Context, Handler};
 use crate::loop_stats::LoopMeter;
@@ -123,9 +124,11 @@ impl<M> Thread<M> {
 
 impl<M> Prepared<M> {
     /// Creates this thread's handler and runs the loop until the runtime stops. On return the handler is dropped
-    /// first, then the socket table (closing open sockets), the buffer pool, and Poll, in that order.
+    /// first, then the file table (joining the file thread), the socket table (closing open sockets), the buffer
+    /// pool, and Poll, in that order.
     pub(crate) fn run<H, F>(self, cpu: Option<usize>, factory: F) -> io::Result<()>
     where
+        M: Send + 'static,
         H: Handler<Message = M>,
         F: FnOnce(&mut Context<'_, M>) -> H,
     {
@@ -145,6 +148,9 @@ impl<M> Prepared<M> {
         let mut timers = Timers::default();
         let mut meter = LoopMeter::default();
         let mut socks = Socks::new(poll.registry().try_clone()?, Rc::clone(&pool));
+        // Declared after Poll and the socket table, so it is dropped before them: the file thread is joined
+        // while the waker it uses still has its Poll.
+        let mut files = Files::new(handle.clone(), thread, cpu);
         let buffers = Buffers {
             pool: Rc::clone(&pool),
         };
@@ -158,6 +164,7 @@ impl<M> Prepared<M> {
             .collect();
         let mut handler = factory(&mut Context {
             socks: &mut socks,
+            files: &mut files,
             buffers: &buffers,
             timers: &mut timers,
             meter: &mut meter,
@@ -168,6 +175,8 @@ impl<M> Prepared<M> {
         });
         // Whether the message queue may still hold messages not yet taken out.
         let mut mail_pending = false;
+        // Whether the file thread may have put results in its queue that are not yet collected.
+        let mut files_pending = false;
         loop {
             let busy = socks.busy()
                 || mail_pending
@@ -189,6 +198,7 @@ impl<M> Prepared<M> {
             let mut delivered = socks.take_turn();
             let mut cx = Context {
                 socks: &mut socks,
+                files: &mut files,
                 buffers: &buffers,
                 timers: &mut timers,
                 meter: &mut meter,
@@ -228,6 +238,7 @@ impl<M> Prepared<M> {
                 let token = event.token();
                 if token == WAKER {
                     mail_pending = true;
+                    files_pending = true;
                 } else if let Some(at) = listener_at(token) {
                     // An event Poll returned this round for a listening socket closed above finds no entry.
                     if let Some(listening) = listening.get_mut(at) {
@@ -250,12 +261,21 @@ impl<M> Prepared<M> {
                 delivered |= opened;
             }
 
+            if files_pending {
+                cx.handle.opening_files(thread);
+                cx.files.collect(cx.socks);
+                files_pending = false;
+            }
+
             cx.socks.read_round();
 
             for _ in 0..COMPLETION_BATCH {
                 let Some(finished) = cx.socks.pop() else {
                     break;
                 };
+                if let Some(file) = finished.file {
+                    cx.files.ended(file);
+                }
                 handler.completed(&mut cx, finished.token, finished.completion);
                 delivered = true;
             }
