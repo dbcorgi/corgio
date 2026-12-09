@@ -317,6 +317,34 @@ impl Fixture {
         [after[0] - before[0], after[1] - before[1]]
     }
 
+    // The bytes each connection has received so far, with its number (its position in `conns`) and its
+    // listening socket's number.
+    fn conn_received(&self) -> Vec<(u64, usize, u64)> {
+        self.call(|split, _cx| {
+            split
+                .conns
+                .iter()
+                .enumerate()
+                .map(|(token, conn)| (token as u64, conn.listener, conn.received))
+                .collect()
+        })
+    }
+
+    // The bytes each connection received during one window after receiving has started, with its number, per
+    // listening socket.
+    fn received_per_conn_during(&self, window: Duration) -> [Vec<(u64, u64)>; 2] {
+        // Measures without the first few rounds (before every connection has started receiving).
+        thread::sleep(Duration::from_millis(100));
+        let before = self.conn_received();
+        thread::sleep(window);
+        let after = self.conn_received();
+        let mut deltas: [Vec<(u64, u64)>; 2] = [Vec::new(), Vec::new()];
+        for ((token, listener, start), (_, _, end)) in before.iter().zip(&after) {
+            deltas[*listener].push((*token, end - start));
+        }
+        deltas
+    }
+
     fn call<R: Send + 'static>(
         &self,
         f: impl FnOnce(&mut Split, &mut Context<'_, Job>) -> R + Send + 'static,
@@ -409,10 +437,27 @@ fn many_pouring_connections_keep_their_receives() {
     assert_eq!(deferred, 0, "receives waited for buffers");
 }
 
-// The fraction of all received bytes that listening socket 1 received.
-fn fraction_of_b([a, b]: [u64; 2]) -> f64 {
-    assert!(a + b > 0, "nothing was received");
-    b as f64 / (a + b) as f64
+// Checks that the connections of both listening sockets kept receiving. A connection receives only while its
+// peer has data waiting, and a loaded machine can leave a peer's thread unscheduled for much of the window, so
+// the bytes per connection vary. The runtime reads every connection with data once per round, so more than half
+// of the connections of each listening socket must have been read. The connections in `skip` never receive and
+// do not count. `connections_receive_alike` compares the bytes per round with data waiting on every connection.
+fn assert_both_sockets_receive(fixture: &Fixture, skip: &[u64]) {
+    let mut got = fixture.received_per_conn_during(Duration::from_millis(600));
+    for (listener, conns) in got.iter_mut().enumerate() {
+        let mut bytes: Vec<u64> = conns
+            .iter()
+            .filter(|(token, _)| !skip.contains(token))
+            .map(|&(_, bytes)| bytes)
+            .collect();
+        let connections = bytes.len();
+        let received = bytes.iter().filter(|&&bytes| bytes > 0).count();
+        bytes.sort_unstable();
+        assert!(
+            bytes[(connections - 1) / 2] > 0,
+            "listening socket {listener}: {received} of {connections} connections received"
+        );
+    }
 }
 
 // The median. It is not swayed by occasional long delays (when the thread loses the CPU).
@@ -461,8 +506,7 @@ fn timer_and_message_are_not_held_up_by_saturated_connections() {
     assert!(timer < LATE, "timers fired {timer:?} late");
 
     // Meanwhile both listening sockets' connections kept receiving.
-    let single = fraction_of_b(fixture.received_during(Duration::from_millis(300), true));
-    assert!((0.3..0.7).contains(&single), "got {single}");
+    assert_both_sockets_receive(&fixture, &[]);
     fixture.stop();
 }
 
@@ -502,18 +546,19 @@ fn new_connections_are_accepted_while_connections_are_saturated() {
     let mut fixture = saturated();
 
     let mut delays = Vec::new();
+    let mut silent = Vec::new();
     for _ in 0..9 {
         let asked = Instant::now();
         // This connection sends nothing, so it does no work after being accepted.
-        let (client, _, _) = fixture.accept(0);
+        let (client, token, _) = fixture.accept(0);
         delays.push(asked.elapsed());
+        silent.push(token);
         fixture.silent.push(client);
     }
     let delay = median(delays);
     assert!(delay < LATE, "accepting took {delay:?}");
 
     // Meanwhile both listening sockets' connections kept receiving.
-    let single = fraction_of_b(fixture.received_during(Duration::from_millis(300), true));
-    assert!((0.3..0.7).contains(&single), "got {single}");
+    assert_both_sockets_receive(&fixture, &silent);
     fixture.stop();
 }

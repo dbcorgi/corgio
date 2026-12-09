@@ -3,7 +3,7 @@
 //! receives the rest, and events beyond the event buffer are not lost.
 //! The last three were moved from the old readiness-based tests (`tests/echo.rs`).
 
-use crate::common::{connect, TIMEOUT};
+use crate::common::connect;
 use corgio::{Buf, Completion, Context, Handler, Sock};
 use corgio::{Builder, Runtime};
 use std::io::{Read, Write};
@@ -97,9 +97,10 @@ fn echoes_large_payloads_on_many_connections() {
                 stream.write_all(&payload).unwrap();
                 let echoed = reading.join().unwrap();
                 assert!(echoed == expected, "echo differs");
-                // On close, the handler gets EOF and closes. Reads after that return 0.
+                // On close, the handler gets EOF and closes. Reads after that return 0. The read timeout was set
+                // by `connect` while the socket still accepted options: macOS refuses them once both directions
+                // are shut down.
                 stream.shutdown(std::net::Shutdown::Write).unwrap();
-                stream.set_read_timeout(Some(TIMEOUT)).unwrap();
                 assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0);
             })
         })
