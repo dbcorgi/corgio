@@ -202,9 +202,10 @@ fn a_send_deferred_for_lack_of_buffers_goes_out_on_resume() {
 // The defect this test catches: a peer that does not read makes the session pile up without end. When the peer
 // does not read, `write` becomes `WouldBlock`, and the ciphertext piled up in the session is then about the limit
 // (64 KiB) (the same bound as `pending_ciphertext_is_bounded_by_the_buffer_limit` in the old readiness-based
-// `tests/tls/direct.rs`). The amount piled up is measured by closing the socket to end the send, then splitting
-// the stream and taking it directly from the session. rustls counts the limit in plaintext, the OpenSSL engine
-// in ciphertext; both stay within one record's overhead of it.
+// `tests/tls/direct.rs`). The amount piled up is measured by closing the socket in the same turn as the write
+// that found the limit, so no completion drains the session in between, then splitting the stream and taking it
+// directly from the session. rustls counts the limit in plaintext, the OpenSSL engine in ciphertext; both stay
+// within one record's overhead of it.
 #[test]
 fn a_peer_that_does_not_read_bounds_what_write_takes() {
     // The limit counts plaintext bytes, so it can be exceeded by the header and authentication tag of the last
@@ -228,27 +229,44 @@ fn a_peer_that_does_not_read_bounds_what_write_takes() {
         });
         finish_handshake(&mut client).unwrap();
         server.wait("the handshake", move |host| host.conn(id).established);
-        // Writes several times, giving the send room to progress, until nothing more is accepted.
+        // Writes several times, giving the send room to progress, until nothing more is accepted. The last
+        // write closes the socket in the same turn. A turn in between would let the runtime pass on the
+        // `Sent` of a send in flight and drain the session into the kernel, which the peer's receive buffer
+        // may hold whole (XNU grows it even when the application fixed it), so the measurement below would
+        // race with that drain.
+        const ROUNDS: usize = 10;
         let mut taken = 0;
-        for _ in 0..10 {
+        for round in 0..ROUNDS {
+            let last = round == ROUNDS - 1;
             taken += server.call(move |host, cx| {
-                let tls = host.conn(id).tls();
-                let chunk = [7; 1024];
-                let mut taken = 0;
-                loop {
-                    match tls.write(cx, &chunk) {
-                        Ok(n) => taken += n,
-                        Err(e) if e.kind() == ErrorKind::WouldBlock => return taken,
-                        Err(e) => panic!("write: {e}"),
+                let accepted = {
+                    let tls = host.conn(id).tls();
+                    let chunk = [7; 1024];
+                    let mut accepted = 0;
+                    loop {
+                        match tls.write(cx, &chunk) {
+                            Ok(n) => accepted += n,
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(e) => panic!("write: {e}"),
+                        }
+                        assert!(accepted < 64 * 1024 * 1024, "the stream never refused");
                     }
-                    assert!(taken < 64 * 1024 * 1024, "the stream never refused");
+                    accepted
+                };
+                if last {
+                    // Nothing runs between the write above and this close. The close ends the send in flight
+                    // (cancelled, or with its result if that was already queued); what it holds is not in the
+                    // session, and at most one more buffer can leave the session before the stream sees the end.
+                    host.close(cx, id);
                 }
+                accepted
             });
-            thread::sleep(Duration::from_millis(10));
+            if !last {
+                thread::sleep(Duration::from_millis(10));
+            }
         }
         assert!(taken > 0);
-        // Closing the socket ends the armed send as cancelled. Then it takes the ciphertext left in the session.
-        server.call(move |host, cx| host.close(cx, id));
+        // Closing the socket ended the armed send. Then it takes the ciphertext left in the session.
         server.wait("the canceled send", move |host| {
             host.conn(id).tls().in_flight() == 0
         });
