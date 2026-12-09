@@ -580,6 +580,61 @@ fn a_second_request_before_the_first_completion_panics() {
     }
 }
 
+// A handler that, as soon as its file's open completes, sends a write or a read that ends past the largest
+// offset and then another request on the file.
+struct AfterRefused {
+    read: bool,
+}
+
+impl Handler for AfterRefused {
+    type Message = ();
+
+    fn accepted(&mut self, _cx: &mut Context<'_, ()>, _listener: usize, _sock: Sock) {}
+
+    fn completed(&mut self, cx: &mut Context<'_, ()>, _token: u64, completion: Completion) {
+        if let Completion::Opened(Ok(file)) = completion {
+            if self.read {
+                cx.read_file(file, u64::MAX, vec![0; 1], 1);
+            } else {
+                cx.write_file(file, u64::MAX, vec![1], 1);
+            }
+            cx.sync_file(file, 2);
+        }
+    }
+}
+
+/// Catches a write or a read refused for its offset that does not hold the file until its completion is
+/// delivered: a second request would then be accepted before that completion instead of panicking.
+#[test]
+fn a_request_before_the_completion_of_a_refused_one_panics() {
+    let _guard = files_test();
+    for read in [false, true] {
+        let dir = TempDir::new("pending-refused");
+        let path = dir.path().join("file");
+        let runtime = Builder::new()
+            .threads(1)
+            .start(move |cx| {
+                cx.open_file(
+                    path.clone(),
+                    FileOptions {
+                        read: true,
+                        write: true,
+                        create: true,
+                        ..FileOptions::default()
+                    },
+                    0,
+                );
+                AfterRefused { read }
+            })
+            .unwrap();
+        let message = runtime_panic(runtime);
+        assert!(
+            message.contains("sync_file: a request is already pending on this file"),
+            "read {read}: {message}"
+        );
+    }
+}
+
 // A handler that, as soon as its file's open completes, sends a read and then a write on the file.
 struct ReadThenWrite;
 

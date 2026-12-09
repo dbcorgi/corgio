@@ -208,10 +208,15 @@ impl Files {
             !entry.pending,
             "write_file: a request is already pending on this file"
         );
-        if past_the_limit(offset, bytes.len()) {
-            return socks.finish(token, Completion::Written(Err(too_far()), bytes), None);
-        }
+        // A refused request holds the file like any other, until its completion is delivered.
         entry.pending = true;
+        if past_the_limit(offset, bytes.len()) {
+            return socks.finish(
+                token,
+                Completion::Written(Err(too_far()), bytes),
+                Some(file),
+            );
+        }
         let key = entry.key;
         self.send(Job::Write {
             file,
@@ -240,10 +245,11 @@ impl Files {
             !entry.pending,
             "read_file: a request is already pending on this file"
         );
-        if past_the_limit(offset, buffer.len()) {
-            return socks.finish(token, Completion::Read(Err(too_far()), buffer), None);
-        }
+        // A refused request holds the file like any other, until its completion is delivered.
         entry.pending = true;
+        if past_the_limit(offset, buffer.len()) {
+            return socks.finish(token, Completion::Read(Err(too_far()), buffer), Some(file));
+        }
         let key = entry.key;
         self.send(Job::Read {
             file,
