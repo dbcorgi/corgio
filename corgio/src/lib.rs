@@ -37,9 +37,9 @@
 //!   of 16 KiB (128 MiB).
 //! - Requests carry a user token (`0..=`[`MAX_TOKEN`]). The runtime does not know its meaning and returns it
 //!   unchanged with the completion.
-//! - Files are opened, written, synced, and closed through [`Context`] too ([`FileId`], [`FileOptions`]). A thread
-//!   starts a file thread at its first file request, and that thread does the blocking file calls, so the loop
-//!   never waits on a file.
+//! - Files are opened, written, read, synced, and closed through [`Context`] too ([`FileId`], [`FileOptions`]).
+//!   A thread starts a file thread at its first file request, and that thread does the blocking file calls, so
+//!   the loop never waits on a file.
 //! - The work in one round has a limit. Each socket is read once per round of the loop (one buffer, or several
 //!   buffers worth [`Builder::read_size`] if the previous read filled its buffers), and a round delivers at
 //!   most 256 completions and fires at most 256 timers.
@@ -67,8 +67,8 @@
 //! # Delivery guarantees
 //!
 //! - Every request ends with exactly one last completion: [`Completion::Recv`] with `more` false, or
-//!   [`Completion::Sent`], [`Completion::Opened`], [`Completion::Written`], [`Completion::Synced`], or
-//!   [`Completion::Done`].
+//!   [`Completion::Sent`], [`Completion::Opened`], [`Completion::Written`], [`Completion::Read`],
+//!   [`Completion::Synced`], or [`Completion::Done`].
 //! - Completions are delivered after the request method returns. The handler is never called again from inside
 //!   a request method.
 //! - A round of the loop delivers at most 256 completions, and the rest are delivered in the next round without

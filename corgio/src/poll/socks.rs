@@ -70,8 +70,8 @@ pub(crate) struct Finished {
     /// For a send completion, the socket and the parts of the send (the socket's vector, moved here). "Sending"
     /// is turned off for each part's buffer right before delivery, and the vector goes back to the socket.
     pub(crate) sent: Option<(Sock, Vec<Part>)>,
-    /// For the completion of a write or a sync of a file, that file. Its pending mark is cleared right before
-    /// delivery (`Files::ended`), as a socket's send is ended in `pop`.
+    /// For the completion of a write, a read, or a sync of a file, that file. Its pending mark is cleared
+    /// right before delivery (`Files::ended`), as a socket's send is ended in `pop`.
     pub(crate) file: Option<FileId>,
 }
 

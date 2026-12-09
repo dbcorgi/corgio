@@ -44,7 +44,7 @@ pub struct Runtime<M> {
 
 // However a thread ends (stop, a Poll error, a handler panic), it stops the whole runtime. The runtime never
 // stays in a state where one thread has died and the rest keep running.
-struct StopOnExit<M>(Handle<M>);
+pub(crate) struct StopOnExit<M>(pub(crate) Handle<M>);
 
 impl<M> Drop for StopOnExit<M> {
     fn drop(&mut self) {

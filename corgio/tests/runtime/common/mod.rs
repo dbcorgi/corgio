@@ -62,6 +62,7 @@ pub enum Seen {
     Sent(u64, io::Result<usize>),
     Opened(u64, io::Result<FileId>),
     Written(u64, io::Result<usize>, Vec<u8>),
+    Read(u64, io::Result<usize>, Vec<u8>),
     Synced(u64, io::Result<()>),
     Done(u64, io::Result<()>),
     After,
@@ -126,6 +127,7 @@ impl Handler for Tester {
             }
             Completion::Opened(result) => Seen::Opened(token, result),
             Completion::Written(result, bytes) => Seen::Written(token, result, bytes),
+            Completion::Read(result, buffer) => Seen::Read(token, result, buffer),
             Completion::Synced(result) => Seen::Synced(token, result),
             Completion::Done(result) => Seen::Done(token, result),
             other => panic!("unexpected completion: {other:?}"),

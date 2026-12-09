@@ -20,10 +20,10 @@ The runtime never moves a connection off the thread it was handed to. Between th
 |---|---|
 | **Execution model** | The thread count is fixed at startup, and each thread has its own mio Poll |
 | **Programming model** | The handler puts requests into its `Context`; the runtime does the I/O and calls the user's `Handler` with each completion on the thread that owns the socket |
-| **Contents** | A single crate, `corgio`, with connection accept and thread placement, runtime-owned buffers, timers, messages between threads, and CPU pinning with automatic NUMA placement. TLS (`corgio::tls`) is an optional feature (see "Features" below) |
+| **Contents** | A single crate, `corgio`, with connection accept and thread placement, runtime-owned buffers, timers, messages between threads, file requests that do not block the loop, and CPU pinning with automatic NUMA placement. TLS (`corgio::tls`) is an optional feature (see "Features" below) |
 | **Dependencies** | mio, plus `libc` (Linux, macOS) and `windows-sys` (Windows) called directly for CPU pinning and, on Linux and macOS, buffer memory (both the same versions mio uses). The TLS features add [rustls](https://github.com/rustls/rustls) (`rustls`, `aws-lc-rs`, `ring`) or the [openssl](https://github.com/rust-openssl/rust-openssl) crate (`openssl`, `openssl-vendored`) |
 | **Safety** | `unsafe` appears only in the two OS-call modules for CPU pinning and reading the CPU layout (`affinity`, `topology`), and in the Linux and macOS buffer memory (`mem`: mmap, `madvise`). `corgio::tls` uses `#![forbid(unsafe_code)]` |
-| **Status** | 0.1.0, not yet published. The public API may change |
+| **Status** | 0.2.0, on [crates.io](https://crates.io/crates/corgio). The public API may change |
 
 ## Design
 
@@ -487,12 +487,86 @@ To stop without cutting connections:
 
 ## Files
 
-File requests work like socket requests: the handler puts one into `Context`, and its completion arrives in `Handler::completed` on the same thread. `Context::open_file` opens or creates a file with `FileOptions` (`create`, `create_new`, `truncate`, and the Unix mode) and gives its number, a `FileId`. `Context::write_file` writes bytes at an offset, `Context::sync_file` makes the writes durable, `Context::sync_dir` makes a directory's entries durable, and `Context::close_file` closes the file.
+File requests work like socket requests: the handler puts one into `Context`, and its completion arrives in `Handler::completed` on the same thread. `Context::open_file` opens or creates a file with `FileOptions` (`read`, `write`, `create`, `create_new`, `truncate`, and the Unix mode) and gives its number, a `FileId`. `Context::write_file` writes bytes at an offset, `Context::read_file` reads bytes from an offset, `Context::sync_file` makes the writes durable, `Context::sync_dir` makes a directory's entries durable, and `Context::close_file` closes the file.
 
-- One file takes one request at a time: a write, a sync, and a close each wait for the completion of the one before. So a sync started after a write's completion covers that write. A request made before the previous one's completion is delivered panics; a request on a closed `FileId` ends with `NotFound` and does not panic.
-- A write ends with one `Written(Ok(n), bytes)` when every byte is written (or with an error, and then with `bytes` handed back), so the `Vec` can be reused. `open_file` ends with `Opened(io::Result<FileId>)`, `sync_file` and `sync_dir` with `Synced`, and `close_file` with `Done`.
-- The requests of a thread are carried out by a file thread that the thread starts at its first file request. It is pinned to the thread's CPU when the thread is pinned. It writes at most 64 KiB of a write per turn and then lets the other files' requests run, so a large write on one file does not hold up a small one on another.
-- When the runtime stops, the file thread ends after the call it is in and drops its open files. Requests not finished by then are dropped (a write among them may be partly written), and no completion arrives after the stop.
+- `FileOptions` must set `read`, `write`, or both; a file is read only if it was opened with `read` and written only if opened with `write`. A request the file was not opened for ends with the OS's error and hands its buffer back. `create`, `create_new`, and `truncate` need `write`, and on Windows so does `sync_file`.
+- One file takes one request at a time: a write, a read, a sync, and a close each wait for the completion of the one before. So a sync started after a write's completion covers that write. A request made before the previous one's completion is delivered panics; a request on a closed `FileId` ends with `NotFound` and does not panic.
+- A write ends with one `Written(Ok(n), bytes)` when every byte is written (or with an error, and then with `bytes` handed back), so the `Vec` can be reused. A read fills the buffer it is given up to the buffer's length and ends with one `Read(Ok(n), buffer)`; `n` is less than the length only when the file ended first, and 0 at the end of the file. `open_file` ends with `Opened(io::Result<FileId>)`, `sync_file` and `sync_dir` with `Synced`, and `close_file` with `Done`.
+- The requests of a thread are carried out by a file thread that the thread starts at its first file request. It is pinned to the thread's CPU when the thread is pinned. It writes or reads at most 64 KiB of a request per turn and then lets the other files' requests run, so a large write or read on one file does not hold up a small request on another.
+- A write or a read that would end past offset `i64::MAX` ends with `InvalidInput`.
+- When the runtime stops, the file thread ends after the call it is in and drops its open files. Requests not finished by then are dropped (a write among them may be partly written), a request made after the stop is not started, and no completion arrives after the stop.
+
+```rust
+use corgio::{Builder, Completion, Context, FileId, FileOptions, Handler, Sock};
+use std::sync::mpsc;
+use std::time::Duration;
+
+/// A handler that opens a file, writes a line, makes it durable, reads it back, and reports what it read.
+struct Journal {
+    file: Option<FileId>,
+    read: mpsc::Sender<Vec<u8>>,
+}
+
+impl Handler for Journal {
+    type Message = ();
+
+    // There is no listening socket, so no connection comes.
+    fn accepted(&mut self, _cx: &mut Context<'_, ()>, _listener: usize, _sock: Sock) {}
+
+    // Each step starts from the completion of the one before, because a file takes one request at a time.
+    fn completed(&mut self, cx: &mut Context<'_, ()>, _token: u64, completion: Completion) {
+        match completion {
+            Completion::Opened(file) => {
+                let file = file.unwrap();
+                self.file = Some(file);
+                cx.write_file(file, 0, b"hello\n".to_vec(), 1);
+            }
+            Completion::Written(written, _bytes) => {
+                assert_eq!(written.unwrap(), 6);
+                cx.sync_file(self.file.unwrap(), 2);
+            }
+            Completion::Synced(synced) => {
+                synced.unwrap();
+                // The buffer's length is how much to read. The file holds less, so the read ends at its end.
+                cx.read_file(self.file.unwrap(), 0, vec![0; 64], 3);
+            }
+            Completion::Read(read, mut buffer) => {
+                buffer.truncate(read.unwrap());
+                self.read.send(buffer).unwrap();
+                cx.close_file(self.file.take().unwrap(), 4);
+            }
+            // `Done` of the close, and variants added in later versions.
+            _ => {}
+        }
+    }
+}
+
+fn main() -> std::io::Result<()> {
+    let path = std::env::temp_dir().join(format!("corgio-readme-{}", std::process::id()));
+    let (read, reads) = mpsc::channel();
+    let opened = path.clone();
+    let runtime = Builder::new().threads(1).start(move |cx| {
+        let options = FileOptions {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..FileOptions::default()
+        };
+        cx.open_file(opened.clone(), options, 0);
+        Journal {
+            file: None,
+            read: read.clone(),
+        }
+    })?;
+
+    assert_eq!(reads.recv_timeout(Duration::from_secs(10)).unwrap(), b"hello\n");
+
+    runtime.stop();
+    runtime.join()?;
+    std::fs::remove_file(path)
+}
+```
 
 ## Buffers
 

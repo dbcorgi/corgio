@@ -1,12 +1,12 @@
 //! Files: [`FileId`], [`FileOptions`], and the file table and file thread of one loop thread.
 //!
 //! A file request made through [`Context`](crate::Context) goes to a file thread that the loop thread starts at
-//! its first file request. The file thread makes the blocking calls (open, write, sync, close) and puts the
+//! its first file request. The file thread makes the blocking calls (open, write, read, sync, close) and puts the
 //! results in a queue; the loop thread turns them into completions and delivers them like socket completions. So
 //! the loop never waits on a file.
 //!
-//! The file thread writes at most [`FILE_WRITE_SLICE`] bytes of a write in one turn and then goes behind the
-//! other jobs, so a large write on one file does not hold up a small request on another.
+//! The file thread transfers at most [`FILE_SLICE`] bytes of a write or a read in one turn and then goes behind
+//! the other jobs, so a large write or read on one file does not hold up a small request on another.
 
 use crate::affinity;
 use crate::handle::Handle;
@@ -26,8 +26,8 @@ use std::os::unix::fs::{FileExt, OpenOptionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 
-/// The most a write job writes in one turn of the file thread.
-const FILE_WRITE_SLICE: usize = 64 * 1024;
+/// The most a write or a read job transfers in one turn of the file thread.
+const FILE_SLICE: usize = 64 * 1024;
 
 /// A file owned by this thread's loop: a number like [`Sock`](crate::Sock), given by
 /// [`Context::open_file`](crate::Context::open_file). It means something only on the thread that opened it.
@@ -44,14 +44,19 @@ impl FileId {
     }
 }
 
-/// How [`Context::open_file`](crate::Context::open_file) opens a file. The file is always opened for writing.
+/// How [`Context::open_file`](crate::Context::open_file) opens a file. At least one of `read` and `write` must be
+/// set, or the open fails with `InvalidInput`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FileOptions {
-    /// Creates the file if it does not exist.
+    /// Opens the file for reading ([`Context::read_file`](crate::Context::read_file)).
+    pub read: bool,
+    /// Opens the file for writing ([`Context::write_file`](crate::Context::write_file)).
+    pub write: bool,
+    /// Creates the file if it does not exist. Needs `write`.
     pub create: bool,
-    /// Creates the file, and fails if it exists. `create` and `truncate` are then ignored.
+    /// Creates the file, and fails if it exists. `create` and `truncate` are then ignored. Needs `write`.
     pub create_new: bool,
-    /// Cuts the file to length 0.
+    /// Cuts the file to length 0. Needs `write`.
     pub truncate: bool,
     /// The permissions of a created file on Unix (`0o644` when `None`). Ignored on Windows.
     pub mode: Option<u32>,
@@ -105,6 +110,15 @@ enum Job {
         // How much of `bytes` is already written. A slice left over from the last turn starts here.
         written: usize,
     },
+    Read {
+        file: FileId,
+        key: u64,
+        offset: u64,
+        buffer: Vec<u8>,
+        token: u64,
+        // How much of `buffer` is already filled. A slice left over from the last turn starts here.
+        filled: usize,
+    },
     Sync {
         file: FileId,
         key: u64,
@@ -132,6 +146,12 @@ enum Done {
         token: u64,
         result: io::Result<usize>,
         bytes: Vec<u8>,
+    },
+    Read {
+        file: FileId,
+        token: u64,
+        result: io::Result<usize>,
+        buffer: Vec<u8>,
     },
     Synced {
         file: FileId,
@@ -188,6 +208,9 @@ impl Files {
             !entry.pending,
             "write_file: a request is already pending on this file"
         );
+        if past_the_limit(offset, bytes.len()) {
+            return socks.finish(token, Completion::Written(Err(too_far()), bytes), None);
+        }
         entry.pending = true;
         let key = entry.key;
         self.send(Job::Write {
@@ -197,6 +220,38 @@ impl Files {
             bytes,
             token,
             written: 0,
+        });
+    }
+
+    /// Sends a read request, or queues `Read(Err(NotFound))` right away for a dead number, handing `buffer`
+    /// back. Panics if a request is already pending on the file.
+    pub(crate) fn read(
+        &mut self,
+        socks: &mut Socks,
+        file: FileId,
+        offset: u64,
+        buffer: Vec<u8>,
+        token: u64,
+    ) {
+        let Some(entry) = self.table.get_mut(file.key()) else {
+            return socks.finish(token, Completion::Read(Err(not_found()), buffer), None);
+        };
+        assert!(
+            !entry.pending,
+            "read_file: a request is already pending on this file"
+        );
+        if past_the_limit(offset, buffer.len()) {
+            return socks.finish(token, Completion::Read(Err(too_far()), buffer), None);
+        }
+        entry.pending = true;
+        let key = entry.key;
+        self.send(Job::Read {
+            file,
+            key,
+            offset,
+            buffer,
+            token,
+            filled: 0,
         });
     }
 
@@ -263,6 +318,12 @@ impl Files {
                     result,
                     bytes,
                 } => socks.finish(token, Completion::Written(result, bytes), Some(file)),
+                Done::Read {
+                    file,
+                    token,
+                    result,
+                    buffer,
+                } => socks.finish(token, Completion::Read(result, buffer), Some(file)),
                 Done::Synced {
                     file,
                     token,
@@ -350,8 +411,8 @@ impl Drop for Files {
 }
 
 /// The file thread: takes jobs, does one turn of each in arrival order, and reports the finished ones. A write
-/// that has bytes left goes behind the jobs that arrived while it ran. It ends when the loop thread has ended,
-/// dropping the jobs not finished (a write among them may be partly written) and the open files.
+/// or a read that has bytes left goes behind the jobs that arrived while it ran. It ends when the loop thread
+/// has ended, dropping the jobs not finished (a write among them may be partly written) and the open files.
 fn run<M>(
     jobs: Receiver<Job>,
     results: Arc<Mutex<VecDeque<Done>>>,
@@ -365,11 +426,11 @@ fn run<M>(
     }
     let mut files: HashMap<u64, File> = HashMap::new();
     let mut queue: VecDeque<Job> = VecDeque::new();
-    // The write with bytes left from the last turn. It goes behind newly arrived jobs, not in front of them.
+    // The write or read with bytes left from the last turn. It goes behind newly arrived jobs, not in front of them.
     let mut carry: Option<Job> = None;
     loop {
-        // Take every job already sent before choosing the next turn's job, so a write's next slice does not run
-        // ahead of a job that arrived while the slice was being written.
+        // Take every job already sent before choosing the next turn's job, so a write's or a read's next slice
+        // does not run ahead of a job that arrived while the slice was being written or read.
         let mut disconnected = false;
         loop {
             match jobs.try_recv() {
@@ -395,13 +456,18 @@ fn run<M>(
                 Err(_) => break,
             },
         };
+        // The runtime is stopping: the job is dropped, not started. The thread goes on taking and dropping jobs
+        // until the loop thread has ended, so the loop thread can still send them.
+        if handle.is_stopped() {
+            continue;
+        }
         carry = turn(job, &mut files, &results, &handle, thread);
     }
 }
 
 /// Does one turn of the job: all of it for open, sync, close, and directory sync, and at most
-/// [`FILE_WRITE_SLICE`] bytes for a write. Reports the job if it ended, and returns the write job that has bytes
-/// left.
+/// [`FILE_SLICE`] bytes for a write or a read. Reports the job if it ended, and returns the write or read job
+/// that has bytes left.
 fn turn<M>(
     job: Job,
     files: &mut HashMap<u64, File>,
@@ -445,7 +511,7 @@ fn turn<M>(
                 );
                 return None;
             };
-            let target = (written + FILE_WRITE_SLICE).min(bytes.len());
+            let target = (written + FILE_SLICE).min(bytes.len());
             let mut at = written;
             let result = loop {
                 if at == target {
@@ -498,6 +564,89 @@ fn turn<M>(
                             token,
                             result,
                             bytes,
+                        },
+                    );
+                    None
+                }
+            }
+        }
+        Job::Read {
+            file,
+            key,
+            offset,
+            mut buffer,
+            token,
+            filled,
+        } => {
+            let Some(opened) = files.get(&key) else {
+                let result = Err(not_found());
+                report(
+                    results,
+                    handle,
+                    thread,
+                    Done::Read {
+                        file,
+                        token,
+                        result,
+                        buffer,
+                    },
+                );
+                return None;
+            };
+            let target = (filled + FILE_SLICE).min(buffer.len());
+            let mut at = filled;
+            // `Ok(true)`: the end of the file came. `Ok(false)`: the slice is filled.
+            let result = loop {
+                if at == target {
+                    break Ok(false);
+                }
+                // A short read continues from where it stopped; only the slice is limited to one turn.
+                #[cfg(unix)]
+                let read = opened.read_at(&mut buffer[at..target], offset + at as u64);
+                #[cfg(windows)]
+                let read = opened.seek_read(&mut buffer[at..target], offset + at as u64);
+                match read {
+                    Ok(0) => break Ok(true),
+                    Ok(n) => at += n,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(error) => break Err(error),
+                }
+            };
+            match result {
+                Ok(false) if at < buffer.len() => Some(Job::Read {
+                    file,
+                    key,
+                    offset,
+                    buffer,
+                    token,
+                    filled: at,
+                }),
+                Ok(_) => {
+                    let result = Ok(at);
+                    report(
+                        results,
+                        handle,
+                        thread,
+                        Done::Read {
+                            file,
+                            token,
+                            result,
+                            buffer,
+                        },
+                    );
+                    None
+                }
+                Err(error) => {
+                    let result = Err(error);
+                    report(
+                        results,
+                        handle,
+                        thread,
+                        Done::Read {
+                            file,
+                            token,
+                            result,
+                            buffer,
                         },
                     );
                     None
@@ -557,10 +706,12 @@ fn report<M>(results: &Mutex<VecDeque<Done>>, handle: &Handle<M>, thread: usize,
     handle.wake_files(thread);
 }
 
-/// Opens the file with the options: always for writing, and with the requested creation and truncation.
+/// Opens the file with the options. The standard library refuses, with `InvalidInput`, options that set neither
+/// `read` nor `write`, and creation or truncation without `write`.
 fn open_file(path: &Path, options: FileOptions) -> io::Result<File> {
     let mut open = OpenOptions::new();
-    open.write(true)
+    open.read(options.read)
+        .write(options.write)
         .create(options.create)
         .create_new(options.create_new)
         .truncate(options.truncate);
@@ -572,4 +723,16 @@ fn open_file(path: &Path, options: FileOptions) -> io::Result<File> {
 /// The error of a request made with a dead [`FileId`].
 fn not_found() -> io::Error {
     io::Error::new(ErrorKind::NotFound, "file is closed")
+}
+
+/// Whether `len` bytes at `offset` would end past the largest file offset an OS takes (`i64::MAX`).
+fn past_the_limit(offset: u64, len: usize) -> bool {
+    offset
+        .checked_add(len as u64)
+        .is_none_or(|end| end > i64::MAX as u64)
+}
+
+/// The error of a write or a read that would end past the largest file offset.
+fn too_far() -> io::Error {
+    io::Error::new(ErrorKind::InvalidInput, "offset is too large")
 }
