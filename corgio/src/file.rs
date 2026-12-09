@@ -1,0 +1,575 @@
+//! Files: [`FileId`], [`FileOptions`], and the file table and file thread of one loop thread.
+//!
+//! A file request made through [`Context`](crate::Context) goes to a file thread that the loop thread starts at
+//! its first file request. The file thread makes the blocking calls (open, write, sync, close) and puts the
+//! results in a queue; the loop thread turns them into completions and delivers them like socket completions. So
+//! the loop never waits on a file.
+//!
+//! The file thread writes at most [`FILE_WRITE_SLICE`] bytes of a write in one turn and then goes behind the
+//! other jobs, so a large write on one file does not hold up a small request on another.
+
+use crate::affinity;
+use crate::handle::Handle;
+use crate::handler::Completion;
+use crate::poll::socks::Socks;
+use crate::slab::{Key, Slab};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{File, OpenOptions};
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+
+#[cfg(unix)]
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
+
+/// The most a write job writes in one turn of the file thread.
+const FILE_WRITE_SLICE: usize = 64 * 1024;
+
+/// A file owned by this thread's loop: a number like [`Sock`](crate::Sock), given by
+/// [`Context::open_file`](crate::Context::open_file). It means something only on the thread that opened it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FileId(Key);
+
+impl FileId {
+    pub(crate) fn from_key(key: Key) -> FileId {
+        FileId(key)
+    }
+
+    fn key(self) -> Key {
+        self.0
+    }
+}
+
+/// How [`Context::open_file`](crate::Context::open_file) opens a file. The file is always opened for writing.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FileOptions {
+    /// Creates the file if it does not exist.
+    pub create: bool,
+    /// Creates the file, and fails if it exists. `create` and `truncate` are then ignored.
+    pub create_new: bool,
+    /// Cuts the file to length 0.
+    pub truncate: bool,
+    /// The permissions of a created file on Unix (`0o644` when `None`). Ignored on Windows.
+    pub mode: Option<u32>,
+}
+
+/// One open file in the table.
+struct Entry {
+    // The key the file thread knows the file by.
+    key: u64,
+    // Whether a request on the file is waiting for its completion to be delivered.
+    pending: bool,
+}
+
+/// The files of one loop thread: the slots of the open files, the file thread, and the results not yet collected.
+pub(crate) struct Files {
+    table: Slab<Entry>,
+    // The key given to the next open file. It only grows, so a key from a closed file never names a new file.
+    next_key: u64,
+    worker: Option<Worker>,
+    // Starts the file thread. It is made where the handler's message type is known to be `Send`, and used once,
+    // at the first file request. So `Files` needs no type parameter and the request methods need no bound.
+    spawn: Option<Spawn>,
+    // Results taken out of the worker's queue, emptied when they are collected. Kept to reuse the vector.
+    results: Vec<Done>,
+}
+
+/// The way to start the file thread: it owns the cloned `Handle<M>`, the thread number, and the pinned CPU.
+type Spawn = Box<dyn FnOnce(Receiver<Job>, Arc<Mutex<VecDeque<Done>>>) -> JoinHandle<()>>;
+
+/// The file thread and the ends of the two queues it shares with the loop thread.
+struct Worker {
+    jobs: Sender<Job>,
+    results: Arc<Mutex<VecDeque<Done>>>,
+    join: JoinHandle<()>,
+}
+
+/// A request the loop thread gives to the file thread.
+enum Job {
+    Open {
+        key: u64,
+        path: PathBuf,
+        options: FileOptions,
+        token: u64,
+    },
+    Write {
+        file: FileId,
+        key: u64,
+        offset: u64,
+        bytes: Vec<u8>,
+        token: u64,
+        // How much of `bytes` is already written. A slice left over from the last turn starts here.
+        written: usize,
+    },
+    Sync {
+        file: FileId,
+        key: u64,
+        token: u64,
+    },
+    Close {
+        key: u64,
+        token: u64,
+    },
+    SyncDir {
+        path: PathBuf,
+        token: u64,
+    },
+}
+
+/// One result the file thread gives back to the loop thread.
+enum Done {
+    Opened {
+        token: u64,
+        key: u64,
+        result: io::Result<()>,
+    },
+    Written {
+        file: FileId,
+        token: u64,
+        result: io::Result<usize>,
+        bytes: Vec<u8>,
+    },
+    Synced {
+        file: FileId,
+        token: u64,
+        result: io::Result<()>,
+    },
+    DirSynced {
+        token: u64,
+        result: io::Result<()>,
+    },
+    Closed {
+        token: u64,
+        result: io::Result<()>,
+    },
+}
+
+impl Files {
+    pub(crate) fn new<M: Send + 'static>(
+        handle: Handle<M>,
+        thread: usize,
+        cpu: Option<usize>,
+    ) -> Files {
+        let spawn = Box::new(
+            move |jobs: Receiver<Job>, results: Arc<Mutex<VecDeque<Done>>>| {
+                std::thread::Builder::new()
+                    .name(format!("corgio-{thread}-file"))
+                    .spawn(move || run(jobs, results, handle, thread, cpu))
+                    .expect("failed to start the file thread")
+            },
+        );
+        Files {
+            table: Slab::new(),
+            next_key: 0,
+            worker: None,
+            spawn: Some(spawn),
+            results: Vec::new(),
+        }
+    }
+
+    /// Sends a write request, or queues `Written(Err(NotFound))` right away for a dead number, handing `bytes`
+    /// back. Panics if a request is already pending on the file.
+    pub(crate) fn write(
+        &mut self,
+        socks: &mut Socks,
+        file: FileId,
+        offset: u64,
+        bytes: Vec<u8>,
+        token: u64,
+    ) {
+        let Some(entry) = self.table.get_mut(file.key()) else {
+            return socks.finish(token, Completion::Written(Err(not_found()), bytes), None);
+        };
+        assert!(
+            !entry.pending,
+            "write_file: a request is already pending on this file"
+        );
+        entry.pending = true;
+        let key = entry.key;
+        self.send(Job::Write {
+            file,
+            key,
+            offset,
+            bytes,
+            token,
+            written: 0,
+        });
+    }
+
+    /// Sends a sync request, or queues `Synced(Err(NotFound))` right away for a dead number. Panics if a request
+    /// is already pending on the file.
+    pub(crate) fn sync(&mut self, socks: &mut Socks, file: FileId, token: u64) {
+        let Some(entry) = self.table.get_mut(file.key()) else {
+            return socks.finish(token, Completion::Synced(Err(not_found())), None);
+        };
+        assert!(
+            !entry.pending,
+            "sync_file: a request is already pending on this file"
+        );
+        entry.pending = true;
+        let key = entry.key;
+        self.send(Job::Sync { file, key, token });
+    }
+
+    /// Closes a file. The number dies at once; the file itself is dropped on the file thread. For a dead number
+    /// queues `Done(Err(NotFound))` right away. Panics if a request is already pending on the file.
+    pub(crate) fn close(&mut self, socks: &mut Socks, file: FileId, token: u64) {
+        let Some(entry) = self.table.get_mut(file.key()) else {
+            return socks.finish(token, Completion::Done(Err(not_found())), None);
+        };
+        assert!(
+            !entry.pending,
+            "close_file: a request is already pending on this file"
+        );
+        let key = entry.key;
+        self.table.remove(file.key()).expect("just looked up");
+        self.send(Job::Close { key, token });
+    }
+
+    /// Applies the results the file thread has finished: fills slots for opened files, and queues each completion
+    /// in the socket table's completion queue, in order. The pending mark of a file whose request ended is
+    /// cleared when that completion is delivered ([`ended`](Files::ended)).
+    pub(crate) fn collect(&mut self, socks: &mut Socks) {
+        let Some(worker) = &self.worker else {
+            return;
+        };
+        let mut results = std::mem::take(&mut self.results);
+        {
+            let mut queued = worker
+                .results
+                .lock()
+                .expect("the file result queue is not poisoned");
+            results.extend(queued.drain(..));
+        }
+        for result in results.drain(..) {
+            match result {
+                Done::Opened { token, key, result } => match result {
+                    Ok(()) => {
+                        let file = FileId::from_key(self.table.insert(Entry {
+                            key,
+                            pending: false,
+                        }));
+                        socks.finish(token, Completion::Opened(Ok(file)), None);
+                    }
+                    Err(error) => socks.finish(token, Completion::Opened(Err(error)), None),
+                },
+                Done::Written {
+                    file,
+                    token,
+                    result,
+                    bytes,
+                } => socks.finish(token, Completion::Written(result, bytes), Some(file)),
+                Done::Synced {
+                    file,
+                    token,
+                    result,
+                } => socks.finish(token, Completion::Synced(result), Some(file)),
+                Done::DirSynced { token, result } => {
+                    socks.finish(token, Completion::Synced(result), None)
+                }
+                Done::Closed { token, result } => {
+                    socks.finish(token, Completion::Done(result), None)
+                }
+            }
+        }
+        self.results = results;
+    }
+
+    /// The completion of the file's pending request is about to be delivered: the file takes a request again.
+    pub(crate) fn ended(&mut self, file: FileId) {
+        self.table
+            .get_mut(file.key())
+            .expect("a file with a pending request is not closed")
+            .pending = false;
+    }
+
+    fn send(&self, job: Job) {
+        self.worker
+            .as_ref()
+            .expect("the file thread is started")
+            .jobs
+            .send(job)
+            .expect("the file thread has ended");
+    }
+}
+
+impl Files {
+    /// Sends an open request, starting the file thread first if it is not running.
+    pub(crate) fn open(&mut self, path: PathBuf, options: FileOptions, token: u64) {
+        self.start();
+        let key = self.next_key;
+        self.next_key += 1;
+        self.send(Job::Open {
+            key,
+            path,
+            options,
+            token,
+        });
+    }
+
+    /// Sends a directory sync request, starting the file thread first if it is not running.
+    pub(crate) fn sync_dir(&mut self, path: PathBuf, token: u64) {
+        self.start();
+        self.send(Job::SyncDir { path, token });
+    }
+
+    // Starts the file thread if it is not running.
+    fn start(&mut self) {
+        if self.worker.is_some() {
+            return;
+        }
+        let (jobs, receiver) = mpsc::channel();
+        let results = Arc::new(Mutex::new(VecDeque::new()));
+        let spawn = self
+            .spawn
+            .take()
+            .expect("the file thread is started only once");
+        let join = spawn(receiver, Arc::clone(&results));
+        self.worker = Some(Worker {
+            jobs,
+            results,
+            join,
+        });
+    }
+}
+
+impl Drop for Files {
+    fn drop(&mut self) {
+        // Dropping the sending end ends the file thread after the call it is in. It is joined here, before Poll
+        // is dropped: the file thread may still wake this thread for the result of that call.
+        if let Some(worker) = self.worker.take() {
+            let Worker { jobs, join, .. } = worker;
+            drop(jobs);
+            let _ = join.join();
+        }
+    }
+}
+
+/// The file thread: takes jobs, does one turn of each in arrival order, and reports the finished ones. A write
+/// that has bytes left goes behind the jobs that arrived while it ran. It ends when the loop thread has ended,
+/// dropping the jobs not finished (a write among them may be partly written) and the open files.
+fn run<M>(
+    jobs: Receiver<Job>,
+    results: Arc<Mutex<VecDeque<Done>>>,
+    handle: Handle<M>,
+    thread: usize,
+    cpu: Option<usize>,
+) {
+    // Pinning is best effort, as for the loop threads: a failed pin leaves the thread running unpinned.
+    if let Some(cpu) = cpu {
+        let _ = affinity::pin_current_thread(cpu);
+    }
+    let mut files: HashMap<u64, File> = HashMap::new();
+    let mut queue: VecDeque<Job> = VecDeque::new();
+    // The write with bytes left from the last turn. It goes behind newly arrived jobs, not in front of them.
+    let mut carry: Option<Job> = None;
+    loop {
+        // Take every job already sent before choosing the next turn's job, so a write's next slice does not run
+        // ahead of a job that arrived while the slice was being written.
+        let mut disconnected = false;
+        loop {
+            match jobs.try_recv() {
+                Ok(job) => queue.push_back(job),
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            break;
+        }
+        if let Some(job) = carry.take() {
+            queue.push_back(job);
+        }
+        let job = match queue.pop_front() {
+            Some(job) => job,
+            // Nothing to do: wait for the next job.
+            None => match jobs.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            },
+        };
+        carry = turn(job, &mut files, &results, &handle, thread);
+    }
+}
+
+/// Does one turn of the job: all of it for open, sync, close, and directory sync, and at most
+/// [`FILE_WRITE_SLICE`] bytes for a write. Reports the job if it ended, and returns the write job that has bytes
+/// left.
+fn turn<M>(
+    job: Job,
+    files: &mut HashMap<u64, File>,
+    results: &Mutex<VecDeque<Done>>,
+    handle: &Handle<M>,
+    thread: usize,
+) -> Option<Job> {
+    match job {
+        Job::Open {
+            key,
+            path,
+            options,
+            token,
+        } => {
+            let result = open_file(&path, options).map(|file| {
+                files.insert(key, file);
+            });
+            report(results, handle, thread, Done::Opened { token, key, result });
+            None
+        }
+        Job::Write {
+            file,
+            key,
+            offset,
+            bytes,
+            token,
+            written,
+        } => {
+            let Some(opened) = files.get(&key) else {
+                let result = Err(not_found());
+                report(
+                    results,
+                    handle,
+                    thread,
+                    Done::Written {
+                        file,
+                        token,
+                        result,
+                        bytes,
+                    },
+                );
+                return None;
+            };
+            let target = (written + FILE_WRITE_SLICE).min(bytes.len());
+            let mut at = written;
+            let result = loop {
+                if at == target {
+                    break Ok(());
+                }
+                // A short write continues from where it stopped; only the slice is limited to one turn.
+                #[cfg(unix)]
+                let wrote = opened.write_at(&bytes[at..target], offset + at as u64);
+                #[cfg(windows)]
+                let wrote = opened.seek_write(&bytes[at..target], offset + at as u64);
+                match wrote {
+                    Ok(0) => break Err(ErrorKind::WriteZero.into()),
+                    Ok(n) => at += n,
+                    Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                    Err(error) => break Err(error),
+                }
+            };
+            match result {
+                Ok(()) if at == bytes.len() => {
+                    let result = Ok(at);
+                    report(
+                        results,
+                        handle,
+                        thread,
+                        Done::Written {
+                            file,
+                            token,
+                            result,
+                            bytes,
+                        },
+                    );
+                    None
+                }
+                Ok(()) => Some(Job::Write {
+                    file,
+                    key,
+                    offset,
+                    bytes,
+                    token,
+                    written: at,
+                }),
+                Err(error) => {
+                    let result = Err(error);
+                    report(
+                        results,
+                        handle,
+                        thread,
+                        Done::Written {
+                            file,
+                            token,
+                            result,
+                            bytes,
+                        },
+                    );
+                    None
+                }
+            }
+        }
+        Job::Sync { file, key, token } => {
+            let result = match files.get(&key) {
+                Some(opened) => opened.sync_data(),
+                None => Err(not_found()),
+            };
+            report(
+                results,
+                handle,
+                thread,
+                Done::Synced {
+                    file,
+                    token,
+                    result,
+                },
+            );
+            None
+        }
+        Job::Close { key, token } => {
+            let result = match files.remove(&key) {
+                Some(file) => {
+                    drop(file);
+                    Ok(())
+                }
+                None => Err(not_found()),
+            };
+            report(results, handle, thread, Done::Closed { token, result });
+            None
+        }
+        Job::SyncDir { path, token } => {
+            #[cfg(unix)]
+            let result = File::open(&path).and_then(|dir| dir.sync_all());
+            // Windows has no portable directory sync: nothing to do, and it succeeds.
+            #[cfg(windows)]
+            let result: io::Result<()> = {
+                let _ = path;
+                Ok(())
+            };
+            report(results, handle, thread, Done::DirSynced { token, result });
+            None
+        }
+    }
+}
+
+// Puts a result in the queue and wakes the loop thread. The result goes in first and the wake flag is touched
+// second, the same order as `Handle::post` keeps for mail.
+fn report<M>(results: &Mutex<VecDeque<Done>>, handle: &Handle<M>, thread: usize, done: Done) {
+    results
+        .lock()
+        .expect("the file result queue is not poisoned")
+        .push_back(done);
+    handle.wake_files(thread);
+}
+
+/// Opens the file with the options: always for writing, and with the requested creation and truncation.
+fn open_file(path: &Path, options: FileOptions) -> io::Result<File> {
+    let mut open = OpenOptions::new();
+    open.write(true)
+        .create(options.create)
+        .create_new(options.create_new)
+        .truncate(options.truncate);
+    #[cfg(unix)]
+    open.mode(options.mode.unwrap_or(0o644));
+    open.open(path)
+}
+
+/// The error of a request made with a dead [`FileId`].
+fn not_found() -> io::Error {
+    io::Error::new(ErrorKind::NotFound, "file is closed")
+}

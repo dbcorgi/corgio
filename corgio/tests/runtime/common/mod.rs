@@ -6,7 +6,7 @@
 
 #![allow(dead_code)]
 
-use corgio::{Buf, BufferStats, Completion, Context, Handler, Sock};
+use corgio::{Buf, BufferStats, Completion, Context, FileId, Handler, Sock};
 use corgio::{Builder, Runtime, TimerId};
 use socket2::SockRef;
 use std::any::Any;
@@ -60,6 +60,9 @@ pub enum Seen {
     AcceptError(io::Error),
     Recv(u64, io::Result<Option<Vec<u8>>>, bool),
     Sent(u64, io::Result<usize>),
+    Opened(u64, io::Result<FileId>),
+    Written(u64, io::Result<usize>, Vec<u8>),
+    Synced(u64, io::Result<()>),
     Done(u64, io::Result<()>),
     After,
     Timer(usize),
@@ -121,6 +124,9 @@ impl Handler for Tester {
                 }
                 Seen::Sent(token, result)
             }
+            Completion::Opened(result) => Seen::Opened(token, result),
+            Completion::Written(result, bytes) => Seen::Written(token, result, bytes),
+            Completion::Synced(result) => Seen::Synced(token, result),
             Completion::Done(result) => Seen::Done(token, result),
             other => panic!("unexpected completion: {other:?}"),
         };

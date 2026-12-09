@@ -26,8 +26,8 @@ pub(crate) enum Mail<M> {
 
 /// The sending end of one thread's message queue, and the way to wake that thread.
 ///
-/// It has cache lines of its own. Every sender writes the `woken` flag of the thread it sends to, and without
-/// the alignment the flags of neighbouring threads would share a line.
+/// It has cache lines of its own. Every sender writes a wake flag of the thread it sends to, and without the
+/// alignment the flags of neighbouring threads would share a line.
 #[repr(align(128))]
 pub(crate) struct Remote<M> {
     sender: Sender<Mail<M>>,
@@ -36,6 +36,10 @@ pub(crate) struct Remote<M> {
     // Whether a wake for mail is already on its way to that thread: set by the sender that wakes it, cleared by
     // the thread before it takes its mail out ([`Handle::post`], [`Handle::opening_mail`]).
     woken: AtomicBool,
+    // Whether a wake for file results is already on its way to that thread: set by the file thread that wakes
+    // it, cleared by the thread before it takes the results out ([`Handle::wake_files`],
+    // [`Handle::opening_files`]).
+    files_woken: AtomicBool,
 }
 
 impl<M> Remote<M> {
@@ -44,6 +48,7 @@ impl<M> Remote<M> {
             sender,
             waker,
             woken: AtomicBool::new(false),
+            files_woken: AtomicBool::new(false),
         }
     }
 }
@@ -221,6 +226,37 @@ impl<M> Handle<M> {
     pub(crate) fn opening_mail(&self, thread: usize) {
         self.shared.remotes[thread]
             .woken
+            .swap(false, Ordering::AcqRel);
+    }
+
+    /// Puts a file result in its queue and makes sure that thread wakes for it.
+    ///
+    /// A wake is a system call, and one wake is enough for all the file results a thread finds when it takes
+    /// them out. So only the file thread that finds `files_woken` off wakes the thread; the results reported
+    /// after it, until the thread turns the flag off again in
+    /// [`opening_files`](Handle::opening_files), only go into the queue.
+    ///
+    /// The order on both sides is what keeps results from being stranded. The file thread puts the result in
+    /// first and touches the flag second. The loop thread turns the flag off first and takes the results out
+    /// second. So for every result, either the file thread touched the flag before the loop thread turned it
+    /// off, and then the loop thread's taking-out, which comes after, finds the result; or it touched the flag
+    /// after, found it off, and woke the thread. Both sides use `swap`, a read and a write in one step: each
+    /// `swap` sees the one before it, so the thread that turns the flag off also sees the results put in before
+    /// the swaps it follows.
+    pub(crate) fn wake_files(&self, thread: usize) {
+        let remote = &self.shared.remotes[thread];
+        if !remote.files_woken.swap(true, Ordering::AcqRel) {
+            self.wake(thread);
+        }
+    }
+
+    /// Thread `thread` is about to take the file results out of their queue. Called by that thread, before it
+    /// takes them out. Results put in from now on wake the thread again ([`wake_files`](Handle::wake_files));
+    /// if the thread already took those results out in this pass, the wake finds the queue empty, which costs
+    /// one round and nothing else.
+    pub(crate) fn opening_files(&self, thread: usize) {
+        self.shared.remotes[thread]
+            .files_woken
             .swap(false, Ordering::AcqRel);
     }
 

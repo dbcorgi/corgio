@@ -44,6 +44,7 @@
 
 use crate::buf::{Buf, BufferStats, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE, RESERVED_BUFS};
 use crate::engine::{BufferStore, Engine};
+use crate::file::FileId;
 use crate::handler::Completion;
 use crate::poll::pool::Pool;
 use crate::poll::run::COMPLETION_BATCH;
@@ -69,6 +70,9 @@ pub(crate) struct Finished {
     /// For a send completion, the socket and the parts of the send (the socket's vector, moved here). "Sending"
     /// is turned off for each part's buffer right before delivery, and the vector goes back to the socket.
     pub(crate) sent: Option<(Sock, Vec<Part>)>,
+    /// For the completion of a write or a sync of a file, that file. Its pending mark is cleared right before
+    /// delivery (`Files::ended`), as a socket's send is ended in `pop`.
+    pub(crate) file: Option<FileId>,
 }
 
 struct Recv {
@@ -235,6 +239,7 @@ fn push(finished: &mut VecDeque<Finished>, token: u64, completion: Completion) {
         token,
         completion,
         sent: None,
+        file: None,
     });
 }
 
@@ -285,6 +290,18 @@ impl Socks {
 
     fn push(&mut self, token: u64, completion: Completion) {
         push(&mut self.finished, token, completion);
+    }
+
+    /// Queues the completion of a file request in the same queue as the completions of socket requests, so that
+    /// delivery order, the per-round limit, and the `busy` rule work the same for both. `file` is the file whose
+    /// pending request this completion ends, if any.
+    pub(crate) fn finish(&mut self, token: u64, completion: Completion, file: Option<FileId>) {
+        self.finished.push_back(Finished {
+            token,
+            completion,
+            sent: None,
+            file,
+        });
     }
 
     /// Takes out one completion to deliver. For a send completion, turns off "sending" for each buffer of the
@@ -464,6 +481,7 @@ impl Socks {
             token: send.token,
             completion: Completion::Sent(result),
             sent: Some((sock, std::mem::take(&mut send.parts))),
+            file: None,
         });
     }
 
@@ -792,6 +810,7 @@ impl Engine for Socks {
                 token: send.token,
                 completion: Completion::Sent(Err(canceled())),
                 sent: Some((sock, std::mem::take(&mut send.parts))),
+                file: None,
             });
         }
         if let Some(connect) = entry.connect.take() {

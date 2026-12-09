@@ -8,7 +8,7 @@
 const _: () = assert!(usize::BITS == 64);
 
 /// A number that points to one slot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Key(usize);
 
 impl Key {

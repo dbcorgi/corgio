@@ -320,7 +320,7 @@ Enable only one of the two rustls backend features. The reason is in "rustls and
 Implement `Handler` and start it with `Builder`. There is one handler per thread, created on that thread and called only on that thread. The runtime owns the sockets; the handler holds their numbers (`Sock`), puts requests into `Context`, and receives each result as a `Completion` in `Handler::completed`.
 
 - Every request carries a user token (`0..=MAX_TOKEN`), which comes back unchanged with its completion.
-- Every request ends with exactly one last completion: `Recv` with `more` false, `Sent`, or `Done`. Completions are delivered after the request method returns, never inside it.
+- Every request ends with exactly one last completion: `Recv` with `more` false, `Sent`, `Opened`, `Written`, `Synced`, or `Done`. Completions are delivered after the request method returns, never inside it.
 - Received and sent bytes travel in runtime buffers (`Buf`, by default 8192 of 16 KiB per thread; set with `Builder::buffer_size` and `Builder::buffer_memory`). Give a received buffer back with `release` when done with it; a buffer being sent can be released after its `Sent` arrives.
 - `Context::send_vectored` sends several buffers in order with one request (at most `MAX_SEND_BUFS`, the most buffers one read can deliver); like `Context::send` it is the socket's one send, and its one `Sent` counts the bytes written across the buffers.
 - A request on a closed or detached `Sock` does not panic; it ends with `NotFound`.
@@ -484,6 +484,15 @@ To stop without cutting connections:
 4. Call `stop`, then `join`.
 
 `Handler::accepted` can still be called after `stop_listening` returns, and even after a thread received the message of step 2: a connection another thread accepted before it closed its listening socket (each thread closes it at its next return from Poll, so a thread may still accept after the call) travels to its thread as a message, and messages from different senders are not ordered with each other. A handler that is finishing its connections closes such a connection right away.
+
+## Files
+
+File requests work like socket requests: the handler puts one into `Context`, and its completion arrives in `Handler::completed` on the same thread. `Context::open_file` opens or creates a file with `FileOptions` (`create`, `create_new`, `truncate`, and the Unix mode) and gives its number, a `FileId`. `Context::write_file` writes bytes at an offset, `Context::sync_file` makes the writes durable, `Context::sync_dir` makes a directory's entries durable, and `Context::close_file` closes the file.
+
+- One file takes one request at a time: a write, a sync, and a close each wait for the completion of the one before. So a sync started after a write's completion covers that write. A request made before the previous one's completion is delivered panics; a request on a closed `FileId` ends with `NotFound` and does not panic.
+- A write ends with one `Written(Ok(n), bytes)` when every byte is written (or with an error, and then with `bytes` handed back), so the `Vec` can be reused. `open_file` ends with `Opened(io::Result<FileId>)`, `sync_file` and `sync_dir` with `Synced`, and `close_file` with `Done`.
+- The requests of a thread are carried out by a file thread that the thread starts at its first file request. It is pinned to the thread's CPU when the thread is pinned. It writes at most 64 KiB of a write per turn and then lets the other files' requests run, so a large write on one file does not hold up a small one on another.
+- When the runtime stops, the file thread ends after the call it is in and drops its open files. Requests not finished by then are dropped (a write among them may be partly written), and no completion arrives after the stop.
 
 ## Buffers
 
