@@ -38,8 +38,8 @@
 //! - Requests carry a user token (`0..=`[`MAX_TOKEN`]). The runtime does not know its meaning and returns it
 //!   unchanged with the completion.
 //! - Files are opened, written, read, synced, and closed through [`Context`] too ([`FileId`], [`FileOptions`]).
-//!   A thread starts a file thread at its first file request, and that thread does the blocking file calls, so
-//!   the loop never waits on a file.
+//!   A thread starts a file thread at its first [`Context::open_file`] or [`Context::sync_dir`], and that
+//!   thread does the blocking file calls, so the loop never waits on a file.
 //! - The work in one round has a limit. Each socket is read once per round of the loop (one buffer, or several
 //!   buffers worth [`Builder::read_size`] if the previous read filled its buffers), and a round delivers at
 //!   most 256 completions and fires at most 256 timers.
@@ -132,6 +132,10 @@
 //! - **Timers.** On every OS a timer never fires before its deadline. How late it fires differs. A thread with
 //!   nothing to do sleeps in Poll until the deadline, and wakes late by the rounding of less than 1 millisecond
 //!   on Linux, and by up to the tick of the system timer (usually up to 15.6 milliseconds) on Windows.
+//! - **Files.** [`Context::sync_file`] calls `fdatasync` on Linux, `F_FULLFSYNC` on macOS, and
+//!   `FlushFileBuffers` on Windows, where the file must be opened with [`FileOptions::write`].
+//!   [`Context::sync_dir`] does nothing and succeeds on Windows. [`FileOptions::mode`] is ignored on Windows.
+//!   The error kind of a request the file was not opened for differs between the three.
 //! - **When writes block.** A non-blocking write on Windows can accept far more than the socket's send buffer
 //!   (`SO_SNDBUF`). In a test, a socket whose buffer was reduced to 4 KiB accepted 40 KiB at once toward a peer
 //!   that was not reading. So on Windows the send buffer size is not an upper bound on how much piles up in the

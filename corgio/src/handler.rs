@@ -430,12 +430,15 @@ impl<M> Context<'_, M> {
     /// Opens or creates the file at `path` with `options`, without blocking this thread. The result arrives as
     /// [`Completion::Opened`].
     ///
-    /// The file requests of this thread are carried out by a file thread that this thread starts when it opens
-    /// its first file. It is pinned to this thread's CPU when this thread is pinned ([`Context::cpu`]).
+    /// The file requests of this thread are carried out by a file thread that this thread starts at its first
+    /// `open_file` or [`Context::sync_dir`]. It is pinned to this thread's CPU when this thread is pinned
+    /// ([`Context::cpu`]).
     ///
     /// When the runtime stops, the file thread ends after the call it is in and drops its open files. Requests
-    /// not finished by then are dropped (a write among them may be partly written), a request made after the
-    /// stop is not started, and no completion arrives after the stop.
+    /// not finished by then are dropped (a write among them may be partly written), and a request made after
+    /// the stop is not started. A thread delivers no completion once it has seen the stop. The cycle in which a
+    /// handler makes the stop still finishes, as [`Handle::stop`](crate::Handle::stop) says, and may deliver
+    /// completions.
     ///
     /// # Panics
     ///
@@ -450,6 +453,7 @@ impl<M> Context<'_, M> {
     ///
     /// The file must be opened with [`FileOptions::write`]; otherwise the request ends with the OS's error, whose
     /// kind differs between systems. A write that would end past offset `i64::MAX` ends with `InvalidInput`.
+    /// Empty `bytes` end with `Ok(0)` without touching the file.
     ///
     /// A file takes one request at a time: write, read, sync, and close each wait for the completion of the one
     /// before. So a sync started after a write's completion covers that write.

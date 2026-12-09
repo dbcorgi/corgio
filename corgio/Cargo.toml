@@ -82,7 +82,7 @@ foreign-types = "0.3"
 # Used by the tests in src/poll/listen.rs and src/sock.rs to compare hand-written errno values, by
 # tests/accept_retry.rs to lower the file descriptor limit, by tests/signal.rs to send signals to threads, and by
 # tests/runtime and tests/tls to compare the error numbers for cancellation (ECANCELED) and, in tests/tls, buffer
-# shortage (ENOBUFS).
+# shortage (ENOBUFS). tests/runtime/files.rs also makes FIFOs with it.
 libc = "0.2"
 
 [target.'cfg(windows)'.dev-dependencies]

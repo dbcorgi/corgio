@@ -520,7 +520,14 @@ fn a_write_or_a_read_past_the_largest_offset_is_invalid_input() {
     server.runtime.join().unwrap();
 }
 
-// What `Twice` asks of its file while the file's write is pending.
+// What `Twice` asks of its file first.
+#[derive(Clone, Copy, Debug)]
+enum First {
+    Write,
+    Sync,
+}
+
+// What `Twice` asks of its file while the first request is pending.
 #[derive(Clone, Copy, Debug)]
 enum Second {
     Write,
@@ -529,8 +536,8 @@ enum Second {
     Close,
 }
 
-// A handler that, as soon as its file's open completes, sends a write and then a second request on the file.
-struct Twice(Second);
+// A handler that, as soon as its file's open completes, sends a first and then a second request on the file.
+struct Twice(First, Second);
 
 impl Handler for Twice {
     type Message = ();
@@ -539,8 +546,11 @@ impl Handler for Twice {
 
     fn completed(&mut self, cx: &mut Context<'_, ()>, _token: u64, completion: Completion) {
         if let Completion::Opened(Ok(file)) = completion {
-            cx.write_file(file, 0, vec![1], 1);
             match self.0 {
+                First::Write => cx.write_file(file, 0, vec![1], 1),
+                First::Sync => cx.sync_file(file, 1),
+            }
+            match self.1 {
                 Second::Write => cx.write_file(file, 0, vec![2], 2),
                 Second::Read => cx.read_file(file, 0, vec![0; 1], 2),
                 Second::Sync => cx.sync_file(file, 2),
@@ -550,34 +560,145 @@ impl Handler for Twice {
     }
 }
 
-/// Catches a write, a read, a sync, or a close that is accepted while a write is still pending on the file
-/// instead of panicking.
+/// Catches a write, a read, a sync, or a close that is accepted while a write or a sync is still pending on the
+/// file instead of panicking.
 #[test]
 fn a_second_request_before_the_first_completion_panics() {
     let _guard = files_test();
-    for (second, method) in [
-        (Second::Write, "write_file"),
-        (Second::Read, "read_file"),
-        (Second::Sync, "sync_file"),
-        (Second::Close, "close_file"),
-    ] {
-        let dir = TempDir::new("pending");
-        let path = dir.path().join("file");
-        let runtime = Builder::new()
-            .threads(1)
-            .start(move |cx| {
-                cx.open_file(path.clone(), create(), 0);
-                Twice(second)
-            })
-            .unwrap();
-        let message = runtime_panic(runtime);
-        assert!(
-            message.contains(&format!(
-                "{method}: a request is already pending on this file"
-            )),
-            "{second:?}: {message}"
-        );
+    for first in [First::Write, First::Sync] {
+        for (second, method) in [
+            (Second::Write, "write_file"),
+            (Second::Read, "read_file"),
+            (Second::Sync, "sync_file"),
+            (Second::Close, "close_file"),
+        ] {
+            let dir = TempDir::new("pending");
+            let path = dir.path().join("file");
+            let runtime = Builder::new()
+                .threads(1)
+                .start(move |cx| {
+                    cx.open_file(path.clone(), create(), 0);
+                    Twice(first, second)
+                })
+                .unwrap();
+            let message = runtime_panic(runtime);
+            assert!(
+                message.contains(&format!(
+                    "{method}: a request is already pending on this file"
+                )),
+                "{first:?} then {second:?}: {message}"
+            );
+        }
     }
+}
+
+/// Catches a write longer than one turn of the file thread that puts a later slice at the wrong offset.
+#[test]
+fn a_large_write_lands_every_byte_in_order() {
+    let _guard = files_test();
+    const SIZE: usize = 200_000;
+    let dir = TempDir::new("large-write");
+    let path = dir.path().join("file");
+    let content: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+    let server = Server::with(Builder::new().threads(1));
+    let file = open(&server, &path, 1);
+
+    let bytes = content.clone();
+    server.call(0, move |_, cx| cx.write_file(file, 5, bytes, 2));
+    match server.next() {
+        Seen::Written(2, Ok(SIZE), _) => {}
+        other => panic!("expected the whole write, got {other:?}"),
+    }
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+    let on_disk = fs::read(&path).unwrap();
+    assert_eq!(on_disk.len(), SIZE + 5);
+    assert!(on_disk[5..] == content[..], "the bytes differ");
+}
+
+/// Catches `create` that cuts an existing file, and `truncate` that leaves its content.
+#[test]
+fn create_keeps_the_content_and_truncate_cuts_it() {
+    let _guard = files_test();
+    let dir = TempDir::new("options");
+    let path = dir.path().join("file");
+    fs::write(&path, b"content").unwrap();
+    let server = Server::with(Builder::new().threads(1));
+
+    let kept = FileOptions {
+        write: true,
+        create: true,
+        ..FileOptions::default()
+    };
+    open_with(&server, &path, kept, 1);
+    assert_eq!(fs::read(&path).unwrap(), b"content");
+
+    let cut = FileOptions {
+        write: true,
+        truncate: true,
+        ..FileOptions::default()
+    };
+    open_with(&server, &path, cut, 2);
+    assert_eq!(fs::read(&path).unwrap(), b"");
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+/// Catches a created file whose permissions are not the ones `FileOptions::mode` names.
+#[cfg(unix)]
+#[test]
+fn a_created_file_has_the_mode_of_the_options() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _guard = files_test();
+    let dir = TempDir::new("mode");
+    let path = dir.path().join("file");
+    let server = Server::with(Builder::new().threads(1));
+
+    let options = FileOptions {
+        write: true,
+        create: true,
+        mode: Some(0o600),
+        ..FileOptions::default()
+    };
+    open_with(&server, &path, options, 1);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+/// Catches a `FileId` that still takes requests after `close_file` was called, before the close's completion.
+#[test]
+fn a_closed_number_is_dead_at_once() {
+    let _guard = files_test();
+    let dir = TempDir::new("dead-at-once");
+    let path = dir.path().join("file");
+    let server = Server::with(Builder::new().threads(1));
+    let file = open(&server, &path, 1);
+
+    server.call(0, move |_, cx| {
+        cx.close_file(file, 2);
+        cx.write_file(file, 0, b"late".to_vec(), 3);
+    });
+    // The write ends on the spot, so its completion comes before the close's.
+    match server.next() {
+        Seen::Written(3, Err(error), bytes) => {
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert_eq!(bytes, b"late");
+        }
+        other => panic!("expected the write refused first, got {other:?}"),
+    }
+    assert!(matches!(server.next(), Seen::Done(2, Ok(()))));
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"");
 }
 
 // A handler that, as soon as its file's open completes, sends a write or a read that ends past the largest
