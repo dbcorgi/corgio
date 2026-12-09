@@ -22,6 +22,7 @@ mod disarm;
 mod distribution;
 mod echo;
 mod files;
+mod listen;
 mod listen_balance;
 mod loop_stats;
 mod message;

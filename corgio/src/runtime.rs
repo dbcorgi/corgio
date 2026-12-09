@@ -52,8 +52,14 @@ impl<M> Drop for StopOnExit<M> {
     }
 }
 
-/// Creates a seat (Poll, message queue) per thread, and a handle that gathers their endpoints.
-fn seats<M>(threads: usize) -> io::Result<(Vec<Seat<M>>, Handle<M>)> {
+/// Creates a seat (Poll, message queue) per thread, and a handle that gathers their endpoints. `listeners`,
+/// `backlog`, and `count_sources` are what [`Handle::new`] takes.
+fn seats<M>(
+    threads: usize,
+    listeners: usize,
+    backlog: i32,
+    count_sources: bool,
+) -> io::Result<(Vec<Seat<M>>, Handle<M>)> {
     let mut seats = Vec::with_capacity(threads);
     let mut remotes = Vec::with_capacity(threads);
     for _ in 0..threads {
@@ -61,7 +67,10 @@ fn seats<M>(threads: usize) -> io::Result<(Vec<Seat<M>>, Handle<M>)> {
         seats.push(seat);
         remotes.push(remote);
     }
-    Ok((seats, Handle::new(remotes)))
+    Ok((
+        seats,
+        Handle::new(remotes, listeners, backlog, count_sources),
+    ))
 }
 
 /// Binds the listening sockets, places each on the thread that will own it (`listen`), and returns the addresses
@@ -89,13 +98,18 @@ impl<M: Send + 'static> Runtime<M> {
         H: Handler<Message = M> + 'static,
         F: Fn(&mut Context<'_, M>) -> H + Send + Sync + 'static,
     {
-        // Setup that can fail (Poll, waker, listening sockets) is all finished here before threads start.
-        let (seats, handle) = seats(config.threads)?;
         // Sockets are counted only when a listening socket places by them.
         let count_sources = config
             .listen
             .iter()
             .any(|&(_, balance)| balance == Balance::FewestSources);
+        // Setup that can fail (Poll, waker, listening sockets) is all finished here before threads start.
+        let (seats, handle) = seats(
+            config.threads,
+            config.listen.len(),
+            config.backlog,
+            count_sources,
+        )?;
         let mut loops: Vec<Thread<M>> = seats
             .into_iter()
             .enumerate()
@@ -287,7 +301,8 @@ impl<M> Runtime<M> {
 
     /// The addresses the listening sockets are actually bound to, in the order
     /// [`Builder::listen`](crate::Builder::listen) and [`Builder::listen_with`](crate::Builder::listen_with)
-    /// were called. When bound to port 0, this tells the port the OS chose.
+    /// were called. When bound to port 0, this tells the port the OS chose. A socket opened with
+    /// [`Handle::listen`] is not listed; `listen` returns its address.
     pub fn local_addrs(&self) -> &[SocketAddr] {
         &self.local_addrs
     }

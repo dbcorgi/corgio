@@ -50,8 +50,8 @@ pub(crate) enum Owner {
     /// A timer the handler set. Goes to [`Handler::timer`](crate::Handler::timer) with the value given when it was
     /// set.
     Handler(usize),
-    /// A retry timer set after an accept failed. When it fires, the listening socket in this slot of this thread
-    /// (its position in the thread's list of listening sockets) accepts again.
+    /// A retry timer set after an accept failed. When it fires, the listening socket with this number, which
+    /// this thread owns, accepts again.
     ListenRetry(usize),
 }
 

@@ -1,9 +1,13 @@
 //! The way into a thread from outside it: one message queue and waker per thread, and the run state.
 
+use crate::builder::Balance;
+use crate::poll::listen::{self, Listener};
 use mio::net::TcpStream;
 use mio::Waker;
 use std::error::Error;
 use std::fmt;
+use std::io;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -20,6 +24,12 @@ pub(crate) enum Mail<M> {
     /// A connection the thread owning the listening socket accepted and handed to this thread. It has not yet been
     /// registered with any Poll.
     Accepted { listener: usize, stream: TcpStream },
+    /// A listening socket opened with [`Handle::listen`], for the thread that owns it. It has not yet been
+    /// registered with any Poll.
+    Listen(Listener),
+    /// A request to close the listening socket with this number ([`Handle::close_listener`]), for the thread
+    /// that owns it.
+    Unlisten(usize),
     /// A message sent with [`Handle::send`].
     Message(M),
 }
@@ -64,12 +74,20 @@ struct Shared<M> {
     // but not yet put in its socket table.
     // Counted only when a listening socket uses Balance::FewestSources.
     sources: Box<[AtomicUsize]>,
+    // Whether `sources` is counted. Set at start and never changed.
+    count_sources: bool,
+    // The number the next listening socket opened with `Handle::listen` gets. Starts after the sockets given to
+    // the Builder and only grows.
+    listeners: AtomicUsize,
+    // The `listen` backlog of every listening socket.
+    backlog: i32,
     // How many times a waker was used, for every thread together.
     #[cfg(test)]
     wakes: AtomicUsize,
 }
 
-/// A handle that sends messages to the runtime's threads and stops the runtime.
+/// A handle that sends messages to the runtime's threads, opens and closes listening sockets, and stops the
+/// runtime.
 ///
 /// It can be cloned and moved to any thread. It can also be used from threads outside the runtime.
 /// Obtained from [`Runtime::handle`](crate::Runtime::handle) or [`Context::handle`](crate::Context::handle).
@@ -78,7 +96,14 @@ pub struct Handle<M> {
 }
 
 impl<M> Handle<M> {
-    pub(crate) fn new(remotes: Vec<Remote<M>>) -> Handle<M> {
+    /// `listeners` is how many listening sockets the Builder was given, `backlog` their `listen` backlog, and
+    /// `count_sources` whether one of them places connections by socket count.
+    pub(crate) fn new(
+        remotes: Vec<Remote<M>>,
+        listeners: usize,
+        backlog: i32,
+        count_sources: bool,
+    ) -> Handle<M> {
         let sources = remotes.iter().map(|_| AtomicUsize::new(0)).collect();
         Handle {
             shared: Arc::new(Shared {
@@ -86,6 +111,9 @@ impl<M> Handle<M> {
                 state: AtomicU8::new(RUNNING),
                 accepted: AtomicUsize::new(0),
                 sources,
+                count_sources,
+                listeners: AtomicUsize::new(listeners),
+                backlog,
                 #[cfg(test)]
                 wakes: AtomicUsize::new(0),
             }),
@@ -153,8 +181,9 @@ impl<M> Handle<M> {
     }
 
     /// Tells every thread to close the listening sockets it owns. From then on the OS refuses new connections to
-    /// those addresses. It cannot be undone, and [`Runtime::local_addrs`](crate::Runtime::local_addrs) keeps
-    /// returning the addresses. Calling it again, or after [`stop`](Handle::stop), does nothing.
+    /// those addresses. It cannot be undone: [`listen`](Handle::listen) fails from then on, and
+    /// [`Runtime::local_addrs`](crate::Runtime::local_addrs) keeps returning the addresses. Calling it again, or
+    /// after [`stop`](Handle::stop), does nothing.
     ///
     /// A thread checks for this request only right after returning from Poll, so each thread closes its listening
     /// sockets at a different time, and accepts may still happen until then.
@@ -195,6 +224,80 @@ impl<M> Handle<M> {
 
     pub(crate) fn is_stopped(&self) -> bool {
         self.state() == STOPPED
+    }
+
+    /// Opens a listening socket on `addr` while the runtime runs, placing its connections by `balance`. The
+    /// backlog is the one set with [`Builder::listen_backlog`](crate::Builder::listen_backlog). Returns the
+    /// socket's number and the address it is bound to, which tells the port the OS chose when `addr` has port 0.
+    ///
+    /// The socket is bound here, on the calling thread, so an error such as an address in use is returned here.
+    /// Accepting starts when thread `number % thread count`, which owns the socket, takes it from its message
+    /// queue. Its connections arrive in [`Handler::accepted`](crate::Handler::accepted) with this number, like
+    /// those of a socket given to the [`Builder`](crate::Builder). If the owning thread cannot register the
+    /// socket with its Poll, it closes the socket and reports the error to its
+    /// [`Handler::accept_error`](crate::Handler::accept_error).
+    ///
+    /// Numbers continue after the sockets given to the `Builder` and are never used again, so a connection
+    /// accepted on a socket that was closed since still arrives with that socket's number.
+    /// [`Runtime::local_addrs`](crate::Runtime::local_addrs) lists only the sockets given to the `Builder`.
+    ///
+    /// [`stop_listening`](Handle::stop_listening) closes a socket opened here like the others.
+    ///
+    /// # Errors
+    ///
+    /// - The error of making, binding, or listening on the socket.
+    /// - `InvalidInput` for [`Balance::FewestSources`] when no listening socket given to the `Builder` uses that
+    ///   balance: sockets are counted only when the runtime started with one.
+    /// - An error of kind `Other` after [`stop_listening`](Handle::stop_listening) or [`stop`](Handle::stop).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the owning thread cannot be woken (which happens only when the OS resource the waker uses is
+    /// broken).
+    pub fn listen(&self, addr: SocketAddr, balance: Balance) -> io::Result<(usize, SocketAddr)> {
+        if self.state() != RUNNING {
+            return Err(not_listening());
+        }
+        if balance == Balance::FewestSources && !self.shared.count_sources {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Balance::FewestSources needs a listening socket with that balance given to the Builder",
+            ));
+        }
+        let number = self.shared.listeners.fetch_add(1, Ordering::Relaxed);
+        // The number is part of the socket's Poll token, which has 32 bits for it and keeps the largest value
+        // for the waker.
+        if number >= u32::MAX as usize {
+            return Err(io::Error::other("listening socket numbers are used up"));
+        }
+        let listener = Listener::bind(number, addr, balance, self.shared.backlog)?;
+        let local_addr = listener.local_addr()?;
+        let home = listen::home(number, self.threads());
+        // The owning thread has ended only when the runtime stopped; the socket comes back and is closed here.
+        self.post(home, Mail::Listen(listener))
+            .map_err(|_| not_listening())?;
+        Ok((number, local_addr))
+    }
+
+    /// Closes listening socket `listener`, whether it was given to the [`Builder`](crate::Builder) or opened
+    /// with [`listen`](Handle::listen). The thread that owns the socket closes it when it takes the request from
+    /// its message queue; accepts on it may still happen until then. A request made after `listen` returned the
+    /// number is taken after that socket.
+    ///
+    /// What happens to connections is what [`stop_listening`](Handle::stop_listening) does, for this one socket:
+    /// connections already accepted are not touched, including one being handed to another thread, and
+    /// connections the kernel had completed but the runtime had not accepted yet are closed with the socket.
+    ///
+    /// A number that is already closed or was never given does nothing.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the owning thread cannot be woken (which happens only when the OS resource the waker uses is
+    /// broken).
+    pub fn close_listener(&self, listener: usize) {
+        let home = listen::home(listener, self.threads());
+        // The owning thread has ended only when the runtime stopped, and then the socket is closed already.
+        let _ = self.post(home, Mail::Unlisten(listener));
     }
 
     /// Puts in a message and makes sure that thread wakes for it. If that thread has already ended, returns the
@@ -317,6 +420,11 @@ impl<M> fmt::Debug for Handle<M> {
     }
 }
 
+/// The error of [`Handle::listen`] once the runtime closed its listening sockets or stopped.
+fn not_listening() -> io::Error {
+    io::Error::other("the runtime no longer listens")
+}
+
 /// The error returned when [`Handle::send`] fails. It means the receiving thread has already ended, and it
 /// holds the message that could not be sent.
 pub struct SendError<M>(pub M);
@@ -351,7 +459,7 @@ mod tests {
     // bring a stopped runtime back. A handle with no threads has nothing to wake, so only the state is seen.
     #[test]
     fn run_state_only_moves_forward() {
-        let handle = Handle::<()>::new(Vec::new());
+        let handle = Handle::<()>::new(Vec::new(), 0, 0, false);
         assert_eq!(handle.state(), RUNNING);
         handle.stop_listening();
         handle.stop_listening();
