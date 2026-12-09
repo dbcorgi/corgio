@@ -224,7 +224,8 @@ pub(crate) enum Accept {
 }
 
 pub(crate) struct Listener {
-    // The order in which Builder::listen and Builder::listen_with were called.
+    // The listening socket's number: its place among the Builder::listen and Builder::listen_with calls, or
+    // the number Handle::listen gave it.
     index: usize,
     balance: Balance,
     inner: TcpListener,
@@ -263,8 +264,9 @@ impl Listener {
         self.inner.local_addr()
     }
 
-    /// The order in which [`Builder::listen`](crate::Builder::listen) and
-    /// [`Builder::listen_with`](crate::Builder::listen_with) were called.
+    /// The listening socket's number: its place among the [`Builder::listen`](crate::Builder::listen) and
+    /// [`Builder::listen_with`](crate::Builder::listen_with) calls, or the number
+    /// [`Handle::listen`](crate::Handle::listen) gave it.
     pub(crate) fn index(&self) -> usize {
         self.index
     }

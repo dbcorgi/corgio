@@ -423,6 +423,15 @@ By default the backlog is the longest the kernel allows, and `Builder::listen_ba
 - **Checking it on Linux**: `ss -ltn` shows the backlog in effect (`Send-Q`) and the connections waiting now (`Recv-Q`). `nstat -az TcpExtListenOverflows TcpExtListenDrops` counts the times the queue was full.
 - **Why it is set here**: mio's `TcpListener::bind` and the standard library fix the TCP backlog at 128, so the runtime creates its listening sockets itself.
 
+### Opening and closing listening sockets while running
+
+`Handle::listen(addr, balance)` opens a listening socket while the runtime runs, and `Handle::close_listener(number)` closes one, whether it was given to the `Builder` or opened later. Both can be called from a handler (`Context::handle`) or from a thread outside the runtime.
+
+- **Errors come back at once**: `listen` binds on the calling thread, so an address in use is returned by the call. It returns the socket's number and the address it is bound to (the port the OS chose for port 0).
+- **Numbers**: They continue after the sockets given to the `Builder` and are never used again. Socket k is owned by thread k % N, and its connections arrive in `Handler::accepted` with that number.
+- **Closing one socket**: Connections already accepted keep working. Connections the kernel had completed but the runtime had not accepted yet are closed with the socket. A number that is closed or was never given does nothing.
+- **Limits**: `listen` fails after `stop_listening` or `stop`. `Balance::FewestSources` needs a listening socket with that balance given to the `Builder`, because sockets are counted only when the runtime started with one.
+
 ### Connection placement
 
 With the default (`Balance::RoundRobin`), connections accepted by the listening sockets are handed to threads in turn, in the order they were accepted. The nth connection placed in turn goes to thread n % N. If connection lifetimes vary widely, the number of connections per thread can drift apart. In that case, use `Builder::new().balance(Balance::FewestSources)` to hand each connection to the thread with the fewest sockets.

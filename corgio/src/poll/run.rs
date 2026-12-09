@@ -17,7 +17,7 @@
 
 use crate::buf::{Buffers, Sizes};
 use crate::file::Files;
-use crate::handle::{Handle, Mail, NOT_LISTENING, STOPPED};
+use crate::handle::{Handle, Mail, NOT_LISTENING, RUNNING, STOPPED};
 use crate::handler::{Context, Handler};
 use crate::loop_stats::LoopMeter;
 use crate::poll::listen::{self, Accept, Listener, ACCEPT_BATCH, ACCEPT_RETRY_DELAY};
@@ -52,22 +52,31 @@ thread_local! {
 }
 
 // The token of a listening socket. Its slot part is u32::MAX, so it does not overlap socket numbers (`Sock`), and
-// its generation part is the position in this thread's list of listening sockets, so it does not overlap the
-// waker (`usize::MAX`) either.
-fn listener_token(at: usize) -> Token {
-    Token(at << 32 | u32::MAX as usize)
+// its generation part is the listening socket's number, which is below u32::MAX (`Handle::listen` gives no
+// larger one), so it does not overlap the waker (`usize::MAX`) either.
+fn listener_token(number: usize) -> Token {
+    Token(number << 32 | u32::MAX as usize)
 }
 
-fn listener_at(token: Token) -> Option<usize> {
+// The number of the listening socket this token is for, if it is a listening socket's.
+fn listener_number(token: Token) -> Option<usize> {
     (token.0 as u32 == u32::MAX).then_some(token.0 >> 32)
 }
 
-struct Listening {
+pub(crate) struct Listening {
     listener: Listener,
     // Accepting failed, and it waits for this retry timer.
     retry: Option<TimerId>,
     // Connections to accept may remain.
     again: bool,
+}
+
+// Where the listening socket with this number is in this thread's list, if this thread still has it. The list
+// is short and is searched only when something happens to one socket.
+fn listening_at(listening: &[Listening], number: usize) -> Option<usize> {
+    listening
+        .iter()
+        .position(|at| at.listener.index() == number)
 }
 
 /// What is needed to run one thread's loop. Created before the thread is spawned.
@@ -109,7 +118,7 @@ impl<M> Thread<M> {
 
     /// Registers the listening sockets with this thread's Poll.
     pub(crate) fn listen(&mut self, mut listener: Listener) -> io::Result<()> {
-        let token = listener_token(self.listeners.len());
+        let token = listener_token(listener.index());
         listener.register_token(self.seat.poll.registry(), token)?;
         self.listeners.push(listener);
         Ok(())
@@ -229,9 +238,12 @@ impl<M> Prepared<M> {
                             handler.timer(&mut cx, timer, data);
                             delivered = true;
                         }
-                        Owner::ListenRetry(at) => {
-                            listening[at].retry = None;
-                            listening[at].again = true;
+                        Owner::ListenRetry(number) => {
+                            // Closing a listening socket cancels its retry timer, so the socket is here.
+                            if let Some(at) = listening_at(&listening, number) {
+                                listening[at].retry = None;
+                                listening[at].again = true;
+                            }
                         }
                     }
                 }
@@ -244,24 +256,30 @@ impl<M> Prepared<M> {
                 if token == WAKER {
                     mail_pending = true;
                     files_pending = true;
-                } else if let Some(at) = listener_at(token) {
-                    // An event Poll returned this round for a listening socket closed above finds no entry.
-                    if let Some(listening) = listening.get_mut(at) {
-                        listening.again = true;
+                } else if let Some(number) = listener_number(token) {
+                    // An event Poll returned for a listening socket closed since finds no entry.
+                    if let Some(at) = listening_at(&listening, number) {
+                        listening[at].again = true;
                     }
                 } else {
                     cx.socks.event(event);
                 }
             }
 
-            for (at, listening) in listening.iter_mut().enumerate() {
+            for listening in listening.iter_mut() {
                 if listening.again && listening.retry.is_none() {
-                    delivered |= accept(&mut handler, &mut cx, at, listening);
+                    delivered |= accept(&mut handler, &mut cx, listening);
                 }
             }
 
             if mail_pending {
-                let (pending, opened) = open_mail(&inbox, &mut handler, &mut cx);
+                let (pending, opened) = open_mail(
+                    &inbox,
+                    &mut handler,
+                    &mut cx,
+                    &mut listening,
+                    poll.registry(),
+                );
                 mail_pending = pending;
                 delivered |= opened;
             }
@@ -295,12 +313,17 @@ impl<M> Prepared<M> {
 /// Closes this thread's listening sockets: cancels the retry timers set for them, deregisters them, and drops
 /// them. The list is left empty.
 fn close_listening(listening: &mut Vec<Listening>, timers: &mut Timers, registry: &mio::Registry) {
-    for mut listening in listening.drain(..) {
-        if let Some(retry) = listening.retry {
-            timers.cancel(retry);
-        }
-        listening.listener.deregister(registry);
+    for listening in listening.drain(..) {
+        close_one(listening, timers, registry);
     }
+}
+
+/// Closes one listening socket: cancels its retry timer, deregisters it, and drops it.
+fn close_one(mut listening: Listening, timers: &mut Timers, registry: &mio::Registry) {
+    if let Some(retry) = listening.retry {
+        timers.cancel(retry);
+    }
+    listening.listener.deregister(registry);
 }
 
 /// One turn of a listening socket. Accepts until there are no connections left to accept, but after accepting up
@@ -312,7 +335,6 @@ fn close_listening(listening: &mut Vec<Listening>, timers: &mut Timers, registry
 fn accept<H: Handler>(
     handler: &mut H,
     cx: &mut Context<'_, H::Message>,
-    at: usize,
     listening: &mut Listening,
 ) -> bool {
     let index = listening.listener.index();
@@ -340,7 +362,7 @@ fn accept<H: Handler>(
             Accept::Skipped => {}
             Accept::Failed(error) => {
                 let retry_at = Instant::now() + ACCEPT_RETRY_DELAY;
-                listening.retry = Some(cx.timers.set(Some(retry_at), Owner::ListenRetry(at)));
+                listening.retry = Some(cx.timers.set(Some(retry_at), Owner::ListenRetry(index)));
                 handler.accept_error(cx, index, error);
                 return true;
             }
@@ -363,8 +385,10 @@ fn deliver<H: Handler>(
     }
 }
 
-/// Takes messages from the message queue up to the limit and gives them to the handler. The first value is
-/// `true` if the limit was reached and messages may remain, and the second is `true` if the handler was called.
+/// Takes messages from the message queue up to the limit and gives them to the handler. A listening socket
+/// opened while the runtime runs is registered and put in `listening`, and a request to close one takes it out.
+/// The first value is `true` if the limit was reached and messages may remain, and the second is `true` if the
+/// handler was called.
 ///
 /// Before taking anything out, it tells the senders that mail put in from now on must wake this thread again
 /// ([`Handle::opening_mail`](crate::Handle::opening_mail)). Doing that after the queue is seen empty would strand
@@ -373,6 +397,8 @@ pub(crate) fn open_mail<H: Handler>(
     inbox: &Receiver<Mail<H::Message>>,
     handler: &mut H,
     cx: &mut Context<'_, H::Message>,
+    listening: &mut Vec<Listening>,
+    registry: &mio::Registry,
 ) -> (bool, bool) {
     cx.handle.opening_mail(cx.thread);
     let mut opened = false;
@@ -380,12 +406,40 @@ pub(crate) fn open_mail<H: Handler>(
         match inbox.try_recv() {
             Ok(Mail::Accepted { listener, stream }) => {
                 deliver(handler, cx, listener, stream);
+                opened = true;
             }
-            Ok(Mail::Message(message)) => handler.message(cx, message),
+            Ok(Mail::Listen(mut listener)) => {
+                // After a request to stop listening, or a stop, the socket is dropped, which closes it.
+                if cx.handle.state() != RUNNING {
+                    continue;
+                }
+                let number = listener.index();
+                match listener.register_token(registry, listener_token(number)) {
+                    // Connections that came before the registration may wait in the backlog queue, so it
+                    // accepts once without waiting for an event.
+                    Ok(()) => listening.push(Listening {
+                        listener,
+                        retry: None,
+                        again: true,
+                    }),
+                    Err(error) => {
+                        handler.accept_error(cx, number, error);
+                        opened = true;
+                    }
+                }
+            }
+            Ok(Mail::Unlisten(number)) => {
+                if let Some(at) = listening_at(listening, number) {
+                    close_one(listening.swap_remove(at), cx.timers, registry);
+                }
+            }
+            Ok(Mail::Message(message)) => {
+                handler.message(cx, message);
+                opened = true;
+            }
             // Empty. This thread's handle also holds a sending end, so the queue is never disconnected.
             Err(_) => return (false, opened),
         }
-        opened = true;
     }
     (true, opened)
 }
