@@ -73,11 +73,33 @@ fn next(seen: &Receiver<Seen>) -> Seen {
     seen.recv_timeout(TIMEOUT).expect("the handler reports")
 }
 
+// The listening socket of the next accepted connection, skipping connections accepted on the sockets in
+// `closed`. The owning thread may accept the connections `wait_refused` makes until it takes the request, and
+// a connection handed to another thread is reported later still.
+fn next_accepted_skipping(seen: &Receiver<Seen>, closed: &[usize]) -> usize {
+    loop {
+        match next(seen) {
+            Seen::Accepted { listener, .. } if closed.contains(&listener) => {}
+            Seen::Accepted { listener, .. } => return listener,
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+}
+
 // Waits until connecting to `addr` is refused: the owning thread closes a listening socket only when it takes
-// the request.
+// the request. A connection the kernel completed and the close then reset is tried again. Any other error
+// fails: a full backlog queue of a socket that was never closed ends in a timeout, not a refusal.
 fn wait_refused(addr: SocketAddr) {
     let start = Instant::now();
-    while TcpStream::connect(addr).is_ok() {
+    loop {
+        match TcpStream::connect_timeout(&addr, TIMEOUT) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::ConnectionReset => {}
+            Err(error) => {
+                assert_eq!(error.kind(), ErrorKind::ConnectionRefused, "{error}");
+                return;
+            }
+        }
         assert!(
             start.elapsed() < TIMEOUT,
             "{addr} still accepts connections"
@@ -117,7 +139,10 @@ fn a_socket_opened_while_running_accepts_until_it_is_closed() {
     assert!(!closed(&mut kept), "the accepted connection was closed");
 
     let _other = TcpStream::connect(runtime.local_addrs()[0]).unwrap();
-    assert!(matches!(next(&seen), Seen::Accepted { listener: 0, .. }));
+    assert_eq!(next_accepted_skipping(&seen, &[number]), 0);
+    // The socket opened while running is not among the addresses of the Builder's sockets.
+    assert_eq!(runtime.local_addrs().len(), 1);
+    assert_ne!(runtime.local_addrs()[0], addr);
 
     runtime.stop();
     runtime.join().unwrap();
@@ -139,13 +164,13 @@ fn numbers_are_not_used_again_and_an_unknown_number_does_nothing() {
     let (second, second_addr) = handle.listen(local(), Balance::RoundRobin).unwrap();
     assert_eq!((first, second), (1, 2));
     let _client = TcpStream::connect(second_addr).unwrap();
-    assert!(matches!(next(&seen), Seen::Accepted { listener: 2, .. }));
+    assert_eq!(next_accepted_skipping(&seen, &[first]), 2);
 
     // The socket given to the Builder closes the same way.
     handle.close_listener(0);
     wait_refused(runtime.local_addrs()[0]);
     let _client = TcpStream::connect(second_addr).unwrap();
-    assert!(matches!(next(&seen), Seen::Accepted { listener: 2, .. }));
+    assert_eq!(next_accepted_skipping(&seen, &[first, 0]), 2);
 
     runtime.stop();
     runtime.join().unwrap();
@@ -166,6 +191,31 @@ fn stop_listening_closes_opened_sockets_and_refuses_new_ones() {
     wait_refused(addr);
     let error = handle.listen(local(), Balance::RoundRobin).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Other, "{error}");
+
+    runtime.stop();
+    runtime.join().unwrap();
+}
+
+/// Catches `listen` that still opens a socket after `stop` on a runtime that never stopped listening first.
+#[test]
+fn listen_after_stop_fails() {
+    let (runtime, _seen) = start(Builder::new().threads(1), 0);
+    let handle = runtime.handle().clone();
+    runtime.stop();
+    let error = handle.listen(local(), Balance::RoundRobin).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Other, "{error}");
+    runtime.join().unwrap();
+}
+
+/// Catches `close_listener` called from inside a handler that does not close the socket.
+#[test]
+fn a_handler_closes_a_socket() {
+    let (runtime, _seen) = start(Builder::new().threads(2).listen(local()), 0);
+    let addr = runtime.local_addrs()[0];
+
+    let work = Work(Box::new(|cx| cx.handle().close_listener(0)));
+    assert!(runtime.handle().send(1, work).is_ok());
+    wait_refused(addr);
 
     runtime.stop();
     runtime.join().unwrap();

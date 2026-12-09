@@ -67,7 +67,7 @@ flowchart LR
 
 ### Process layout
 
-A process has N threads, and each thread has its own event loop and handler. Listening socket k (a socket that accepts new connections, numbered in the order of the `Builder::listen` and `Builder::listen_with` calls) is owned by thread k % N, so a single listening socket is owned by thread 0. By default the nth connection goes to thread n % N; with `Balance::FewestSources` it goes to the thread with the fewest sockets, and with `Balance::Handler` to the thread the handler picks. Each listening socket can have its own balance (see "Connection placement" below).
+A process has N threads, and each thread has its own event loop and handler. Listening socket k (a socket that accepts new connections, numbered in the order of the `Builder::listen` and `Builder::listen_with` calls; sockets opened later with `Handle::listen` continue the numbering) is owned by thread k % N, so a single listening socket is owned by thread 0. By default the nth connection goes to thread n % N; with `Balance::FewestSources` it goes to the thread with the fewest sockets, and with `Balance::Handler` to the thread the handler picks. Each listening socket can have its own balance (see "Connection placement" below).
 
 ```mermaid
 flowchart TB
@@ -101,8 +101,8 @@ flowchart TB
   HN ==> UP
 ```
 
-- Threads share almost no state. Poll, sockets, buffers, timers, and connection state all belong to one thread. So handlers and their state need not be `Send`, and there is nothing to lock. Besides the message queues, the threads share only the run state (running, not listening, stopped), the counter that numbers connections placed in turn, and, when a listening socket uses `Balance::FewestSources`, one atomic per thread that counts its sockets.
-- The only path between threads is a message queue. It is used only when the thread that owns a listening socket hands an accepted connection to another thread, and when a handler sends a message (a detached socket included) to another thread. The sender pushes onto the message queue and wakes the receiving thread, unless a wake is already on its way to it: a burst of messages or handed-over connections costs one wake (a system call), not one each.
+- Threads share almost no state. Poll, sockets, buffers, timers, and connection state all belong to one thread. So handlers and their state need not be `Send`, and there is nothing to lock. Besides the message queues, the threads share only the run state (running, not listening, stopped), the counter that numbers connections placed in turn, the counter that numbers listening sockets, and, when a listening socket uses `Balance::FewestSources`, one atomic per thread that counts its sockets.
+- The only path between threads is a message queue. It is used only when the thread that owns a listening socket hands an accepted connection to another thread, when a handler sends a message (a detached socket included) to another thread, and when `Handle::listen` or `Handle::close_listener` sends a listening socket or a close request to the thread that owns it. The sender pushes onto the message queue and wakes the receiving thread, unless a wake is already on its way to it: a burst of messages or handed-over connections costs one wake (a system call), not one each.
 - A thread with nothing to do sleeps. It waits in Poll until the next event or the nearest timer deadline, and does not wake periodically. The one exception is returning buffer memory: while more than 4 MiB of buffers have memory attached, the thread wakes once every 10 seconds to look for unused memory, and every 10 ms while it has some to return.
 
 ### Module layout
