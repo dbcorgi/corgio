@@ -129,6 +129,17 @@ pub(crate) fn wake_log() -> String {
     })
 }
 
+/// How many of the returns from Poll in [`POLL_LOG`] were from a wait until a deadline (a timeout above zero).
+#[cfg(test)]
+pub(crate) fn deadline_wakes() -> usize {
+    POLL_LOG.with(|log| {
+        log.borrow()
+            .iter()
+            .filter(|wake| wake.timeout.is_some_and(|timeout| !timeout.is_zero()))
+            .count()
+    })
+}
+
 // The token of a listening socket. Its slot part is u32::MAX, so it does not overlap socket numbers (`Sock`), and
 // its generation part is the listening socket's number, which is below u32::MAX (`Handle::listen` gives no
 // larger one), so it does not overlap the waker (`usize::MAX`) either.
