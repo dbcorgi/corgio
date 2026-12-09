@@ -1,5 +1,11 @@
 # corgio
 
+[![crates.io](https://img.shields.io/crates/v/corgio.svg)](https://crates.io/crates/corgio)
+[![docs.rs](https://img.shields.io/docsrs/corgio)](https://docs.rs/corgio)
+[![CI](https://github.com/dbcorgi/corgio/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/dbcorgi/corgio/actions/workflows/ci.yml)
+[![MSRV](https://img.shields.io/crates/msrv/corgio)](https://crates.io/crates/corgio)
+[![license](https://img.shields.io/crates/l/corgio.svg)](LICENSE)
+
 **One thread per core, one event loop per thread.**
 
 corgio is a Rust network runtime library built on [mio](https://github.com/tokio-rs/mio). Everything that happens on a connection is handled by one thread from start to finish. It uses the completion model and has no `async`/`await`: the handler puts requests (receive, send, close, and so on) into its `Context`, the runtime carries them out on the socket it owns, and calls the handler with each result. It is built for servers with many connections and little work per connection, such as proxies and gateways.
@@ -23,7 +29,7 @@ The runtime never moves a connection off the thread it was handed to. Between th
 | **Contents** | A single crate, `corgio`, with connection accept and thread placement, runtime-owned buffers, timers, messages between threads, file requests that do not block the loop, and CPU pinning with automatic NUMA placement. TLS (`corgio::tls`) is an optional feature (see "Features" below) |
 | **Dependencies** | mio, plus `libc` (Linux, macOS) and `windows-sys` (Windows) called directly for CPU pinning and, on Linux and macOS, buffer memory (both the same versions mio uses). The TLS features add [rustls](https://github.com/rustls/rustls) (`rustls`, `aws-lc-rs`, `ring`) or the [openssl](https://github.com/rust-openssl/rust-openssl) crate (`openssl`, `openssl-vendored`) |
 | **Safety** | `unsafe` appears only in the two OS-call modules for CPU pinning and reading the CPU layout (`affinity`, `topology`), and in the Linux and macOS buffer memory (`mem`: mmap, `madvise`). `corgio::tls` uses `#![forbid(unsafe_code)]` |
-| **Status** | 0.2.1, on [crates.io](https://crates.io/crates/corgio). The public API may change |
+| **Status** | The public API may change |
 
 ## Design
 
