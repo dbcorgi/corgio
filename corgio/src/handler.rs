@@ -38,6 +38,11 @@ pub enum Completion {
     /// back for reuse. On success the count is the whole length. `Err` comes after part may have been written;
     /// what follows the written part in the file is then unknown.
     Written(io::Result<usize>, Vec<u8>),
+    /// The result of [`Context::read_file`]: the bytes read, and the buffer given to the request, handed back. The
+    /// bytes read are at the front of the buffer; they are fewer than the buffer's length only when the file ended
+    /// first, and 0 when `offset` is at or past the end. The rest of the buffer is left as it was given. With an
+    /// error the buffer comes back too; what it holds is then unknown.
+    Read(io::Result<usize>, Vec<u8>),
     /// The result of [`Context::sync_file`] and [`Context::sync_dir`].
     Synced(io::Result<()>),
     /// The result of the other requests ([`Context::connect`], [`Context::cancel_recv`],
@@ -52,8 +57,8 @@ pub enum Completion {
 /// # Delivery guarantees
 ///
 /// - Every request gets exactly one final completion: a [`Completion::Recv`] with `more` false, or a
-///   [`Completion::Sent`], [`Completion::Opened`], [`Completion::Written`], [`Completion::Synced`], or
-///   [`Completion::Done`].
+///   [`Completion::Sent`], [`Completion::Opened`], [`Completion::Written`], [`Completion::Read`],
+///   [`Completion::Synced`], or [`Completion::Done`].
 /// - Completions are delivered after the request method returns. The handler is never called again from inside
 ///   a request method.
 /// - One round of the loop delivers at most 256 completions; the rest are delivered in the next round without
@@ -176,8 +181,8 @@ pub trait Handler {
 /// Where the handler makes requests to the runtime. Each handler method receives its thread's context.
 ///
 /// The request methods (`connect`, `recv`, `recv_once`, `cancel_recv`, `send`, `send_vectored`,
-/// `shutdown_write`, `close`, `open_file`, `write_file`, `sync_file`, `sync_dir`, `close_file`) all take a user
-/// token and hand it back to [`Handler::completed`] with that request's completion.
+/// `shutdown_write`, `close`, `open_file`, `write_file`, `read_file`, `sync_file`, `sync_dir`, `close_file`)
+/// all take a user token and hand it back to [`Handler::completed`] with that request's completion.
 ///
 /// # Panics
 ///
@@ -429,8 +434,8 @@ impl<M> Context<'_, M> {
     /// its first file. It is pinned to this thread's CPU when this thread is pinned ([`Context::cpu`]).
     ///
     /// When the runtime stops, the file thread ends after the call it is in and drops its open files. Requests
-    /// not finished by then are dropped (a write among them may be partly written), and no completion arrives
-    /// after the stop.
+    /// not finished by then are dropped (a write among them may be partly written), a request made after the
+    /// stop is not started, and no completion arrives after the stop.
     ///
     /// # Panics
     ///
@@ -443,8 +448,11 @@ impl<M> Context<'_, M> {
     /// Writes `bytes` at `offset` in the file. A short write is continued until every byte is written or an
     /// error comes. The result arrives as [`Completion::Written`], which hands `bytes` back.
     ///
-    /// A file takes one request at a time: write, sync, and close each wait for the completion of the one before.
-    /// So a sync started after a write's completion covers that write.
+    /// The file must be opened with [`FileOptions::write`]; otherwise the request ends with the OS's error, whose
+    /// kind differs between systems. A write that would end past offset `i64::MAX` ends with `InvalidInput`.
+    ///
+    /// A file takes one request at a time: write, read, sync, and close each wait for the completion of the one
+    /// before. So a sync started after a write's completion covers that write.
     ///
     /// # Panics
     ///
@@ -454,9 +462,27 @@ impl<M> Context<'_, M> {
         self.files.write(self.socks, file, offset, bytes, token);
     }
 
+    /// Reads from `offset` in the file into `buffer`, as many bytes as the buffer's length (`buffer.len()`, not its
+    /// capacity). A short read is continued until the buffer is full, the file ends, or an error comes. The result
+    /// arrives as [`Completion::Read`], which hands `buffer` back. An empty buffer ends with `Ok(0)` without
+    /// touching the file.
+    ///
+    /// The file must be opened with [`FileOptions::read`]; otherwise the request ends with the OS's error, whose
+    /// kind differs between systems. A read that would end past offset `i64::MAX` ends with `InvalidInput`. A
+    /// file takes one request at a time, as in [`Context::write_file`].
+    ///
+    /// # Panics
+    ///
+    /// If a request is already pending on the file.
+    pub fn read_file(&mut self, file: FileId, offset: u64, buffer: Vec<u8>, token: u64) {
+        check_token(token);
+        self.files.read(self.socks, file, offset, buffer, token);
+    }
+
     /// Makes the bytes written to the file durable: what the standard library's `File::sync_data` does:
     /// `fdatasync` on Linux, `F_FULLFSYNC` on macOS, `FlushFileBuffers` on Windows. Covers the writes whose
-    /// completion arrived before this call. The result arrives as [`Completion::Synced`].
+    /// completion arrived before this call. The result arrives as [`Completion::Synced`]. On Windows the file
+    /// must be opened with [`FileOptions::write`].
     ///
     /// # Panics
     ///

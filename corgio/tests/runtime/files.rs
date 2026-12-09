@@ -1,6 +1,7 @@
-//! Files: opening (create, create_new, a missing file), writing at offsets, syncing a file and a directory,
-//! closing, dead numbers, one request per file, fairness between files, and stopping with a write pending. On
-//! Linux the file thread is found by its name in `/proc` to check its CPU pinning.
+//! Files: opening (create, create_new, a missing file), writing at offsets, reading at offsets, the offset limit,
+//! syncing a file and a directory, closing, dead numbers, one request per file, fairness between files, stopping
+//! with a write or a read pending, a request made after the stop, and a panic while the file thread is in a call.
+//! On Linux the file thread is found by its name in `/proc` to check its CPU pinning.
 //!
 //! The tests take turns: the Linux test finds the file thread by the name `corgio-0-file`, and another test's
 //! file thread must not be running then. Each test cleans up its temporary directory.
@@ -50,9 +51,10 @@ impl Drop for TempDir {
     }
 }
 
-// The options that create a file and cut it to length 0.
+// The options that create a file for writing and cut it to length 0.
 fn create() -> FileOptions {
     FileOptions {
+        write: true,
         create: true,
         truncate: true,
         ..FileOptions::default()
@@ -66,6 +68,24 @@ fn open(server: &Server, path: &Path, token: u64) -> corgio::FileId {
     match server.next() {
         Seen::Opened(received, Ok(file)) if received == token => file,
         other => panic!("expected Opened for token {token}, got {other:?}"),
+    }
+}
+
+// Opens `path` with `options` and returns the number, checking its token.
+fn open_with(server: &Server, path: &Path, options: FileOptions, token: u64) -> corgio::FileId {
+    let path = path.to_path_buf();
+    server.call(0, move |_, cx| cx.open_file(path, options, token));
+    match server.next() {
+        Seen::Opened(received, Ok(file)) if received == token => file,
+        other => panic!("expected Opened for token {token}, got {other:?}"),
+    }
+}
+
+// The options that open an existing file for reading only.
+fn read_only() -> FileOptions {
+    FileOptions {
+        read: true,
+        ..FileOptions::default()
     }
 }
 
@@ -105,6 +125,187 @@ fn open_write_sync_close_lands_the_bytes_at_their_offsets() {
     assert_eq!(fs::read(&path).unwrap(), b"hello world");
 }
 
+/// Catches a read that ignores the offset, returns another request's token, or does not hand the buffer back.
+#[test]
+fn read_file_returns_the_bytes_at_the_offset() {
+    let _guard = files_test();
+    let dir = TempDir::new("read-offset");
+    let path = dir.path().join("file");
+    fs::write(&path, b"0123456789").unwrap();
+    let server = Server::with(Builder::new().threads(1));
+    let file = open_with(&server, &path, read_only(), 1);
+
+    server.call(0, move |_, cx| cx.read_file(file, 3, vec![0; 4], 2));
+    match server.next() {
+        Seen::Read(2, Ok(4), buffer) => assert_eq!(buffer, b"3456"),
+        other => panic!("expected Read for token 2, got {other:?}"),
+    }
+
+    server.call(0, move |_, cx| cx.read_file(file, 0, vec![0; 10], 3));
+    match server.next() {
+        Seen::Read(3, Ok(10), buffer) => assert_eq!(buffer, b"0123456789"),
+        other => panic!("expected Read for token 3, got {other:?}"),
+    }
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+/// Catches a read at the end of the file that fails, waits forever, or reports more bytes than the file has.
+#[test]
+fn a_read_that_reaches_the_end_of_the_file_reports_the_bytes_it_got() {
+    let _guard = files_test();
+    let dir = TempDir::new("read-end");
+    let path = dir.path().join("file");
+    fs::write(&path, b"abcdef").unwrap();
+    let server = Server::with(Builder::new().threads(1));
+    let file = open_with(&server, &path, read_only(), 1);
+
+    server.call(0, move |_, cx| cx.read_file(file, 4, vec![9; 8], 2));
+    match server.next() {
+        Seen::Read(2, Ok(2), buffer) => {
+            assert_eq!(buffer.len(), 8);
+            assert_eq!(&buffer[..2], b"ef");
+            assert_eq!(&buffer[2..], [9; 6]);
+        }
+        other => panic!("expected Read for token 2, got {other:?}"),
+    }
+
+    server.call(0, move |_, cx| cx.read_file(file, 6, vec![9; 8], 3));
+    match server.next() {
+        Seen::Read(3, Ok(0), buffer) => assert_eq!(buffer, vec![9; 8]),
+        other => panic!("expected Read for token 3, got {other:?}"),
+    }
+
+    server.call(0, move |_, cx| cx.read_file(file, 100, vec![9; 8], 4));
+    match server.next() {
+        Seen::Read(4, Ok(0), _) => {}
+        other => panic!("expected Read for token 4, got {other:?}"),
+    }
+
+    server.call(0, move |_, cx| cx.read_file(file, 0, Vec::new(), 5));
+    match server.next() {
+        Seen::Read(5, Ok(0), buffer) => assert!(buffer.is_empty()),
+        other => panic!("expected Read for token 5, got {other:?}"),
+    }
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+/// Catches a read longer than one turn of the file thread that repeats or skips bytes where its slices meet.
+#[test]
+fn a_large_read_returns_every_byte_in_order() {
+    let _guard = files_test();
+    const SIZE: usize = 1024 * 1024 + 123;
+    let dir = TempDir::new("read-large");
+    let path = dir.path().join("file");
+    let content: Vec<u8> = (0..SIZE).map(|i| (i % 251) as u8).collect();
+    fs::write(&path, &content).unwrap();
+    let server = Server::with(Builder::new().threads(1));
+    let file = open_with(&server, &path, read_only(), 1);
+
+    server.call(0, move |_, cx| cx.read_file(file, 0, vec![0; SIZE], 2));
+    match server.next() {
+        Seen::Read(2, Ok(n), buffer) => {
+            assert_eq!(n, SIZE);
+            assert!(buffer == content, "the bytes differ");
+        }
+        other => panic!("expected Read for token 2, got {other:?}"),
+    }
+
+    server.call(0, move |_, cx| {
+        cx.read_file(file, 70_000, vec![0; 100_000], 3)
+    });
+    match server.next() {
+        Seen::Read(3, Ok(100_000), buffer) => {
+            assert!(buffer == content[70_000..170_000], "the bytes differ");
+        }
+        other => panic!("expected Read for token 3, got {other:?}"),
+    }
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+/// Catches a file opened for both that cannot do one of them, and a read that does not see a completed write.
+#[test]
+fn written_bytes_are_read_back_through_the_same_file() {
+    let _guard = files_test();
+    let dir = TempDir::new("read-back");
+    let path = dir.path().join("file");
+    let server = Server::with(Builder::new().threads(1));
+    let file = open_with(
+        &server,
+        &path,
+        FileOptions {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..FileOptions::default()
+        },
+        1,
+    );
+
+    server.call(0, move |_, cx| {
+        cx.write_file(file, 0, b"hello world".to_vec(), 2)
+    });
+    match server.next() {
+        Seen::Written(2, Ok(11), _) => {}
+        other => panic!("expected Written for token 2, got {other:?}"),
+    }
+
+    server.call(0, move |_, cx| cx.read_file(file, 6, vec![0; 5], 3));
+    match server.next() {
+        Seen::Read(3, Ok(5), buffer) => assert_eq!(buffer, b"world"),
+        other => panic!("expected Read for token 3, got {other:?}"),
+    }
+
+    server.call(0, move |_, cx| cx.close_file(file, 4));
+    assert!(matches!(server.next(), Seen::Done(4, Ok(()))));
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+/// Catches a request on a file not opened for it that panics, hangs, or succeeds instead of ending with an
+/// error and handing its buffer back.
+#[test]
+fn reading_a_write_only_file_and_writing_a_read_only_file_fail() {
+    let _guard = files_test();
+    let dir = TempDir::new("wrong-mode");
+    let path = dir.path().join("file");
+    fs::write(&path, b"data").unwrap();
+    let server = Server::with(Builder::new().threads(1));
+    let a = open_with(
+        &server,
+        &path,
+        FileOptions {
+            write: true,
+            ..FileOptions::default()
+        },
+        1,
+    );
+
+    server.call(0, move |_, cx| cx.read_file(a, 0, vec![7; 4], 2));
+    match server.next() {
+        Seen::Read(2, Err(_), buffer) => assert_eq!(buffer.len(), 4),
+        other => panic!("expected Read(Err) for token 2, got {other:?}"),
+    }
+
+    let b = open_with(&server, &path, read_only(), 3);
+    server.call(0, move |_, cx| cx.write_file(b, 0, b"x".to_vec(), 4));
+    match server.next() {
+        Seen::Written(4, Err(_), bytes) => assert_eq!(bytes, b"x"),
+        other => panic!("expected Written(Err) for token 4, got {other:?}"),
+    }
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"data");
+}
+
 /// Catches a `create_new` that quietly opens an existing file, and a missing file opened without `create` that
 /// gets a number instead of `NotFound`.
 #[test]
@@ -121,6 +322,7 @@ fn create_new_refuses_an_existing_file_and_a_missing_file_without_create_is_not_
         cx.open_file(
             path,
             FileOptions {
+                write: true,
                 create_new: true,
                 ..FileOptions::default()
             },
@@ -134,11 +336,57 @@ fn create_new_refuses_an_existing_file_and_a_missing_file_without_create_is_not_
 
     let path = missing.clone();
     server.call(0, move |_, cx| {
-        cx.open_file(path, FileOptions::default(), 2)
+        cx.open_file(
+            path,
+            FileOptions {
+                write: true,
+                ..FileOptions::default()
+            },
+            2,
+        )
     });
     match server.next() {
         Seen::Opened(2, Err(error)) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
         other => panic!("expected NotFound for token 2, got {other:?}"),
+    }
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+/// Catches options that the documentation calls invalid but that open the file anyway.
+#[test]
+fn open_without_read_or_write_is_invalid_input() {
+    let _guard = files_test();
+    let dir = TempDir::new("options");
+    let path = dir.path().join("file");
+    fs::write(&path, b"x").unwrap();
+    let server = Server::with(Builder::new().threads(1));
+
+    let first = path.clone();
+    server.call(0, move |_, cx| {
+        cx.open_file(first, FileOptions::default(), 1)
+    });
+    match server.next() {
+        Seen::Opened(1, Err(error)) => assert_eq!(error.kind(), io::ErrorKind::InvalidInput),
+        other => panic!("expected InvalidInput for token 1, got {other:?}"),
+    }
+
+    let second = path.clone();
+    server.call(0, move |_, cx| {
+        cx.open_file(
+            second,
+            FileOptions {
+                read: true,
+                create: true,
+                ..FileOptions::default()
+            },
+            2,
+        )
+    });
+    match server.next() {
+        Seen::Opened(2, Err(error)) => assert_eq!(error.kind(), io::ErrorKind::InvalidInput),
+        other => panic!("expected InvalidInput for token 2, got {other:?}"),
     }
 
     server.runtime.stop();
@@ -167,6 +415,15 @@ fn requests_on_a_closed_file_number_end_with_not_found() {
         other => panic!("expected Written(Err(NotFound)) for token 3, got {other:?}"),
     }
 
+    server.call(0, move |_, cx| cx.read_file(file, 0, vec![5; 3], 6));
+    match server.next() {
+        Seen::Read(6, Err(error), buffer) => {
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert_eq!(buffer, vec![5; 3]);
+        }
+        other => panic!("expected Read(Err(NotFound)) for token 6, got {other:?}"),
+    }
+
     server.call(0, move |_, cx| cx.sync_file(file, 4));
     match server.next() {
         Seen::Synced(4, Err(error)) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
@@ -183,10 +440,91 @@ fn requests_on_a_closed_file_number_end_with_not_found() {
     server.runtime.join().unwrap();
 }
 
+/// Catches a write or a read that would end past the largest file offset (`i64::MAX`) and is given to the OS,
+/// loses its buffer, or leaves the file refusing the next request, and a limit that also refuses a request
+/// ending exactly at it.
+#[test]
+fn a_write_or_a_read_past_the_largest_offset_is_invalid_input() {
+    let _guard = files_test();
+    let dir = TempDir::new("offset-limit");
+    let path = dir.path().join("file");
+    let server = Server::with(Builder::new().threads(1));
+    let file = open_with(
+        &server,
+        &path,
+        FileOptions {
+            read: true,
+            write: true,
+            create: true,
+            truncate: true,
+            ..FileOptions::default()
+        },
+        1,
+    );
+    const LIMIT: u64 = i64::MAX as u64;
+
+    // Three bytes from each of these offsets end past the limit; from the last one by a single byte.
+    for (at, offset) in [u64::MAX, u64::MAX - 2, LIMIT + 1, LIMIT, LIMIT - 2]
+        .into_iter()
+        .enumerate()
+    {
+        let token = 10 + 2 * at as u64;
+        server.call(0, move |_, cx| {
+            cx.write_file(file, offset, b"abc".to_vec(), token)
+        });
+        match server.next() {
+            Seen::Written(received, Err(error), bytes) if received == token => {
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput,
+                    "write at {offset}"
+                );
+                assert_eq!(bytes, b"abc");
+            }
+            other => panic!("expected Written(Err(InvalidInput)) at {offset}, got {other:?}"),
+        }
+
+        let token = token + 1;
+        server.call(0, move |_, cx| {
+            cx.read_file(file, offset, vec![5; 3], token)
+        });
+        match server.next() {
+            Seen::Read(received, Err(error), buffer) if received == token => {
+                assert_eq!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput,
+                    "read at {offset}"
+                );
+                assert_eq!(buffer, vec![5; 3]);
+            }
+            other => panic!("expected Read(Err(InvalidInput)) at {offset}, got {other:?}"),
+        }
+    }
+
+    // A request that ends exactly at the limit is not refused. It is empty, so it ends without a call to the OS.
+    server.call(0, move |_, cx| cx.read_file(file, LIMIT, Vec::new(), 2));
+    assert!(matches!(server.next(), Seen::Read(2, Ok(0), _)));
+    server.call(0, move |_, cx| cx.write_file(file, LIMIT, Vec::new(), 3));
+    assert!(matches!(server.next(), Seen::Written(3, Ok(0), _)));
+
+    // The refused requests left no request pending: the file takes a write and a read.
+    server.call(0, move |_, cx| cx.write_file(file, 0, b"ok".to_vec(), 4));
+    assert!(matches!(server.next(), Seen::Written(4, Ok(2), _)));
+    server.call(0, move |_, cx| cx.read_file(file, 0, vec![0; 2], 5));
+    match server.next() {
+        Seen::Read(5, Ok(2), buffer) => assert_eq!(buffer, b"ok"),
+        other => panic!("expected Read for token 5, got {other:?}"),
+    }
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
 // What `Twice` asks of its file while the file's write is pending.
 #[derive(Clone, Copy, Debug)]
 enum Second {
     Write,
+    Read,
     Sync,
     Close,
 }
@@ -204,6 +542,7 @@ impl Handler for Twice {
             cx.write_file(file, 0, vec![1], 1);
             match self.0 {
                 Second::Write => cx.write_file(file, 0, vec![2], 2),
+                Second::Read => cx.read_file(file, 0, vec![0; 1], 2),
                 Second::Sync => cx.sync_file(file, 2),
                 Second::Close => cx.close_file(file, 2),
             }
@@ -211,13 +550,14 @@ impl Handler for Twice {
     }
 }
 
-/// Catches a write, a sync, or a close that is accepted while a write is still pending on the file instead of
-/// panicking.
+/// Catches a write, a read, a sync, or a close that is accepted while a write is still pending on the file
+/// instead of panicking.
 #[test]
 fn a_second_request_before_the_first_completion_panics() {
     let _guard = files_test();
     for (second, method) in [
         (Second::Write, "write_file"),
+        (Second::Read, "read_file"),
         (Second::Sync, "sync_file"),
         (Second::Close, "close_file"),
     ] {
@@ -238,6 +578,52 @@ fn a_second_request_before_the_first_completion_panics() {
             "{second:?}: {message}"
         );
     }
+}
+
+// A handler that, as soon as its file's open completes, sends a read and then a write on the file.
+struct ReadThenWrite;
+
+impl Handler for ReadThenWrite {
+    type Message = ();
+
+    fn accepted(&mut self, _cx: &mut Context<'_, ()>, _listener: usize, _sock: Sock) {}
+
+    fn completed(&mut self, cx: &mut Context<'_, ()>, _token: u64, completion: Completion) {
+        if let Completion::Opened(Ok(file)) = completion {
+            cx.read_file(file, 0, vec![0; 1], 1);
+            cx.write_file(file, 0, vec![2], 2);
+        }
+    }
+}
+
+/// Catches a read that does not mark its file as having a request pending, so that a second request is accepted
+/// while the read is still pending instead of panicking.
+#[test]
+fn a_request_while_a_read_is_pending_panics() {
+    let _guard = files_test();
+    let dir = TempDir::new("pending-read");
+    let path = dir.path().join("file");
+    let runtime = Builder::new()
+        .threads(1)
+        .start(move |cx| {
+            cx.open_file(
+                path.clone(),
+                FileOptions {
+                    read: true,
+                    write: true,
+                    create: true,
+                    ..FileOptions::default()
+                },
+                0,
+            );
+            ReadThenWrite
+        })
+        .unwrap();
+    let message = runtime_panic(runtime);
+    assert!(
+        message.contains("write_file: a request is already pending on this file"),
+        "{message}"
+    );
 }
 
 // A handler that opens two files, writes to both, and writes to the second again when the completion of the
@@ -340,27 +726,75 @@ fn the_next_request_can_be_made_from_the_completion_of_the_one_before() {
     runtime.join().unwrap();
 }
 
-// The size of the large write of the fairness test: 256 turns of the file thread, so the small write sent right
-// after it arrives long before the large one ends.
+// The size of the large request of the fairness tests: 256 turns of the file thread.
 const LARGE: usize = 16 * 1024 * 1024;
 
+/// A FIFO in a test's directory. Opening it for reading keeps the file thread in that call until something opens
+/// it for writing. `release` does that, and so does the drop when the test fails first: a file thread left in
+/// the open would keep the runtime from ending. Declare it after the runtime, so that it is dropped before it.
+#[cfg(unix)]
+struct Fifo {
+    path: PathBuf,
+    writer: Option<fs::File>,
+}
+
+#[cfg(unix)]
+impl Fifo {
+    fn new(dir: &Path) -> Fifo {
+        use std::os::unix::ffi::OsStrExt;
+        let path = dir.join("fifo");
+        let name = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `name` is a NUL-terminated string that lives through the call.
+        let made = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(made, 0, "mkfifo: {}", io::Error::last_os_error());
+        Fifo { path, writer: None }
+    }
+
+    // Lets the open that waits on the FIFO return. Opening for both reading and writing does not wait for the
+    // other end, so this returns even when nothing waits.
+    fn release(&mut self) {
+        if self.writer.is_none() {
+            self.writer = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&self.path)
+                .ok();
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Fifo {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 /// Catches a file thread that runs a large write to the end before any other file's request, instead of giving
-/// each file a turn.
+/// each file a turn. The file thread is held in the open of a FIFO until both requests are queued, so the order
+/// does not depend on how the threads are scheduled.
+#[cfg(unix)]
 #[test]
 fn a_small_write_to_another_file_finishes_before_a_large_write() {
     let _guard = files_test();
     let dir = TempDir::new("fairness");
     let server = Server::with(Builder::new().threads(1));
+    let mut fifo = Fifo::new(dir.path());
     let a = open(&server, &dir.path().join("a"), 1);
     let b = open(&server, &dir.path().join("b"), 2);
 
+    let held = fifo.path.clone();
     server.call(0, move |_, cx| {
+        cx.open_file(held, read_only(), 5);
         cx.write_file(a, 0, vec![7; LARGE], 3);
         cx.write_file(b, 0, vec![9], 4);
     });
+    fifo.release();
 
+    assert!(matches!(server.next(), Seen::Opened(5, Ok(_))));
     match server.next() {
         Seen::Written(4, Ok(1), bytes) => assert_eq!(bytes, vec![9]),
+        Seen::Written(3, ..) => panic!("the large write ended before the small write"),
         other => panic!("expected the small write first, got {other:?}"),
     }
     match server.next() {
@@ -369,6 +803,46 @@ fn a_small_write_to_another_file_finishes_before_a_large_write() {
             assert_eq!(bytes.len(), n);
         }
         other => panic!("expected the large write next, got {other:?}"),
+    }
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+/// Catches a file thread that runs a large read to the end before any other file's request. The file thread is
+/// held in the open of a FIFO until both requests are queued, as in the test above.
+#[cfg(unix)]
+#[test]
+fn a_small_write_to_another_file_finishes_before_a_large_read() {
+    let _guard = files_test();
+    let dir = TempDir::new("fairness-read");
+    let server = Server::with(Builder::new().threads(1));
+    let mut fifo = Fifo::new(dir.path());
+    let a_path = dir.path().join("a");
+    fs::write(&a_path, vec![7; LARGE]).unwrap();
+    let a = open_with(&server, &a_path, read_only(), 1);
+    let b = open(&server, &dir.path().join("b"), 2);
+
+    let held = fifo.path.clone();
+    server.call(0, move |_, cx| {
+        cx.open_file(held, read_only(), 5);
+        cx.read_file(a, 0, vec![0; LARGE], 3);
+        cx.write_file(b, 0, vec![9], 4);
+    });
+    fifo.release();
+
+    assert!(matches!(server.next(), Seen::Opened(5, Ok(_))));
+    match server.next() {
+        Seen::Written(4, Ok(1), _) => {}
+        Seen::Read(3, ..) => panic!("the large read ended before the small write"),
+        other => panic!("expected the small write first, got {other:?}"),
+    }
+    match server.next() {
+        Seen::Read(3, Ok(n), buffer) => {
+            assert_eq!(n, LARGE);
+            assert!(buffer.iter().all(|&byte| byte == 7));
+        }
+        other => panic!("expected the large read next, got {other:?}"),
     }
 
     server.runtime.stop();
@@ -410,6 +884,137 @@ fn stopping_with_a_write_pending_joins() {
     join.recv_timeout(TIMEOUT)
         .expect("join did not return: the file thread did not end")
         .unwrap();
+}
+
+/// Catches a runtime that waits forever at stop because the file thread does not end while a read is pending.
+#[test]
+fn stopping_with_a_read_pending_joins() {
+    let _guard = files_test();
+    let dir = TempDir::new("stop-read");
+    let path = dir.path().join("big");
+    fs::write(&path, vec![3; LARGE]).unwrap();
+    let server = Server::with(Builder::new().threads(1));
+    let file = open_with(&server, &path, read_only(), 1);
+
+    server.call(0, move |_, cx| cx.read_file(file, 0, vec![0; LARGE], 2));
+    server.runtime.stop();
+    let (joined, join) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = joined.send(server.runtime.join());
+    });
+    join.recv_timeout(TIMEOUT)
+        .expect("join did not return: the file thread did not end")
+        .unwrap();
+}
+
+// A handler that opens the file at the path it is sent, panics when it is sent no path, and reports its thread's
+// number when it is dropped, which is when its thread's loop has ended.
+#[cfg(unix)]
+struct Bystander {
+    thread: usize,
+    ended: mpsc::Sender<usize>,
+}
+
+#[cfg(unix)]
+impl Handler for Bystander {
+    type Message = Option<PathBuf>;
+
+    fn accepted(&mut self, _cx: &mut Context<'_, Option<PathBuf>>, _listener: usize, _sock: Sock) {}
+
+    fn completed(
+        &mut self,
+        _cx: &mut Context<'_, Option<PathBuf>>,
+        _token: u64,
+        _completion: Completion,
+    ) {
+    }
+
+    fn message(&mut self, cx: &mut Context<'_, Option<PathBuf>>, path: Option<PathBuf>) {
+        match path {
+            Some(path) => cx.open_file(path, read_only(), 0),
+            None => panic!("the handler of thread {} panics", self.thread),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Bystander {
+    fn drop(&mut self) {
+        let _ = self.ended.send(self.thread);
+    }
+}
+
+/// Catches a thread that ends by a panic and waits for its file thread before it tells the other threads to
+/// stop: they would keep running for as long as the file thread's call lasts. Here that call is the open of a
+/// FIFO, which lasts until the test lets it return.
+#[cfg(unix)]
+#[test]
+fn a_panic_stops_the_other_threads_before_waiting_for_the_file_thread() {
+    let _guard = files_test();
+    let dir = TempDir::new("panic-stop");
+    let (ended, ends) = mpsc::channel();
+    let runtime = Builder::new()
+        .threads(2)
+        .start(move |cx| Bystander {
+            thread: cx.thread(),
+            ended: ended.clone(),
+        })
+        .unwrap();
+    let mut fifo = Fifo::new(dir.path());
+    let handle = runtime.handle().clone();
+
+    assert!(handle.send(0, Some(fifo.path.clone())).is_ok());
+    // Gives the file thread time to enter the open. If it has not, the test passes without having checked
+    // anything; it never fails for that.
+    thread::sleep(std::time::Duration::from_millis(200));
+    assert!(handle.send(0, None).is_ok());
+
+    // The handler of thread 0 is dropped as its panic unwinds. The handler of thread 1 is dropped only when
+    // thread 1 has stopped, and the file thread of thread 0 is still in the open then.
+    loop {
+        match ends.recv_timeout(TIMEOUT) {
+            Ok(1) => break,
+            Ok(_) => {}
+            Err(_) => panic!("thread 1 did not stop while thread 0 waited for its file thread"),
+        }
+    }
+
+    fifo.release();
+    let message = runtime_panic(runtime);
+    assert!(
+        message.contains("the handler of thread 0 panics"),
+        "{message}"
+    );
+}
+
+/// Catches a file thread that starts a request made after the runtime was told to stop: the stop would be
+/// followed by one more call on the file system, and the runtime would wait for it.
+#[test]
+fn a_request_made_after_stop_is_not_carried_out() {
+    let _guard = files_test();
+    let dir = TempDir::new("after-stop");
+    let late = dir.path().join("late");
+    let server = Server::with(Builder::new().threads(1));
+    // The file thread is running and waits for a job, so it takes the next one at once.
+    open(&server, &dir.path().join("first"), 1);
+
+    let path = late.clone();
+    server.call(0, move |_, cx| {
+        cx.handle().stop();
+        cx.open_file(path, create(), 2);
+        // Gives the file thread time to take the job before this thread ends and the job is dropped with it.
+        thread::sleep(std::time::Duration::from_millis(50));
+    });
+    let Server { runtime, seen } = server;
+    runtime.join().unwrap();
+    assert!(
+        !late.exists(),
+        "the file requested after the stop was created"
+    );
+    assert!(
+        seen.try_recv().is_err(),
+        "a completion arrived after the stop"
+    );
 }
 
 #[cfg(target_os = "linux")]

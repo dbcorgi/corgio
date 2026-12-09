@@ -25,6 +25,7 @@ use crate::poll::pool::Pool;
 use crate::poll::socks::Socks;
 use crate::poll::wait::{self, Seat, INBOX_BATCH, WAKER};
 use crate::release;
+use crate::runtime::StopOnExit;
 use crate::timers::{Owner, TimerId, Timers};
 use mio::net::TcpStream;
 use mio::{Events, Token};
@@ -151,6 +152,10 @@ impl<M> Prepared<M> {
         // Declared after Poll and the socket table, so it is dropped before them: the file thread is joined
         // while the waker it uses still has its Poll.
         let mut files = Files::new(handle.clone(), thread, cpu);
+        // Declared after the file table, so it is dropped before it: when this thread ends by a panic or an
+        // error, the other threads are told to stop before this one waits for its file thread, which may be in
+        // a long call.
+        let _stop = StopOnExit(handle.clone());
         let buffers = Buffers {
             pool: Rc::clone(&pool),
         };
