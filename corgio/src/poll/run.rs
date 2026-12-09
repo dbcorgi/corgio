@@ -13,7 +13,7 @@
 //!
 //! When the buffer pool wants the clock to release unused memory (`Pool::release_deadline`), the clock is read
 //! at the same place as when there are timers, and the wait is shortened to that time. Otherwise the clock is
-//! not read.
+//! not read (test builds read it once more at every return from Poll, for the log of those returns).
 
 use crate::buf::{Buffers, Sizes};
 use crate::file::Files;
@@ -42,8 +42,8 @@ pub(crate) const COMPLETION_BATCH: usize = 256;
 thread_local! {
     /// How many times this thread's completion poll loop returned from Poll. Tests check that it does not spin.
     pub(crate) static POLL_WAKEUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// The last returns from Poll on this thread, oldest first ([`Wake`]). A test that counts wakeups prints
-    /// them when it fails, to say why the thread woke.
+    /// The last returns from Poll on this thread, oldest first ([`Wake`]). The checks that an idle thread does
+    /// not wake print them when they fail, to say why the thread woke.
     pub(crate) static POLL_LOG: std::cell::RefCell<std::collections::VecDeque<Wake>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
     /// For each read on this thread, (buffers taken out to fill, bytes read, or 0 if blocked or an error). Tests
@@ -661,21 +661,25 @@ mod tests {
         call(runtime, 0, |_probe, _cx| POLL_WAKEUPS.get())
     }
 
-    // Sleeps `time` and returns how many times the thread woke meanwhile.
+    // How many times the thread woke between two queries `time` and 50 ms apart (`wakeups` sleeps 50 ms before
+    // it asks). The wakeup of the second query is counted.
     fn idle_wakeups(runtime: &Runtime<Job>, time: Duration) -> usize {
         let before = wakeups(runtime);
         thread::sleep(time);
         wakeups(runtime) - before
     }
 
-    // As `idle_wakeups`, for a thread whose buffer pool has its release window open, not counting the wakeups
-    // of the pool's clock: with more than `keep_min` buffers holding memory, the pool makes the thread read the
-    // clock every `KEEP_WINDOW` (200 ms in test builds). A slow machine stretches the sleeps, so the number of
-    // those wakeups follows the time that really passed. Not for a thread whose window is off: there a wakeup
-    // by the clock is the defect to catch.
+    // As `idle_wakeups`, for a thread whose buffer pool has its release window open, less the most wakeups the
+    // pool's clock can cause in the time that passed: with more than `keep_min` buffers holding memory, the pool
+    // makes the thread read the clock every `KEEP_WINDOW` (200 ms in test builds), so wakeups by it are at least
+    // that far apart. A slow machine stretches the sleeps, so that number follows the time measured around the
+    // two queries. Not for a thread whose window is off: there a wakeup by the clock is the defect to catch.
     fn idle_wakeups_beside_the_pool_clock(runtime: &Runtime<Job>, time: Duration) -> usize {
+        thread::sleep(Duration::from_millis(50));
         let start = std::time::Instant::now();
-        let woke = idle_wakeups(runtime, time);
+        let before = call(runtime, 0, |_probe, _cx| POLL_WAKEUPS.get());
+        thread::sleep(time + Duration::from_millis(50));
+        let woke = call(runtime, 0, |_probe, _cx| POLL_WAKEUPS.get()) - before;
         let ticks =
             (start.elapsed().as_nanos() / crate::release::KEEP_WINDOW.as_nanos()) as usize + 1;
         woke.saturating_sub(ticks)
@@ -776,8 +780,8 @@ mod tests {
                 probe.held.push(buf);
             }
         });
-        // Every buffer is taken out, so more than `keep_min` hold memory and the pool's release window is open:
-        // the wakeups counted below leave out those of its clock.
+        // Every buffer is taken out, so more than `keep_min` hold memory and, where the pool releases memory at
+        // all, its release window is open: the wakeups counted below leave out what its clock can cause.
         // An accepted connection gets a receive armed right away (`Probe::accepted`).
         let mut client = TcpStream::connect(runtime.local_addrs()[0]).unwrap();
         let deadline = std::time::Instant::now() + TIMEOUT;
