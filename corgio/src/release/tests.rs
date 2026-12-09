@@ -118,6 +118,32 @@ fn an_unused_window_releases_down_to_keep_min() {
     .unwrap();
     assert_eq!(released, 300 - keep_min, "released down to keep_min");
     assert_eq!(free.warm_bufs(), keep_min);
+    assert_eq!(
+        free.deadline(),
+        Some(next + super::KEEP_WINDOW),
+        "nothing is left to release, so only the window wants the clock"
+    );
+    free.due(next + super::KEEP_WINDOW, |_bid| {
+        unreachable!("nothing to release")
+    })
+    .unwrap();
+    assert_eq!(free.deadline(), None, "at keep_min the window is off");
+}
+
+/// The defect it catches: the window opens, and the thread reads the clock, although no more than `keep_min`
+/// buffers hold memory.
+#[test]
+fn the_window_opens_only_past_keep_min() {
+    use super::FreeBufs;
+    use crate::buf::Sizes;
+    let sizes = Sizes::new(16 << 10, 64 << 10, 64 << 20).unwrap();
+    let mut free = FreeBufs::new(sizes, true);
+    for _ in 0..free.keep_min_bufs() {
+        free.pop().expect("a free buffer");
+    }
+    assert_eq!(free.deadline(), None, "keep_min buffers open no window");
+    free.pop().expect("a free buffer");
+    assert!(free.deadline().is_some(), "one more opens the window");
 }
 
 type Work = dyn for<'a> FnOnce(&mut Probe, &mut Context<'a, Job>) + Send;
@@ -413,6 +439,20 @@ fn no_excess_means_no_release_wakeups() {
         "woke {woke} times: {}",
         call(&runtime, |_probe, _cx| crate::poll::run::wake_log())
     );
+    // The pool wants no clock, and none of the last 16 waits in Poll had a deadline: the thread has no timers
+    // either.
+    let (deadline, timed, log) = call(&runtime, |_probe, cx| {
+        (
+            cx.buffers.pool.release_deadline(),
+            crate::poll::run::deadline_wakes(),
+            crate::poll::run::wake_log(),
+        )
+    });
+    assert_eq!(
+        deadline, None,
+        "the pool wants the clock with nothing to release"
+    );
+    assert_eq!(timed, 0, "Poll waited until a deadline: {log}");
     runtime.stop();
     runtime.join().unwrap();
 }
