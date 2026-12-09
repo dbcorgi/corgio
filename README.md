@@ -182,6 +182,7 @@ flowchart TB
 | `handler` | The `Handler` trait users implement, the `Context` lent to each call, and `Completion` |
 | `engine` | The contract between `Context` and the code that drives the sockets: the requests a handler makes (`Engine`) and the buffer store they use (`BufferStore`) |
 | `handle` | Used inside and outside the runtime threads to send messages to threads or stop the runtime |
+| `file` | Each thread's file table and its file thread, which makes the blocking file calls (see "Files" below) |
 | `timers` | Per-thread timers: set, cancel, and move deadlines |
 | `loop_stats` | Per-thread loop statistics (`LoopStats`): rounds, time asleep in Poll, and the longest round, from the clock reads the loop already makes |
 | `buf` | The runtime-owned buffers (`Buf`, by default 8192 of 16 KiB per thread), the buffer settings, and the buffer state |
@@ -489,12 +490,12 @@ To stop without cutting connections:
 
 File requests work like socket requests: the handler puts one into `Context`, and its completion arrives in `Handler::completed` on the same thread. `Context::open_file` opens or creates a file with `FileOptions` (`read`, `write`, `create`, `create_new`, `truncate`, and the Unix mode) and gives its number, a `FileId`. `Context::write_file` writes bytes at an offset, `Context::read_file` reads bytes from an offset, `Context::sync_file` makes the writes durable, `Context::sync_dir` makes a directory's entries durable, and `Context::close_file` closes the file.
 
-- `FileOptions` must set `read`, `write`, or both; a file is read only if it was opened with `read` and written only if opened with `write`. A request the file was not opened for ends with the OS's error and hands its buffer back. `create`, `create_new`, and `truncate` need `write`, and on Windows so does `sync_file`.
+- `FileOptions` must set `read`, `write`, or both; a file is read only if it was opened with `read` and written only if opened with `write`. A request the file was not opened for ends with the OS's error and hands its buffer back; an empty write or read ends with `Ok(0)` without touching the file. `create`, `create_new`, and `truncate` need `write`, and on Windows so does `sync_file`.
 - One file takes one request at a time: a write, a read, a sync, and a close each wait for the completion of the one before. So a sync started after a write's completion covers that write. A request made before the previous one's completion is delivered panics; a request on a closed `FileId` ends with `NotFound` and does not panic.
 - A write ends with one `Written(Ok(n), bytes)` when every byte is written (or with an error, and then with `bytes` handed back), so the `Vec` can be reused. A read fills the buffer it is given up to the buffer's length and ends with one `Read(Ok(n), buffer)`; `n` is less than the length only when the file ended first, and 0 at the end of the file. `open_file` ends with `Opened(io::Result<FileId>)`, `sync_file` and `sync_dir` with `Synced`, and `close_file` with `Done`.
-- The requests of a thread are carried out by a file thread that the thread starts at its first file request. It is pinned to the thread's CPU when the thread is pinned. It writes or reads at most 64 KiB of a request per turn and then lets the other files' requests run, so a large write or read on one file does not hold up a small request on another.
+- The requests of a thread are carried out by a file thread that the thread starts at its first `open_file` or `sync_dir`. It is pinned to the thread's CPU when the thread is pinned. It writes or reads at most 64 KiB of a request per turn and then lets the other files' requests run, so a large write or read on one file does not hold up a small request on another.
 - A write or a read that would end past offset `i64::MAX` ends with `InvalidInput`.
-- When the runtime stops, the file thread ends after the call it is in and drops its open files. Requests not finished by then are dropped (a write among them may be partly written), a request made after the stop is not started, and no completion arrives after the stop.
+- When the runtime stops, the file thread ends after the call it is in and drops its open files. Requests not finished by then are dropped (a write among them may be partly written), and a request made after the stop is not started. A thread delivers no completion once it has seen the stop. The cycle in which a handler makes the stop still finishes and may deliver completions.
 
 ```rust
 use corgio::{Builder, Completion, Context, FileId, FileOptions, Handler, Sock};
