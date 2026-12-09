@@ -67,10 +67,10 @@ pub trait Handler {
     /// The type of message sent to this thread with [`Handle::send`](crate::Handle::send).
     type Message: Send + 'static;
 
-    /// This thread took connection `sock`, accepted on listening socket number `listener` (the order in which
+    /// This thread took connection `sock`, accepted on listening socket number `listener` (its place among the
     /// [`Builder::listen`](crate::Builder::listen) and [`Builder::listen_with`](crate::Builder::listen_with)
-    /// were called, from 0). `TCP_NODELAY` is on. Closing it is the handler's job ([`Context::close`]). Get the
-    /// peer address with [`Context::peer_addr`].
+    /// calls, from 0, or the number [`Handle::listen`](crate::Handle::listen) returned). `TCP_NODELAY` is on.
+    /// Closing it is the handler's job ([`Context::close`]). Get the peer address with [`Context::peer_addr`].
     ///
     /// In a round of the loop, connections are delivered here before sockets are read, so a receive armed here
     /// can read in the same round.
@@ -78,8 +78,8 @@ pub trait Handler {
 
     /// Picks the thread that takes a connection accepted on listening socket number `listener`, whose peer
     /// address is `peer`. It is called only for a listening socket whose balance is [`Balance::Handler`]
-    /// ([`Builder::listen_with`], [`Builder::balance`]), once per connection, before
-    /// [`accepted`](Handler::accepted), on the thread that owns the listening socket.
+    /// ([`Builder::listen_with`], [`Builder::balance`], [`Handle::listen`](crate::Handle::listen)), once per
+    /// connection, before [`accepted`](Handler::accepted), on the thread that owns the listening socket.
     ///
     /// - `Some(thread)`: thread `thread` takes the connection. `Some(cx.thread())` keeps it on this thread
     ///   without a message between threads.
@@ -111,7 +111,7 @@ pub trait Handler {
         None
     }
 
-    /// A connection could not be accepted on listening socket number `listener`. It is called in two cases.
+    /// A connection could not be accepted on listening socket number `listener`. It is called in three cases.
     ///
     /// - An accept on the listening socket failed. It is called on the thread that owns the listening socket. The
     ///   runtime does not stop listening; it pauses accepting on that listening socket briefly (0.5 seconds) and
@@ -123,6 +123,9 @@ pub trait Handler {
     /// - An accepted connection could not be put into this thread's socket table (`TCP_NODELAY` or registration
     ///   failed). It is called on the thread that took the connection, and only that connection is dropped.
     ///   Accepting does not pause.
+    /// - A listening socket opened with [`Handle::listen`](crate::Handle::listen) could not be registered with
+    ///   the Poll of the thread that owns it. It is called on that thread once, and the listening socket is
+    ///   closed.
     ///
     /// It is not called for accept errors that affect only the one connection being accepted (such as a
     /// connection the peer dropped before it was accepted). The runtime skips that connection and accepts the

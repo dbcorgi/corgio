@@ -106,8 +106,8 @@ pub enum Balance {
     /// removing a socket. The goal is not to pick the thread with the fewest exactly, but to keep the socket
     /// count roughly even across threads.
     ///
-    /// Counting is on when any listening socket uses this balance. Then connections the other listening sockets
-    /// place are counted too.
+    /// Counting is on when any listening socket given to the [`Builder`] uses this balance. Then connections
+    /// the other listening sockets place are counted too.
     ///
     /// The cost of counting is one atomic operation each time a connection is placed, a socket is connected or
     /// attached, and a socket is closed or detached, and reading as many atomic values as there are threads

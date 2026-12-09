@@ -186,7 +186,9 @@ impl<M> Handle<M> {
     /// after [`stop`](Handle::stop), does nothing.
     ///
     /// A thread checks for this request only right after returning from Poll, so each thread closes its listening
-    /// sockets at a different time, and accepts may still happen until then.
+    /// sockets at a different time, and accepts may still happen until then. A socket [`listen`](Handle::listen)
+    /// returned that its owning thread has not yet taken from its message queue is closed when that thread
+    /// takes it; until then the kernel still completes connections to it, and they are closed with it.
     ///
     /// - Connections the runtime already accepted are not touched. That includes a connection one thread
     ///   accepted and is handing to another thread as a message: it is delivered as usual. Messages from
