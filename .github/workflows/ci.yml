@@ -45,11 +45,13 @@ jobs:
       - if: runner.os == 'Linux'
         run: cargo clippy -p corgio --all-targets --locked --features aws-lc-rs,openssl-vendored,logging -- -D warnings
 
+  # ubuntu-24.04-arm runs the tests on Linux aarch64 (epoll on ARM, as on AWS Graviton); macos-latest is aarch64
+  # too, but with kqueue.
   test:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
