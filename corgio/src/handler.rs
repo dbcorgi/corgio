@@ -8,7 +8,7 @@ use crate::loop_stats::{LoopMeter, LoopStats};
 use crate::poll::socks::Socks;
 use crate::sock::{check_token, Sock, SocketRef};
 use crate::timers::{Owner, TimerId, Timers};
-use std::cell::{Ref, RefMut};
+use std::cell::{Cell, Ref, RefMut};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
@@ -24,10 +24,10 @@ pub enum Completion {
     /// the received bytes; return it with [`Context::release`] when done with it. `Ok(None)` means the peer
     /// finished sending (EOF). If the second value (`more`) is false, that receive request has ended.
     Recv(io::Result<Option<Buf>>, bool),
-    /// The result of a send ([`Context::send`], [`Context::send_vectored`]). It is the number of bytes sent,
-    /// counted across the send's buffers in order, which can be less than their used ranges together; the
-    /// handler sends the rest ([`Context::send_vectored`] shows how to find it). Once this completion arrives,
-    /// the send's buffers can be returned or sent again.
+    /// The result of a send ([`Context::send`], [`Context::send_vectored`], [`Context::send_static`]). It is the
+    /// number of bytes sent, counted across the send's buffers in order, which can be less than their used ranges
+    /// together; the handler sends the rest ([`Context::send_vectored`] shows how to find it). Once this
+    /// completion arrives, the send's buffers can be returned or sent again.
     /// `Err` with the OS's lack of buffer memory (`ENOBUFS` on Linux and macOS, `WSAENOBUFS` on Windows) comes
     /// even after part of the send was written: the connection's byte stream is then unknown and the handler
     /// closes it ([`Context::send`]).
@@ -72,8 +72,10 @@ pub trait Handler {
     /// calls, from 0, or the number [`Handle::listen`](crate::Handle::listen) returned). `TCP_NODELAY` is on.
     /// Closing it is the handler's job ([`Context::close`]). Get the peer address with [`Context::peer_addr`].
     ///
-    /// In a round of the loop, connections are delivered here before sockets are read, so a receive armed here
-    /// can read in the same round.
+    /// A receive armed here first reads when the connection's first read event comes: in the next round of the
+    /// loop if the peer's bytes are already there, and the thread does not sleep before that round. No read is
+    /// tried before that event, so a protocol where the server speaks first pays no empty read per connection.
+    /// On Windows the receive can read in the same round.
     fn accepted(&mut self, cx: &mut Context<'_, Self::Message>, listener: usize, sock: Sock);
 
     /// Picks the thread that takes a connection accepted on listening socket number `listener`, whose peer
@@ -183,7 +185,7 @@ pub trait Handler {
 
 /// Where the handler makes requests to the runtime. Each handler method receives its thread's context.
 ///
-/// The request methods (`connect`, `recv`, `recv_once`, `cancel_recv`, `send`, `send_vectored`,
+/// The request methods (`connect`, `recv`, `recv_once`, `cancel_recv`, `send`, `send_vectored`, `send_static`,
 /// `shutdown_write`, `close`, `open_file`, `write_file`, `read_file`, `sync_file`, `sync_dir`, `close_file`)
 /// all take a user token and hand it back to [`Handler::completed`] with that request's completion.
 ///
@@ -224,6 +226,9 @@ pub struct Context<'a, M> {
     pub(crate) cpu: Option<usize>,
     // Whether to count this thread's sockets (a listening socket uses Balance::FewestSources).
     pub(crate) count_sources: bool,
+    // The time this round read from the clock (`Context::now`). A new `Context` is made each round, so it starts
+    // empty each round.
+    pub(crate) now: Cell<Option<Instant>>,
 }
 
 impl<M> Context<'_, M> {
@@ -408,6 +413,21 @@ impl<M> Context<'_, M> {
     pub fn send_vectored(&mut self, sock: Sock, bufs: &[Buf], token: u64) {
         check_token(token);
         self.socks.send_vectored(sock, bufs, token);
+    }
+
+    /// Sends `bytes`, which live for the whole program, without a buffer: a fixed message such as a goodbye or
+    /// an error packet goes out even when no buffer is free.
+    ///
+    /// Otherwise it is [`send`](Context::send): the socket has one send in progress, the number sent arrives as
+    /// [`Completion::Sent`] (it can send less; send `&bytes[n..]` for the rest), it writes on the spot if the
+    /// socket has room and otherwise when room opens up, and for a dead number it is `Sent(Err(NotFound))`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a send is already armed on the socket, or if `bytes` is longer than `u32::MAX` bytes.
+    pub fn send_static(&mut self, sock: Sock, bytes: &'static [u8], token: u64) {
+        check_token(token);
+        self.socks.send_static(sock, bytes, token);
     }
 
     /// Ends sending (`shutdown(Write)`, FIN). The result arrives as [`Completion::Done`].
@@ -708,6 +728,23 @@ impl<M> Context<'_, M> {
     /// [`Builder::buffer_memory`]: crate::Builder::buffer_memory
     pub fn set_timer(&mut self, deadline: Instant, data: usize) -> TimerId {
         self.timers.set(Some(deadline), Owner::Handler(data))
+    }
+
+    /// The time of this round of the loop. The first call in a round reads the clock, unless the loop already read
+    /// it this round to fire timers, and every later call in the same round returns that same time without
+    /// reading the clock again. So it can be earlier than the real time by up to the work the thread has done in
+    /// this round, and it never goes back across rounds. Use it where one reading per round is precise enough,
+    /// such as to time out idle connections; `set_timer(cx.now() + delay, data)` sets a timer from it.
+    /// [`set_timer_after`](Context::set_timer_after) reads the clock itself.
+    pub fn now(&self) -> Instant {
+        match self.now.get() {
+            Some(now) => now,
+            None => {
+                let now = Instant::now();
+                self.now.set(Some(now));
+                now
+            }
+        }
     }
 
     /// Sets a timer that fires `delay` from now. Otherwise it is the same as [`set_timer`](Context::set_timer).

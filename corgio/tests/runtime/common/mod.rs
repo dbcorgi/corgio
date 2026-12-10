@@ -319,7 +319,10 @@ pub fn hold_all(t: &mut Tester, cx: &mut Context<'_, Job>) {
 }
 
 /// Waits until the socket `sock` of thread 0 holds at least `want` unread bytes, or, with `want` 0, until it
-/// holds the peer's end and nothing before it. It looks with `peek`, so nothing is taken out.
+/// holds the peer's end and nothing before it, and until the thread knows it. It looks with `peek`, so nothing is
+/// taken out. The thread learns of the bytes only from Poll, and it can take several messages in one round, so
+/// seeing the bytes is not enough: a receive armed in the same round as the `peek` would read a round later
+/// ([`pass_poll`]).
 pub fn wait_in_socket(server: &Server, sock: Sock, want: usize) {
     let deadline = Instant::now() + TIMEOUT;
     loop {
@@ -333,9 +336,31 @@ pub fn wait_in_socket(server: &Server, sock: Sock, want: usize) {
             }
         });
         if ready {
-            return;
+            return pass_poll(server);
         }
         assert!(Instant::now() < deadline, "the bytes never arrived");
         thread::sleep(Duration::from_millis(1));
     }
+}
+
+/// Waits until thread 0 has been through Poll once more, so that it has taken every socket event that had
+/// happened by now. It asks for a turn and waits for the round of that turn, which starts with Poll. Nothing else
+/// the handler reports may be on its way, and the test must not have turned on [`Tester::after`].
+pub fn pass_poll(server: &Server) {
+    server.call(0, |t, cx| {
+        assert!(
+            !t.after,
+            "pass_poll while the test reports after_completions"
+        );
+        t.after = true;
+        cx.request_turn();
+    });
+    // The round of the message above, then the round of the turn.
+    for _ in 0..2 {
+        match server.next() {
+            Seen::After => {}
+            other => panic!("expected the end of a round, got {other:?}"),
+        }
+    }
+    server.call(0, |t, _cx| t.after = false);
 }

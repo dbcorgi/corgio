@@ -50,6 +50,11 @@ pub(crate) trait Engine {
     /// pending on the socket.
     fn send_vectored(&mut self, sock: Sock, bufs: &[Buf], token: u64);
 
+    /// Sends `bytes`, which need no buffer: `send` of a static slice. The result arrives as `Sent`. For a dead
+    /// number it is `Sent(Err(NotFound))`. Panics if a send is already pending on the socket, or if `bytes` is
+    /// longer than `u32::MAX`.
+    fn send_static(&mut self, sock: Sock, bytes: &'static [u8], token: u64);
+
     /// Shuts down the sending side of the socket. The result arrives as `Done`; for a dead number it is
     /// `Done(Err(NotFound))`. Panics if a send is pending on the socket.
     fn shutdown_write(&mut self, sock: Sock, token: u64);

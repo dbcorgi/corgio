@@ -2,6 +2,7 @@
 
 use crate::slab::Key;
 use std::io;
+use std::num::NonZeroU64;
 #[cfg(unix)]
 use std::os::fd::{AsFd, BorrowedFd};
 #[cfg(windows)]
@@ -21,28 +22,32 @@ pub const MAX_SEND_BUFS: usize = crate::poll::socks::MAX_READ_BUFS;
 /// When the socket leaves its slot through [`Context::close`](crate::Context::close) or
 /// [`Context::detach`](crate::Context::detach), the number dies, and a request made with a dead number ends with
 /// [`NotFound`](io::ErrorKind::NotFound).
+///
+/// `Option<Sock>` is the same size as `Sock`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Sock(u64);
+pub struct Sock(NonZeroU64);
 
 impl Sock {
     /// A number that is dead from the start. Its slot number part is `u32::MAX`, so it matches no slot
     /// (`slab::Slab::insert`).
-    pub(crate) const DEAD: Sock = Sock(u64::MAX);
+    pub(crate) const DEAD: Sock = Sock(NonZeroU64::MAX);
 
+    // A slab number is never 0: generations start at 1.
     pub(crate) fn from_key(key: Key) -> Sock {
-        Sock(key.as_usize() as u64)
+        Sock(NonZeroU64::new(key.as_usize() as u64).expect("a slab number is not 0"))
     }
 
     pub(crate) fn key(self) -> Key {
-        Key::from_usize(self.0 as usize)
+        Key::from_usize(self.0.get() as usize)
     }
 
     pub(crate) fn token(self) -> mio::Token {
-        mio::Token(self.0 as usize)
+        mio::Token(self.0.get() as usize)
     }
 
+    // Only tokens of sockets come here (`Sock::token`), and those are not 0.
     pub(crate) fn from_token(token: mio::Token) -> Sock {
-        Sock(token.0 as u64)
+        Sock(NonZeroU64::new(token.0 as u64).expect("a socket token is not 0"))
     }
 }
 
@@ -184,5 +189,20 @@ mod errno {
             }
             assert!(!is_no_buffers(&io::Error::other("no number")));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Buf, Sock, TimerId};
+    use std::mem::size_of;
+
+    // Defect caught: a number or a buffer that loses its spare value, so that every `Option` of it in a
+    // handler's per-connection state grows.
+    #[test]
+    fn an_option_of_a_number_or_a_buffer_takes_no_more_space() {
+        assert_eq!(size_of::<Option<Sock>>(), size_of::<Sock>());
+        assert_eq!(size_of::<Option<TimerId>>(), size_of::<TimerId>());
+        assert_eq!(size_of::<Option<Buf>>(), size_of::<Buf>());
     }
 }

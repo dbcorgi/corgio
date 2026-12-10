@@ -96,8 +96,12 @@ enum Sending {
 /// # Sending
 ///
 /// When the session has ciphertext to send and nothing is being sent, the stream puts it into a buffer from
-/// [`alloc`](Context::alloc) and sends it. This type keeps the guarantee of one send per socket. After a short
-/// send it sends the rest again from the same buffer. Without a buffer it leaves the send pending and reports
+/// [`alloc`](Context::alloc) and sends it. Ciphertext that did not fit goes into a second buffer, sent with the
+/// first as one send ([`send_vectored`](Context::send_vectored)): a full record is a little larger than a 16 KiB
+/// buffer, and its tail would otherwise go out as a second, small write. The second buffer is taken only while
+/// more than half of the thread's buffers are free, so when buffers get scarce a stream whose peer does not read
+/// holds one buffer for sending, not two. This type keeps the guarantee of one send per socket. After a short
+/// send it sends the rest again from the same buffers. Without a buffer it leaves the send pending and reports
 /// [`Progress::needs_buffers`].
 ///
 /// The ciphertext the session queues for sending has a limit ([`set_buffer_limit`](TlsStream::set_buffer_limit),
@@ -164,6 +168,8 @@ pub struct TlsStream {
     held: Option<Buf>,
     // The buffer being sent.
     out: Option<Buf>,
+    // The second buffer of the send, sent after `out` in the same send. `None` whenever `out` is `None`.
+    tail: Option<Buf>,
     // A receive is armed.
     receiving: bool,
     // A write shutdown is pending.
@@ -392,6 +398,7 @@ impl TlsStream {
             peer_closed: false,
             held: None,
             out: None,
+            tail: None,
             receiving: false,
             shutting: false,
             recv_ended: false,
@@ -484,10 +491,10 @@ impl TlsStream {
 
     /// Passes in the result of a [`Sent`](crate::Completion::Sent) completion that came with the stream token.
     ///
-    /// After a short send, sends the rest again from the same buffer. After a full send, returns the buffer and
+    /// After a short send, sends the rest again from the same buffers. After a full send, returns the buffers and
     /// sends the next ciphertext. If [`close_write`](TlsStream::close_write) was called and nothing remains, puts
     /// in the write shutdown. On a send error (including a cancellation because we closed the socket), returns
-    /// the buffer and records the error to report late.
+    /// the buffers and records the error to report late.
     ///
     /// # Panics
     ///
@@ -498,17 +505,32 @@ impl TlsStream {
             .take()
             .expect("on_sent without a send of this TLS stream");
         match result {
+            // The count runs across `out`, then `tail`.
             Ok(n) => {
-                buf.advance(n);
-                if buf.is_empty() {
-                    cx.release(buf);
-                } else {
-                    cx.send(self.sock, &buf, self.token);
+                let first = n.min(buf.len());
+                buf.advance(first);
+                if !buf.is_empty() {
                     self.out = Some(buf);
+                } else {
+                    cx.release(buf);
+                    if let Some(mut tail) = self.tail.take() {
+                        tail.advance(n - first);
+                        if tail.is_empty() {
+                            cx.release(tail);
+                        } else {
+                            self.out = Some(tail);
+                        }
+                    }
+                }
+                if self.out.is_some() {
+                    self.put(cx);
                 }
             }
             Err(error) => {
                 cx.release(buf);
+                if let Some(tail) = self.tail.take() {
+                    cx.release(tail);
+                }
                 self.send_failed = true;
                 self.send_error.get_or_insert(send_error(error));
             }
@@ -898,14 +920,40 @@ impl TlsStream {
             };
             let written = self.session.write_tls(&mut cx.spare(&mut buf));
             buf.fill(written);
-            cx.send(self.sock, &buf, self.token);
             self.out = Some(buf);
+            // What did not fit, usually the tail of a full record, goes out in the same send.
+            if self.session.wants_write() && plenty(cx) {
+                if let Some(mut tail) = cx.alloc() {
+                    let written = self.session.write_tls(&mut cx.spare(&mut tail));
+                    tail.fill(written);
+                    self.tail = Some(tail);
+                }
+            }
+            self.put(cx);
         } else if self.sending == Sending::Closing && !self.session.holds_unsent() {
             cx.shutdown_write(self.sock, self.token);
             self.sending = Sending::Closed;
             self.shutting = true;
         }
         false
+    }
+
+    // Puts in one send of `out`, and of `tail` after it if there is one.
+    fn put<M>(&mut self, cx: &mut Context<'_, M>) {
+        let out = self.out.take().expect("a buffer to send");
+        match self.tail.take() {
+            None => {
+                cx.send(self.sock, &out, self.token);
+                self.out = Some(out);
+            }
+            Some(tail) => {
+                let bufs = [out, tail];
+                cx.send_vectored(self.sock, &bufs, self.token);
+                let [out, tail] = bufs;
+                self.out = Some(out);
+                self.tail = Some(tail);
+            }
+        }
     }
 
     // Arms a receive if no ciphertext is held, no receive is armed, the session wants to receive more, and the
@@ -931,6 +979,14 @@ fn send_error(error: io::Error) -> io::Error {
     } else {
         error
     }
+}
+
+// Whether a send may take a second buffer: only while more than half of the thread's buffers are free. A stream
+// whose peer does not read holds the buffers of its send, so once buffers get scarce a send takes one, as before
+// the second buffer existed.
+fn plenty<M>(cx: &Context<'_, M>) -> bool {
+    let stats = cx.buffer_stats();
+    stats.in_use * 2 < stats.limit
 }
 
 #[cfg(all(test, feature = "rustls"))]
@@ -1332,6 +1388,145 @@ mod tests {
             peer.join().unwrap();
             runtime.stop();
             runtime.join().unwrap();
+        }
+    }
+
+    // A handler that writes `writes` pieces of 16 KiB of plaintext to the one TLS stream it accepts, each only
+    // once nothing of the stream is being sent, and counts the sends that carried no more than the tail of a
+    // record.
+    struct Lockstep {
+        accept: Accept,
+        tls: Option<TlsStream>,
+        writes: usize,
+        // Sends after the first write of plaintext that wrote fewer than `TAIL` bytes.
+        tails: usize,
+        // Take half of the thread's buffers when the connection is accepted, and keep them.
+        scarce: bool,
+        held: Vec<Buf>,
+    }
+
+    // More than what a full record's ciphertext is longer than a 16 KiB buffer (22 bytes in TLS 1.3, 29 in TLS 1.2
+    // with AES-GCM). The end of the handshake can be a send this small too, so sends are counted only once
+    // plaintext was written.
+    const TAIL: usize = 64;
+
+    type LockstepWork = dyn for<'a> FnOnce(&mut Lockstep, &mut Context<'a, LockstepJob>) + Send;
+
+    struct LockstepJob(Box<LockstepWork>);
+
+    impl Lockstep {
+        fn pump(&mut self, cx: &mut Context<'_, LockstepJob>) {
+            let Some(tls) = self.tls.as_mut() else { return };
+            if tls.is_handshaking() {
+                return;
+            }
+            while self.writes > 0 && tls.flush(cx).is_ok() {
+                assert_eq!(tls.write(cx, &[7; 16 * 1024]).unwrap(), 16 * 1024);
+                self.writes -= 1;
+            }
+        }
+    }
+
+    impl Handler for Lockstep {
+        type Message = LockstepJob;
+
+        fn accepted(&mut self, cx: &mut Context<'_, LockstepJob>, _listener: usize, sock: Sock) {
+            if self.scarce {
+                for _ in 0..cx.buffer_stats().limit / 2 {
+                    self.held.push(cx.alloc().unwrap());
+                }
+            }
+            let mut tls = self.accept.stream(sock).unwrap();
+            assert!(!tls.start(cx).unwrap().needs_buffers);
+            self.tls = Some(tls);
+            self.pump(cx);
+        }
+
+        fn completed(
+            &mut self,
+            cx: &mut Context<'_, LockstepJob>,
+            token: u64,
+            completion: Completion,
+        ) {
+            assert_eq!(token, TOKEN);
+            let tls = self.tls.as_mut().unwrap();
+            let progress = match completion {
+                Completion::Recv(result, _) => tls.on_recv(cx, result).unwrap(),
+                Completion::Sent(result) => {
+                    let tail = matches!(result, Ok(n) if n < TAIL) && self.writes < WRITES;
+                    self.tails += usize::from(tail);
+                    tls.on_sent(cx, result)
+                }
+                Completion::Done(result) => {
+                    tls.on_done(cx, result).unwrap();
+                    return;
+                }
+                other => panic!("unexpected completion: {other:?}"),
+            };
+            assert!(!progress.needs_buffers, "the pool never runs dry here");
+            self.pump(cx);
+        }
+
+        fn message(&mut self, cx: &mut Context<'_, LockstepJob>, job: LockstepJob) {
+            (job.0)(self, cx);
+        }
+    }
+
+    // Sends `WRITES` full records over each engine and version and gives the sends of a tail counted for each.
+    fn tails_of_full_records(scarce: bool) -> Vec<usize> {
+        let mut counts = Vec::new();
+        for (accept, client_config) in versions().into_iter().flat_map(configs) {
+            let runtime = Builder::new()
+                .threads(1)
+                .listen("127.0.0.1:0".parse().unwrap())
+                .start(move |_cx| Lockstep {
+                    accept: accept.clone(),
+                    tls: None,
+                    writes: WRITES,
+                    tails: 0,
+                    scarce,
+                    held: Vec::new(),
+                })
+                .unwrap();
+            let mut stream = client(runtime.local_addrs()[0], client_config);
+            let mut got = vec![0; WRITES * 16 * 1024];
+            std::io::Read::read_exact(&mut stream, &mut got).unwrap();
+            assert!(got.iter().all(|&byte| byte == 7), "the plaintext differs");
+            let (reply, answer) = mpsc::channel();
+            let job = LockstepJob(Box::new(move |lockstep, _cx| {
+                reply.send(lockstep.tails).unwrap()
+            }));
+            assert!(runtime.handle().send(0, job).is_ok());
+            counts.push(answer.recv_timeout(TIMEOUT).unwrap());
+            runtime.stop();
+            runtime.join().unwrap();
+        }
+        counts
+    }
+
+    const WRITES: usize = 32;
+
+    // Defect caught: the tail of a full record (a little larger than one 16 KiB buffer) sent by itself after the
+    // record's first buffer, which doubled the writes and the completions of a stream that writes 16 KiB at a
+    // time and waits for it to go out. A write the socket cut short can leave a rest that small too, by chance,
+    // so a few are allowed; with the defect there is one for each record.
+    #[test]
+    fn a_full_record_goes_out_with_one_send() {
+        for tails in tails_of_full_records(false) {
+            assert!(tails <= 2, "{tails} sends of a tail for {WRITES} records");
+        }
+    }
+
+    // Defect caught: a send taking a second buffer while the thread is short of buffers, so that streams whose
+    // peers do not read hold twice the buffers they held before. With half of the buffers taken, each record
+    // goes out from one buffer at a time: its first 16 KiB, then its tail.
+    #[test]
+    fn a_send_takes_one_buffer_when_buffers_are_scarce() {
+        for tails in tails_of_full_records(true) {
+            assert!(
+                tails >= WRITES - 2,
+                "{tails} sends of a tail for {WRITES} records"
+            );
         }
     }
 }

@@ -10,6 +10,7 @@ use std::cell::{Ref, RefMut};
 use std::fmt;
 use std::io;
 use std::marker::PhantomData;
+use std::num::NonZeroU32;
 use std::rc::Rc;
 
 /// The default size of one buffer ([`Builder::buffer_size`](crate::Builder::buffer_size)).
@@ -104,6 +105,8 @@ impl Default for Sizes {
 /// It cannot be cloned or sent outside its thread (`!Send`, `!Sync`). A buffer number means something only in
 /// that thread's buffer pool.
 ///
+/// `Option<Buf>` is the same size as `Buf`.
+///
 /// [`Completion::Recv`]: crate::Completion::Recv
 /// [`Context::alloc`]: crate::Context::alloc
 /// [`Context::release`]: crate::Context::release
@@ -112,27 +115,28 @@ pub struct Buf {
     pub(crate) bid: u16,
     pub(crate) start: u32,
     pub(crate) end: u32,
-    // The size of one buffer (the thread's `Sizes::buffer`).
-    cap: u32,
+    // The size of one buffer (the thread's `Sizes::buffer`). Never 0, which leaves `Option<Buf>` a spare value.
+    cap: NonZeroU32,
     // Size 0. Makes `Buf` `!Send` and `!Sync`.
     _thread: PhantomData<*const ()>,
 }
 
 impl Buf {
-    /// `[0, end)` of buffer `bid`. `cap` is the end up to which [`fill`](Buf::fill) can fill.
+    /// `[0, end)` of buffer `bid`. `cap` is the end up to which [`fill`](Buf::fill) can fill. It is a buffer size
+    /// ([`Sizes::buffer`]), so it is not 0 and fits in `u32`.
     pub(crate) fn new(bid: u16, end: usize, cap: usize) -> Buf {
         Buf {
             bid,
             start: 0,
             end: end as u32,
-            cap: cap as u32,
+            cap: NonZeroU32::new(cap as u32).expect("a buffer size is not 0"),
             _thread: PhantomData,
         }
     }
 
     /// The end up to which [`fill`](Buf::fill) can fill.
     pub(crate) fn cap(&self) -> usize {
-        self.cap as usize
+        self.cap.get() as usize
     }
 
     /// The number of bytes in the used range.
@@ -155,6 +159,18 @@ impl Buf {
         self.start += n as u32;
     }
 
+    /// Keeps only the first `len` bytes of the used range. The bytes after them are no longer part of it, and the
+    /// space they took counts as empty again ([`Context::spare`](crate::Context::spare)). Use it to send the
+    /// front of a buffer without copying it.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `len` is greater than [`len`](Buf::len).
+    pub fn truncate(&mut self, len: usize) {
+        assert!(len <= self.len(), "truncate past the end of the buffer");
+        self.end = self.start + len as u32;
+    }
+
     /// Adds the first `n` bytes of the empty space at the back of the buffer
     /// ([`Context::spare`](crate::Context::spare)) to the used range. Call it after writing bytes into that space.
     ///
@@ -163,7 +179,7 @@ impl Buf {
     /// Panics if `n` is greater than the empty space.
     pub fn fill(&mut self, n: usize) {
         assert!(
-            n <= (self.cap - self.end) as usize,
+            n <= (self.cap.get() - self.end) as usize,
             "fill past the end of the buffer"
         );
         self.end += n as u32;

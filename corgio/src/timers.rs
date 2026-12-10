@@ -7,9 +7,11 @@
 //!
 //! Like [`Sock`](crate::Sock), a number carries a slot number and a generation. The number of a timer that fired
 //! or was cancelled is dead, and even when the same slot is reused, the generation differs so the old number
-//! does not match. A slot whose generation is at its maximum is not used again.
+//! does not match. A slot whose generation is at its maximum is not used again. Generations start at 1, so no
+//! number is 0 (`TimerId` keeps 0 free for `Option<TimerId>`).
 
 use std::collections::BTreeSet;
+use std::num::NonZeroUsize;
 use std::time::Instant;
 
 // number = generation (upper 32 bits) | slot number (lower 32 bits).
@@ -27,20 +29,32 @@ pub(crate) const TIMER_BATCH: usize = 256;
 ///
 /// When the timer fires or is cancelled, the number is dead. Cancelling or moving with a dead number does
 /// nothing and returns `false`, and cannot touch another timer set after it.
+///
+/// `Option<TimerId>` is the same size as `TimerId`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct TimerId(usize);
+pub struct TimerId(NonZeroUsize);
 
 impl TimerId {
+    // The generation is at least 1, so the number is not 0.
     fn new(slot: usize, generation: u32) -> TimerId {
-        TimerId((generation as usize) << 32 | slot)
+        TimerId::from_raw((generation as usize) << 32 | slot)
+    }
+
+    // A number kept as an integer in `Timers::queue` and `Timers::due`.
+    fn from_raw(raw: usize) -> TimerId {
+        TimerId(NonZeroUsize::new(raw).expect("a timer number is not 0"))
+    }
+
+    fn raw(self) -> usize {
+        self.0.get()
     }
 
     fn slot(self) -> usize {
-        self.0 as u32 as usize
+        self.raw() as u32 as usize
     }
 
     fn generation(self) -> u32 {
-        (self.0 >> 32) as u32
+        (self.raw() >> 32) as u32
     }
 }
 
@@ -73,7 +87,7 @@ struct Slot {
     owner: Owner,
 }
 
-/// The timers of one thread. One slot is given up after 2^32 uses: when its generation would wrap, the slot
+/// The timers of one thread. One slot is given up after 2^32 - 1 uses: when its generation would wrap, the slot
 /// stays empty for good, so an old number never matches a live timer.
 #[derive(Default)]
 pub(crate) struct Timers {
@@ -94,7 +108,7 @@ impl Timers {
         let slot = self.free.pop().unwrap_or_else(|| {
             assert!(self.slots.len() < u32::MAX as usize, "too many timers");
             self.slots.push(Slot {
-                generation: 0,
+                generation: 1,
                 state: State::Vacant,
                 owner,
             });
@@ -104,7 +118,7 @@ impl Timers {
         self.slots[slot].owner = owner;
         self.slots[slot].state = match deadline {
             Some(deadline) => {
-                self.queue.insert((deadline, id.0));
+                self.queue.insert((deadline, id.raw()));
                 State::Queued(deadline)
             }
             None => State::Never,
@@ -132,7 +146,7 @@ impl Timers {
         let state = slot.state;
         self.release(id);
         if let State::Queued(deadline) = state {
-            self.queue.remove(&(deadline, id.0));
+            self.queue.remove(&(deadline, id.raw()));
         }
         true
     }
@@ -146,9 +160,9 @@ impl Timers {
         // A timer already moved to `due` is set again too. `next_due` skips entries whose state is not Due.
         let old = std::mem::replace(&mut slot.state, State::Queued(deadline));
         if let State::Queued(old) = old {
-            self.queue.remove(&(old, id.0));
+            self.queue.remove(&(old, id.raw()));
         }
-        self.queue.insert((deadline, id.0));
+        self.queue.insert((deadline, id.raw()));
         true
     }
 
@@ -172,7 +186,7 @@ impl Timers {
                 break;
             }
             self.queue.pop_first();
-            self.slots[TimerId(raw).slot()].state = State::Due;
+            self.slots[TimerId::from_raw(raw).slot()].state = State::Due;
             self.due.push(raw);
         }
     }
@@ -182,7 +196,7 @@ impl Timers {
     pub(crate) fn next_due(&mut self) -> Option<(TimerId, Owner)> {
         while let Some(&raw) = self.due.get(self.due_at) {
             self.due_at += 1;
-            let id = TimerId(raw);
+            let id = TimerId::from_raw(raw);
             let slot = &self.slots[id.slot()];
             if slot.generation == id.generation() && matches!(slot.state, State::Due) {
                 let owner = slot.owner;

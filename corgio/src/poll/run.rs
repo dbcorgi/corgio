@@ -29,6 +29,7 @@ use crate::runtime::StopOnExit;
 use crate::timers::{Owner, TimerId, Timers};
 use mio::net::TcpStream;
 use mio::{Events, Token};
+use std::cell::Cell;
 use std::io;
 use std::rc::Rc;
 use std::sync::mpsc::Receiver;
@@ -275,6 +276,7 @@ impl<M> Prepared<M> {
             thread,
             cpu,
             count_sources,
+            now: Cell::new(None),
         });
         // Whether the message queue may still hold messages not yet taken out.
         let mut mail_pending = false;
@@ -312,6 +314,7 @@ impl<M> Prepared<M> {
                 thread,
                 cpu,
                 count_sources,
+                now: Cell::new(None),
             };
 
             // Fires due timers in deadline order, at most `TIMER_BATCH` of them (the rest are still due, so the
@@ -319,6 +322,7 @@ impl<M> Prepared<M> {
             // and the pool does not want the clock either, the clock is not read.
             if cx.timers.next_deadline().is_some() || release_at.is_some() {
                 let now = Instant::now();
+                cx.now.set(Some(now));
                 cx.meter.clocked(before, now);
                 if release_at.is_some() {
                     release::report(thread, pool.release_due(now));
@@ -661,6 +665,51 @@ mod tests {
             "no full multi-buffer read in {} reads",
             reads.len()
         );
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+
+    /// Defects caught: a first read on an accepted connection that finds nothing (in protocols where the server
+    /// speaks first, every connection paid for it), and, with that read gone, bytes that came before the
+    /// connection was registered never being read. The thread is kept busy while the first client connects and
+    /// writes, so its bytes are in the socket before the thread accepts and registers it.
+    #[test]
+    #[cfg(not(windows))]
+    fn an_accepted_connection_is_read_only_once_bytes_come() {
+        let (runtime, seen) = start(
+            Builder::new()
+                .threads(1)
+                .listen("127.0.0.1:0".parse().unwrap()),
+        );
+        let addr = runtime.local_addrs()[0];
+        call(&runtime, 0, |_probe, _cx| super::READS.take());
+        let busy = Job(Box::new(|_probe, _cx| {
+            thread::sleep(Duration::from_millis(200))
+        }));
+        assert!(runtime.handle().send(0, busy).is_ok());
+        let mut early = TcpStream::connect(addr).unwrap();
+        early.write_all(b"early").unwrap();
+        assert_eq!(seen.recv_timeout(TIMEOUT).unwrap(), b"early");
+        let mut quiet = TcpStream::connect(addr).unwrap();
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        while call(&runtime, 0, |probe, _cx| probe.socks.len()) < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the second connection was not accepted"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        thread::sleep(Duration::from_millis(50));
+        let reads = call(&runtime, 0, |_probe, _cx| super::READS.take());
+        assert_eq!(
+            reads,
+            [(1, 5)],
+            "reads other than the one that found the early bytes"
+        );
+        quiet.write_all(b"late").unwrap();
+        assert_eq!(seen.recv_timeout(TIMEOUT).unwrap(), b"late");
+        let reads = call(&runtime, 0, |_probe, _cx| super::READS.take());
+        assert_eq!(reads.first(), Some(&(1, 4)));
         runtime.stop();
         runtime.join().unwrap();
     }
