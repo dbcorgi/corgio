@@ -81,12 +81,48 @@ struct Recv {
     once: bool,
 }
 
-/// One buffer of a send and the range of it left to send. The range is the `Buf` range at the time of the
-/// request, and `start` advances with each write.
+/// One part of a send and the range of it left to send. The range is the `Buf` range (or the whole static
+/// slice) at the time of the request, and `start` advances with each write.
 pub(crate) struct Part {
-    bid: u16,
+    bytes: Bytes,
     start: u32,
     end: u32,
+}
+
+/// Where the bytes of a part are: in a buffer of the pool, which is sending until the send's completion is
+/// delivered, or in a static slice ([`Engine::send_static`]).
+#[derive(Clone, Copy)]
+enum Bytes {
+    Buf(u16),
+    Static(&'static [u8]),
+}
+
+impl Part {
+    // The bytes of the part left to send. A buffer is borrowed only while the returned value lives.
+    fn left<'a>(&self, pool: &'a Pool) -> Left<'a> {
+        let (start, end) = (self.start as usize, self.end as usize);
+        match self.bytes {
+            Bytes::Buf(bid) => Left::Buf(Ref::map(pool.whole(bid), |whole| &whole[start..end])),
+            Bytes::Static(bytes) => Left::Static(&bytes[start..end]),
+        }
+    }
+}
+
+/// The bytes of a part left to send, borrowed for one write.
+enum Left<'a> {
+    Buf(Ref<'a, [u8]>),
+    Static(&'static [u8]),
+}
+
+impl std::ops::Deref for Left<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Left::Buf(bytes) => bytes,
+            Left::Static(bytes) => bytes,
+        }
+    }
 }
 
 /// The send of a socket. The entry keeps it between sends. The vector of parts moves into the completion when
@@ -310,7 +346,9 @@ impl Socks {
         let mut finished = self.finished.pop_front()?;
         if let Some((sock, mut parts)) = finished.sent.take() {
             for part in &parts {
-                self.pool.end_send(part.bid);
+                if let Bytes::Buf(bid) = part.bytes {
+                    self.pool.end_send(bid);
+                }
             }
             if let Some(entry) = self.table.get_mut(sock.key()) {
                 parts.clear();
@@ -321,13 +359,19 @@ impl Socks {
         Some(finished)
     }
 
-    // Puts the socket in the table and registers it for read and write edges. If `ready`, reading and writing
-    // count as worth trying from the start.
-    fn insert(&mut self, stream: TcpStream, ready: bool, connect: Option<u64>) -> io::Result<Sock> {
+    // Puts the socket in the table and registers it for read and write edges. `readable` and `writable` tell
+    // whether reading and writing count as worth trying from the start.
+    fn insert(
+        &mut self,
+        stream: TcpStream,
+        readable: bool,
+        writable: bool,
+        connect: Option<u64>,
+    ) -> io::Result<Sock> {
         let key = self.table.insert(Entry {
             stream,
-            readable: ready,
-            writable: ready,
+            readable,
+            writable,
             read_closed: false,
             queued: false,
             waiting: None,
@@ -350,11 +394,13 @@ impl Socks {
         Ok(sock)
     }
 
-    /// Adds an accepted connection and turns on `TCP_NODELAY`. It has never been blocked, so reading and writing
-    /// count as worth trying.
+    /// Adds an accepted connection and turns on `TCP_NODELAY`. Writing counts as worth trying. Reading does not,
+    /// except on Windows: in many protocols the server speaks first, so a first read would only find nothing,
+    /// and registering the socket brings a read event for bytes that came before it (epoll and kqueue report a
+    /// state that already holds). On Windows `mio` emulates the events, and reading counts as worth trying.
     pub(crate) fn adopt(&mut self, stream: TcpStream) -> io::Result<Sock> {
         stream.set_nodelay(true)?;
-        self.insert(stream, true, None)
+        self.insert(stream, cfg!(windows), true, None)
     }
 
     /// Sets the flags from a readiness event on the socket, and advances the waiting requests (connect, send,
@@ -429,29 +475,22 @@ impl Socks {
                     match super::run::WRITE_FAULTS
                         .with(|faults| faults.borrow_mut().pop_front().unwrap())
                     {
-                        Some(n) => {
-                            let storage = self.pool.whole(part.bid);
-                            (&entry.stream).write(&storage[part.start as usize..][..n])
-                        }
+                        Some(n) => (&entry.stream).write(&part.left(&self.pool)[..n]),
                         None => Err(crate::sock::no_buffers()),
                     }
                 }
-                [part] => {
-                    let storage = self.pool.whole(part.bid);
-                    (&entry.stream).write(&storage[part.start as usize..part.end as usize])
-                }
+                [part] => (&entry.stream).write(&part.left(&self.pool)),
                 left => {
                     // Each buffer is borrowed separately. The borrow lives only during the write. Empty parts
                     // are left out.
-                    let mut storage: [Option<Ref<'_, [u8]>>; MAX_SEND_BUFS] =
+                    let mut storage: [Option<Left<'_>>; MAX_SEND_BUFS] =
                         std::array::from_fn(|_| None);
                     let mut slices: [IoSlice<'_>; MAX_SEND_BUFS] =
                         std::array::from_fn(|_| IoSlice::new(&[]));
                     let mut count = 0;
                     let parts = left.iter().filter(|part| part.start < part.end);
                     for ((held, slice), part) in storage.iter_mut().zip(&mut slices).zip(parts) {
-                        let whole = held.insert(self.pool.whole(part.bid));
-                        *slice = IoSlice::new(&whole[part.start as usize..part.end as usize]);
+                        *slice = IoSlice::new(held.insert(part.left(&self.pool)));
                         count += 1;
                     }
                     (&entry.stream).write_vectored(&slices[..count])
@@ -487,19 +526,27 @@ impl Socks {
 
     // Starts a send of `bufs`, in order: each buffer becomes sending and becomes a part of the socket's send.
     fn start_send(&mut self, sock: Sock, bufs: &[Buf], token: u64) {
+        self.start_parts(sock, token, |parts, pool| {
+            for buf in bufs {
+                pool.start_send(buf.bid);
+                parts.push(Part {
+                    bytes: Bytes::Buf(buf.bid),
+                    start: buf.start,
+                    end: buf.end,
+                });
+            }
+        });
+    }
+
+    // Starts a send of the parts `add` puts in the socket's (empty) vector of parts. `add` is not called for a
+    // dead number.
+    fn start_parts(&mut self, sock: Sock, token: u64, add: impl FnOnce(&mut Vec<Part>, &Pool)) {
         let Some(entry) = self.table.get_mut(sock.key()) else {
             return self.push(token, Completion::Sent(Err(not_found())));
         };
         let send = &mut entry.send;
         assert!(!send.pending, "a send is already pending on this socket");
-        for buf in bufs {
-            self.pool.start_send(buf.bid);
-            send.parts.push(Part {
-                bid: buf.bid,
-                start: buf.start,
-                end: buf.end,
-            });
-        }
+        add(&mut send.parts, &self.pool);
         send.token = token;
         send.at = 0;
         send.written = 0;
@@ -687,7 +734,7 @@ impl Engine for Socks {
     /// the refusal looked like a different error.
     fn connect(&mut self, addr: SocketAddr, token: u64) -> (Sock, bool) {
         let started = TcpStream::connect(addr);
-        match started.and_then(|stream| self.insert(stream, false, Some(token))) {
+        match started.and_then(|stream| self.insert(stream, false, false, Some(token))) {
             Ok(sock) => (sock, true),
             Err(error) => {
                 self.push(token, Completion::Done(Err(error)));
@@ -700,7 +747,7 @@ impl Engine for Socks {
         if switch {
             stream.set_nonblocking(true)?;
         }
-        self.insert(TcpStream::from_std(stream), true, None)
+        self.insert(TcpStream::from_std(stream), true, true, None)
     }
 
     fn detach(&mut self, sock: Sock) -> (io::Result<std::net::TcpStream>, bool) {
@@ -779,6 +826,17 @@ impl Engine for Socks {
             bufs.len()
         );
         self.start_send(sock, bufs, token);
+    }
+
+    fn send_static(&mut self, sock: Sock, bytes: &'static [u8], token: u64) {
+        let end = u32::try_from(bytes.len()).expect("send_static takes at most u32::MAX bytes");
+        self.start_parts(sock, token, |parts, _pool| {
+            parts.push(Part {
+                bytes: Bytes::Static(bytes),
+                start: 0,
+                end,
+            });
+        });
     }
 
     fn shutdown_write(&mut self, sock: Sock, token: u64) {
@@ -865,7 +923,7 @@ impl Engine for Socks {
 
 #[cfg(test)]
 mod tests {
-    use super::{Link, Part, Sending, WaitList, Waiter};
+    use super::{Bytes, Link, Part, Sending, WaitList, Waiter};
     use crate::slab::Slab;
     use crate::sock::Sock;
 
@@ -942,7 +1000,7 @@ mod tests {
             parts: lens
                 .iter()
                 .map(|&end| Part {
-                    bid: 0,
+                    bytes: Bytes::Buf(0),
                     start: 0,
                     end,
                 })

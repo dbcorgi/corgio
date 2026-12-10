@@ -356,3 +356,94 @@ fn in_use_counts_every_buffer_that_is_not_free() {
     server.runtime.stop();
     server.runtime.join().unwrap();
 }
+
+// Defect caught: a fixed message that cannot go out while every buffer is taken (a goodbye or an error packet
+// to a connection the thread is dropping because it is out of buffers), or that goes out wrong.
+#[test]
+fn send_static_needs_no_free_buffer() {
+    let server = Server::start(1);
+    let (mut client, sock) = server.accept();
+    server.post(0, move |t, cx| {
+        hold_all(t, cx);
+        assert_eq!(cx.free_buffers(), 0);
+        cx.send_static(sock, b"goodbye", 7);
+    });
+    match server.next() {
+        Seen::Sent(7, Ok(7)) => {}
+        other => panic!("expected Sent(7, Ok(7)), got {other:?}"),
+    }
+    let mut got = [0; 7];
+    client.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"goodbye");
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+// Defect caught: a static send on a dead number that panics or never ends, instead of ending with `NotFound`.
+#[test]
+fn send_static_on_a_dead_number_ends_with_not_found() {
+    let server = Server::start(1);
+    let (_client, sock) = server.accept();
+    server.post(0, move |_t, cx| {
+        cx.close(sock, 1);
+        cx.send_static(sock, b"late", 2);
+    });
+    // Completions arrive in the order the requests were made.
+    expect_done(server.next(), 1).unwrap();
+    match server.next() {
+        Seen::Sent(2, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
+        other => panic!("expected Sent(2, Err(NotFound)), got {other:?}"),
+    }
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+// Defect caught: `truncate` that leaves the cut bytes in the used range, or that does not give their space back
+// to `spare`.
+#[test]
+fn truncate_sends_only_the_front_and_frees_the_back() {
+    let server = Server::start(1);
+    let (mut client, sock) = server.accept();
+    server.post(0, move |t, cx| {
+        let mut buf = cx.alloc().unwrap();
+        cx.spare(&mut buf)[..8].copy_from_slice(b"frontcut");
+        buf.fill(8);
+        buf.truncate(5);
+        assert_eq!(&*cx.bytes(&buf), b"front");
+        assert_eq!(
+            cx.spare(&mut buf)[..3],
+            *b"cut",
+            "the cut bytes are spare space again"
+        );
+        cx.spare(&mut buf)[..1].copy_from_slice(b"!");
+        buf.fill(1);
+        cx.send(sock, &buf, 3);
+        t.sending.push((3, buf));
+    });
+    match server.next() {
+        Seen::Sent(3, Ok(6)) => {}
+        other => panic!("expected Sent(3, Ok(6)), got {other:?}"),
+    }
+    let mut got = [0; 6];
+    client.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"front!");
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+// Defect caught: `truncate` past the used range that lengthens it, so bytes never written would be sent.
+#[test]
+fn truncate_past_the_used_range_panics() {
+    let server = Server::start(1);
+    server.post(0, |_t, cx| {
+        let mut buf = cx.alloc().unwrap();
+        buf.fill(2);
+        buf.advance(1);
+        buf.truncate(2);
+    });
+    let text = join_panic(server);
+    assert!(
+        text.contains("truncate past the end of the buffer"),
+        "{text}"
+    );
+}

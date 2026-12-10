@@ -2,7 +2,8 @@
 //!
 //! A number carries a slot number and a generation. Taking a value out raises that slot's generation, so when
 //! the number of a value already taken out arrives late (the number of a closed socket), the generation does
-//! not match and nothing is found. A slot whose generation is at its maximum is not used again.
+//! not match and nothing is found. A slot whose generation is at its maximum is not used again. Generations
+//! start at 1, so no number is 0 (`Sock` keeps 0 free for `Option<Sock>`).
 
 // number = generation (upper 32 bits) | slot number (lower 32 bits).
 const _: () = assert!(usize::BITS == 64);
@@ -40,8 +41,8 @@ struct Slot<T> {
     value: Option<T>,
 }
 
-/// Slots looked up by [`Key`]. One slot is given up after 2^32 uses: when its generation would wrap, the slot
-/// stays empty for good, so an old number never matches a live value.
+/// Slots looked up by [`Key`]. One slot is given up after 2^32 - 1 uses: when its generation would wrap, the
+/// slot stays empty for good, so an old number never matches a live value.
 pub(crate) struct Slab<T> {
     slots: Vec<Slot<T>>,
     // Numbers of empty slots.
@@ -64,7 +65,7 @@ impl<T> Slab<T> {
                 "too many live entries"
             );
             self.slots.push(Slot {
-                generation: 0,
+                generation: 1,
                 value: None,
             });
             self.slots.len() - 1

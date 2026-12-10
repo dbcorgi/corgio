@@ -511,11 +511,15 @@ fn a_read_of_several_buffers_leaves_the_reserve() {
 }
 
 // Arms receive 1 on a fresh connection, then checks `detach`, cancels it, arms receive 3, and closes the socket
-// with token 4. With `hold`, every buffer is held first, so both receives wait for buffers. Returns what the
-// handler saw.
+// with token 4. With `hold`, the peer sends a byte and every buffer is held first, so both receives wait for
+// buffers (an accepted connection is read only once bytes come). Returns what the handler saw.
 fn end_a_receive(hold: bool) -> Vec<Seen> {
     let server = Server::start(1);
-    let (client, sock) = server.accept();
+    let (mut client, sock) = server.accept();
+    if hold {
+        client.write_all(b"x").unwrap();
+        wait_in_socket(&server, sock, 1);
+    }
     server.call(0, move |t, cx| {
         if hold {
             hold_all(t, cx);

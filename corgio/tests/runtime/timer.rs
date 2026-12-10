@@ -421,3 +421,29 @@ fn a_round_fires_at_most_256_timers_and_the_rest_fire_in_the_next_rounds() {
     fixture.expect_silence(ms(200));
     fixture.stop();
 }
+
+// Defects caught: `now` reading the clock again inside one round, or keeping one round's time into the next.
+#[test]
+fn now_is_one_reading_per_round() {
+    let fixture = start();
+    let (times, at) = mpsc::channel();
+    let (first, second, deadline) = fixture.run(move |probe, cx| {
+        probe.on_timer = Some(Box::new(move |cx, _timer| {
+            times.send(cx.now()).unwrap();
+        }));
+        let first = cx.now();
+        std::thread::sleep(ms(20));
+        let second = cx.now();
+        let deadline = first + ms(30);
+        cx.set_timer(deadline, 0);
+        (first, second, deadline)
+    });
+    assert_eq!(
+        first, second,
+        "a second call in the same round read the clock again"
+    );
+    // The timer fires in a later round, at or after its deadline.
+    let later = at.recv_timeout(TIMEOUT).unwrap();
+    assert!(later >= deadline, "a later round kept the old time");
+    fixture.stop();
+}
