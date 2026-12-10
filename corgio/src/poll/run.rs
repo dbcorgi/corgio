@@ -671,8 +671,8 @@ mod tests {
 
     /// Defects caught: a first read on an accepted connection that finds nothing (in protocols where the server
     /// speaks first, every connection paid for it), and, with that read gone, bytes that came before the
-    /// connection was registered never being read. The thread is kept busy while the first client connects and
-    /// writes, so its bytes are in the socket before the thread accepts and registers it.
+    /// connection was registered never being read. The thread is held inside a message while the first client
+    /// connects and writes, so its bytes are sent before the thread accepts and registers it.
     #[test]
     #[cfg(not(windows))]
     fn an_accepted_connection_is_read_only_once_bytes_come() {
@@ -683,12 +683,17 @@ mod tests {
         );
         let addr = runtime.local_addrs()[0];
         call(&runtime, 0, |_probe, _cx| super::READS.take());
-        let busy = Job(Box::new(|_probe, _cx| {
-            thread::sleep(Duration::from_millis(200))
+        let (started, is_busy) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let busy = Job(Box::new(move |_probe, _cx| {
+            started.send(()).unwrap();
+            released.recv_timeout(TIMEOUT).unwrap();
         }));
         assert!(runtime.handle().send(0, busy).is_ok());
+        is_busy.recv_timeout(TIMEOUT).unwrap();
         let mut early = TcpStream::connect(addr).unwrap();
         early.write_all(b"early").unwrap();
+        release.send(()).unwrap();
         assert_eq!(seen.recv_timeout(TIMEOUT).unwrap(), b"early");
         let mut quiet = TcpStream::connect(addr).unwrap();
         let deadline = std::time::Instant::now() + TIMEOUT;
