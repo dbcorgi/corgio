@@ -5,6 +5,8 @@
 //! "Already read but not delivered" is made exact with two sockets whose one-shot receives are armed in one
 //! callback while both sockets hold bytes: the round reads them in that order, so the first socket's completion
 //! is delivered while the second's waits in the queue behind it, and the test calls `disarm_recv` there.
+//! That holds while the first read does not fill its buffer. One that does (bulk data) is delivered before the
+//! next socket is read, so the second receive is still armed there; a test of its own checks that order.
 
 use crate::common::*;
 use corgio::Sock;
@@ -34,8 +36,9 @@ fn expect_bytes_then_end(server: &Server, token: u64, want: &[u8]) {
 }
 
 /// Arms one-shot receive 1 on `x` and 2 on `y` in one callback, both sockets already holding what their peers
-/// sent, and calls `disarm_recv(y)` inside the completion of receive 1. Returns that answer.
-fn disarm_behind(server: &Server, x: Sock, y: Sock) -> Result<(), ErrorKind> {
+/// sent, and calls `disarm_recv(y)` inside the completion of receive 1, which must bring `first`. Returns that
+/// answer.
+fn disarm_behind(server: &Server, x: Sock, y: Sock, first: &[u8]) -> Result<(), ErrorKind> {
     let (answer, answered) = mpsc::channel();
     server.call(0, move |t, cx| {
         let mut answer = Some(answer);
@@ -48,7 +51,14 @@ fn disarm_behind(server: &Server, x: Sock, y: Sock) -> Result<(), ErrorKind> {
         cx.recv_once(y, 2);
     });
     match server.next() {
-        Seen::Recv(1, Ok(Some(bytes)), false) => assert_eq!(bytes, b"x"),
+        Seen::Recv(1, Ok(Some(bytes)), false) => {
+            assert!(
+                bytes == first,
+                "{} bytes received, {} sent",
+                bytes.len(),
+                first.len()
+            )
+        }
         other => panic!("{other:?}"),
     }
     answered.recv_timeout(TIMEOUT).unwrap()
@@ -95,9 +105,34 @@ fn a_receive_whose_data_was_already_read_is_not_disarmed() {
     let ((_client_x, x), (mut client_y, y)) = two_connections(&server);
     client_y.write_all(b"y").unwrap();
     wait_in_socket(&server, y, 1);
-    assert_eq!(disarm_behind(&server, x, y), Err(ErrorKind::NotFound));
+    assert_eq!(disarm_behind(&server, x, y, b"x"), Err(ErrorKind::NotFound));
     match server.next() {
         Seen::Recv(2, Ok(Some(bytes)), false) => assert_eq!(bytes, b"y"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Defect caught: a round that reads the next socket before it delivers a read that filled its buffer. A full
+/// read (bulk data) is delivered right away, so that the handler sends the bytes on while they are in the cache;
+/// reading every socket first cost bulk transfers CPU. So when receive 1 fills its buffer, the socket behind it
+/// has not been read: its one-shot receive is still armed and is disarmed, and its byte stays in the socket for
+/// the next receive.
+#[test]
+fn a_full_read_is_delivered_before_the_next_socket_is_read() {
+    // The default buffer size: a one-shot receive reads one buffer, which this many bytes fill.
+    const BUFFER: usize = 16 * 1024;
+    let server = Server::start(1);
+    let (mut client_x, x) = server.accept();
+    let (mut client_y, y) = server.accept();
+    let data = pattern(BUFFER);
+    client_x.write_all(&data).unwrap();
+    client_y.write_all(b"y").unwrap();
+    wait_in_socket(&server, x, BUFFER);
+    wait_in_socket(&server, y, 1);
+    assert_eq!(disarm_behind(&server, x, y, &data), Ok(()));
+    server.call(0, move |_t, cx| cx.recv_once(y, 3));
+    match server.next() {
+        Seen::Recv(3, Ok(Some(bytes)), false) => assert_eq!(bytes, b"y"),
         other => panic!("{other:?}"),
     }
 }
@@ -110,7 +145,7 @@ fn a_receive_whose_end_was_already_read_is_not_disarmed() {
     let ((_client_x, x), (client_y, y)) = two_connections(&server);
     client_y.shutdown(Shutdown::Write).unwrap();
     wait_in_socket(&server, y, 0);
-    assert_eq!(disarm_behind(&server, x, y), Err(ErrorKind::NotFound));
+    assert_eq!(disarm_behind(&server, x, y, b"x"), Err(ErrorKind::NotFound));
     match server.next() {
         Seen::Recv(2, Ok(None), false) => {}
         other => panic!("{other:?}"),
