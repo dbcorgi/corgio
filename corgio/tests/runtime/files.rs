@@ -1098,6 +1098,65 @@ fn sync_dir_succeeds_on_a_directory() {
     server.runtime.join().unwrap();
 }
 
+/// Catches file results that all become completions in the round that finds them: while a round's worth of
+/// completions waits to be delivered the sockets are not read, so a pile of file results would hold up the bytes
+/// of every connection until the whole pile was delivered.
+#[test]
+fn a_pile_of_file_results_does_not_hold_up_a_socket_read() {
+    use std::io::Write;
+
+    let _guard = files_test();
+    // Several rounds' worth of completions.
+    const PILE: usize = 1000;
+    let dir = TempDir::new("pile");
+    let missing = dir.path().join("missing");
+    let marker = dir.path().join("marker");
+    let server = Server::start(1);
+    let (mut client, sock) = server.accept();
+    client.write_all(b"x").unwrap();
+
+    // The opens of a missing file fail one after another on the file thread. The thread waits here until the
+    // file thread has gone through all of them (the marker is opened last), so the next round finds the whole
+    // pile at once, with the receive armed and the client's byte there.
+    server.call(0, move |_, cx| {
+        cx.recv(sock, 7);
+        for _ in 0..PILE {
+            cx.open_file(missing.clone(), read_only(), 1);
+        }
+        cx.open_file(marker.clone(), create(), 2);
+        let start = std::time::Instant::now();
+        while !marker.exists() {
+            assert!(
+                start.elapsed() < TIMEOUT,
+                "the file thread did not reach the marker"
+            );
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+
+    let mut before = 0;
+    let mut after = 0;
+    let mut received = false;
+    while before + after < PILE + 1 || !received {
+        match server.next() {
+            Seen::Opened(1, Err(_)) | Seen::Opened(2, Ok(_)) if received => after += 1,
+            Seen::Opened(1, Err(_)) | Seen::Opened(2, Ok(_)) => before += 1,
+            Seen::Recv(7, Ok(Some(bytes)), _) => {
+                assert_eq!(bytes, b"x");
+                received = true;
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert!(
+        after > 0,
+        "the byte was delivered only after all {before} file results"
+    );
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
 /// Catches a runtime that waits forever at stop because the file thread does not end while a write is pending.
 #[test]
 fn stopping_with_a_write_pending_joins() {

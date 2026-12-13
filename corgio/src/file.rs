@@ -11,6 +11,7 @@
 use crate::affinity;
 use crate::handle::Handle;
 use crate::handler::Completion;
+use crate::poll::run::COMPLETION_BATCH;
 use crate::poll::socks::Socks;
 use crate::slab::{Key, Slab};
 use std::collections::{HashMap, VecDeque};
@@ -86,6 +87,10 @@ impl<T> fmt::Display for FileBusy<T> {
 
 impl<T> std::error::Error for FileBusy<T> {}
 
+// The limit on file results turned into completions in one round: half of a round's completions. The sockets are
+// not read while a round's worth of completions waits, so the other half is left for what the sockets read.
+const FILE_RESULT_BATCH: usize = COMPLETION_BATCH / 2;
+
 /// One open file in the table.
 struct Entry {
     // The key the file thread knows the file by.
@@ -103,8 +108,8 @@ pub(crate) struct Files {
     // Starts the file thread. It is made where the handler's message type is known to be `Send`, and used once,
     // at the first file request. So `Files` needs no type parameter and the request methods need no bound.
     spawn: Option<Spawn>,
-    // Results taken out of the worker's queue, emptied when they are collected. Kept to reuse the vector.
-    results: Vec<Done>,
+    // Results taken out of the worker's queue and not yet turned into completions, oldest first.
+    results: VecDeque<Done>,
 }
 
 /// The way to start the file thread: it owns the cloned `Handle<M>`, the thread number, and the pinned CPU.
@@ -211,7 +216,7 @@ impl Files {
             next_key: 0,
             worker: None,
             spawn: Some(spawn),
-            results: Vec::new(),
+            results: VecDeque::new(),
         }
     }
 
@@ -334,22 +339,30 @@ impl Files {
         Ok(())
     }
 
-    /// Applies the results the file thread has finished: fills slots for opened files, and queues each completion
-    /// in the socket table's completion queue, in order. The pending mark of a file whose request ended is
-    /// cleared when that completion is delivered ([`ended`](Files::ended)).
-    pub(crate) fn collect(&mut self, socks: &mut Socks) {
+    /// Applies the results the file thread has finished, oldest first and at most [`FILE_RESULT_BATCH`] of them:
+    /// fills slots for opened files, and queues each completion in the socket table's completion queue. Returns
+    /// whether results are left for the next round, which must then not wait. The pending mark of a file whose
+    /// request ended is cleared when that completion is delivered ([`ended`](Files::ended)).
+    pub(crate) fn collect(&mut self, socks: &mut Socks) -> bool {
         let Some(worker) = &self.worker else {
-            return;
+            return false;
         };
-        let mut results = std::mem::take(&mut self.results);
         {
             let mut queued = worker
                 .results
                 .lock()
                 .expect("the file result queue is not poisoned");
-            results.extend(queued.drain(..));
+            if self.results.is_empty() {
+                // The usual case: nothing is left over, so the two queues change places and nothing is copied.
+                std::mem::swap(&mut self.results, &mut *queued);
+            } else {
+                self.results.append(&mut queued);
+            }
         }
-        for result in results.drain(..) {
+        for _ in 0..FILE_RESULT_BATCH {
+            let Some(result) = self.results.pop_front() else {
+                break;
+            };
             match result {
                 Done::Opened { token, key, result } => match result {
                     Ok(()) => {
@@ -386,7 +399,7 @@ impl Files {
                 }
             }
         }
-        self.results = results;
+        !self.results.is_empty()
     }
 
     /// The completion of the file's pending request is about to be delivered: the file takes a request again.
