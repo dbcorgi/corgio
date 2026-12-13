@@ -58,7 +58,8 @@ pub enum Completion {
 ///
 /// - Every request gets exactly one final completion: a [`Completion::Recv`] with `more` false, or a
 ///   [`Completion::Sent`], [`Completion::Opened`], [`Completion::Written`], [`Completion::Read`],
-///   [`Completion::Synced`], or [`Completion::Done`].
+///   [`Completion::Synced`], or [`Completion::Done`]. A file request refused with [`FileBusy`] was not made
+///   and gets none.
 /// - Completions are delivered after the request method returns. The handler is never called again from inside
 ///   a request method.
 /// - One round of the loop delivers at most 256 completions; the rest are delivered in the next round without
@@ -509,7 +510,8 @@ impl<M> Context<'_, M> {
     /// # Errors
     ///
     /// [`FileBusy`], handing `buffer` back, if a request is already pending on the file. The read is then not
-    /// started and no completion arrives for `token`.
+    /// started and no completion arrives for `token`. A dead number is not this error: it ends with
+    /// `Read(Err(NotFound), buffer)`.
     pub fn read_file(
         &mut self,
         file: FileId,
@@ -529,7 +531,7 @@ impl<M> Context<'_, M> {
     /// # Errors
     ///
     /// [`FileBusy`] if a request is already pending on the file. The sync is then not started and no completion
-    /// arrives for `token`.
+    /// arrives for `token`. A dead number is not this error: it ends with `Synced(Err(NotFound))`.
     pub fn sync_file(&mut self, file: FileId, token: u64) -> Result<(), FileBusy> {
         check_token(token);
         self.files.sync(self.socks, file, token)
@@ -551,7 +553,8 @@ impl<M> Context<'_, M> {
     /// # Errors
     ///
     /// [`FileBusy`] if a request is already pending on the file. The file is then not closed, its number stays
-    /// alive, and no completion arrives for `token`.
+    /// alive, and no completion arrives for `token`. A dead number is not this error: it ends with
+    /// `Done(Err(NotFound))`.
     pub fn close_file(&mut self, file: FileId, token: u64) -> Result<(), FileBusy> {
         check_token(token);
         self.files.close(self.socks, file, token)

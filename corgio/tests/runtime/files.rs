@@ -6,7 +6,7 @@
 //! The tests take turns: the Linux test finds the file thread by the name `corgio-0-file`, and another test's
 //! file thread must not be running then. Each test cleans up its temporary directory.
 
-use crate::common::{runtime_panic, Seen, Server, TIMEOUT};
+use crate::common::{Seen, Server, TIMEOUT};
 use corgio::{Builder, Completion, Context, FileOptions, Handler, Sock};
 use std::fs;
 use std::io;
@@ -465,8 +465,8 @@ fn requests_on_a_closed_file_number_end_with_not_found() {
 }
 
 /// Catches a write or a read that would end past the largest file offset (`i64::MAX`) and is given to the OS,
-/// loses its buffer, or leaves the file refusing the next request, and a limit that also refuses a request
-/// ending exactly at it.
+/// loses its buffer, or leaves the file busy for the next request, and a limit that also ends a request ending
+/// exactly at it with `InvalidInput`.
 #[test]
 fn a_write_or_a_read_past_the_largest_offset_is_invalid_input() {
     let _guard = files_test();
@@ -525,7 +525,7 @@ fn a_write_or_a_read_past_the_largest_offset_is_invalid_input() {
         }
     }
 
-    // A request that ends exactly at the limit is not refused. It is empty, so it ends without a call to the OS.
+    // A request that ends exactly at the limit is within it. It is empty, so it ends without a call to the OS.
     server.call(0, move |_, cx| {
         cx.read_file(file, LIMIT, Vec::new(), 2).unwrap()
     });
@@ -535,7 +535,7 @@ fn a_write_or_a_read_past_the_largest_offset_is_invalid_input() {
     });
     assert!(matches!(server.next(), Seen::Written(3, Ok(0), _)));
 
-    // The refused requests left no request pending: the file takes a write and a read.
+    // The requests that ended for their offset left no request pending: the file takes a write and a read.
     server.call(0, move |_, cx| {
         cx.write_file(file, 0, b"ok".to_vec(), 4).unwrap()
     });
@@ -652,7 +652,7 @@ fn a_closed_number_is_dead_at_once() {
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
             assert_eq!(bytes, b"late");
         }
-        other => panic!("expected the write refused first, got {other:?}"),
+        other => panic!("expected the write's NotFound first, got {other:?}"),
     }
     assert!(matches!(server.next(), Seen::Done(2, Ok(()))));
 
@@ -731,6 +731,9 @@ enum Second {
     Read,
     Sync,
     Close,
+    // A write and a read past the offset limit: the pending request is looked at before the offset.
+    WritePastTheLimit,
+    ReadPastTheLimit,
 }
 
 // What `Overlap` saw.
@@ -780,6 +783,12 @@ impl Handler for Overlap {
                         .map_err(|busy| Some(busy.0)),
                     Second::Sync => cx.sync_file(file, 2).map_err(|_| None),
                     Second::Close => cx.close_file(file, 2).map_err(|_| None),
+                    Second::WritePastTheLimit => cx
+                        .write_file(file, u64::MAX, vec![2, 2], 2)
+                        .map_err(|busy| Some(busy.0)),
+                    Second::ReadPastTheLimit => cx
+                        .read_file(file, u64::MAX, vec![3; 3], 2)
+                        .map_err(|busy| Some(busy.0)),
                 };
                 // The sync shows that the refusal left the first request pending.
                 for refused in [refused, cx.sync_file(file, 4).map_err(|_| None)] {
@@ -805,9 +814,10 @@ impl Handler for Overlap {
 }
 
 /// Catches a write, a read, a sync, or a close accepted while a request is pending on the file (a write, a read,
-/// a sync, or a write or a read that ended on the spot for its offset); a refusal that does not hand the buffer
-/// back, that delivers a completion for its token, that ends the pending request, or that keeps the file from
-/// taking requests afterwards; and a refused close that kills the number or is carried out.
+/// a sync, or a write or a read that ended on the spot for its offset); a second request past the offset limit
+/// that ends with `InvalidInput` instead of being refused; a refusal that does not hand the buffer back, that
+/// delivers a completion for its token, that ends the pending request, or that keeps the file from taking
+/// requests afterwards; and a refused close that kills the number or is carried out.
 #[test]
 fn a_second_request_before_the_first_completion_is_refused() {
     let _guard = files_test();
@@ -818,7 +828,14 @@ fn a_second_request_before_the_first_completion_is_refused() {
         First::WritePastTheLimit,
         First::ReadPastTheLimit,
     ] {
-        for second in [Second::Write, Second::Read, Second::Sync, Second::Close] {
+        for second in [
+            Second::Write,
+            Second::Read,
+            Second::Sync,
+            Second::Close,
+            Second::WritePastTheLimit,
+            Second::ReadPastTheLimit,
+        ] {
             let dir = TempDir::new("pending");
             let path = dir.path().join("file");
             let (seen, events) = mpsc::channel();
@@ -844,8 +861,8 @@ fn a_second_request_before_the_first_completion_is_refused() {
                 })
                 .unwrap();
             let back = match second {
-                Second::Write => Some(vec![2, 2]),
-                Second::Read => Some(vec![3; 3]),
+                Second::Write | Second::WritePastTheLimit => Some(vec![2, 2]),
+                Second::Read | Second::ReadPastTheLimit => Some(vec![3; 3]),
                 Second::Sync | Second::Close => None,
             };
             let expected = [
@@ -872,11 +889,14 @@ fn a_second_request_before_the_first_completion_is_refused() {
     }
 }
 
-// A handler that opens two files, writes to both, and writes to the second again when the completion of the
-// first file's write arrives: before the completion of the second file's write is delivered. It reports whether
-// that write was refused.
+// A handler that opens two files (tokens 10 and 11), writes to both, and writes to the second again when the
+// completion of the first file's write arrives: before the completion of the second file's write is delivered.
+// It reports whether that write was refused.
 struct Early {
     files: Vec<corgio::FileId>,
+    // A file opened after the two writes. The file thread takes its requests in order, so once this file
+    // exists both writes have ended.
+    marker: PathBuf,
     refused: mpsc::Sender<bool>,
 }
 
@@ -887,14 +907,22 @@ impl Handler for Early {
 
     fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, completion: Completion) {
         match completion {
-            Completion::Opened(Ok(file)) => {
+            Completion::Opened(Ok(file)) if token != 12 => {
                 self.files.push(file);
                 if let [first, second] = self.files[..] {
                     cx.write_file(first, 0, vec![1], 1).unwrap();
                     cx.write_file(second, 0, vec![2], 2).unwrap();
-                    // Gives the file thread time to finish both, so that both results are collected in the
-                    // same round and the second completion waits behind the first.
-                    thread::sleep(std::time::Duration::from_millis(100));
+                    // Waits here until the file thread has finished both, so that both results are collected
+                    // in the same round and the second completion waits behind the first.
+                    cx.open_file(self.marker.clone(), create(), 12);
+                    let start = std::time::Instant::now();
+                    while !self.marker.exists() {
+                        assert!(
+                            start.elapsed() < TIMEOUT,
+                            "the file thread did not reach the marker"
+                        );
+                        thread::sleep(std::time::Duration::from_millis(1));
+                    }
                 }
             }
             Completion::Written(..) if token == 1 => {
@@ -913,6 +941,7 @@ fn a_request_before_the_previous_completion_is_delivered_is_refused() {
     let _guard = files_test();
     let dir = TempDir::new("early");
     let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    let marker = dir.path().join("marker");
     let (refused, answers) = mpsc::channel();
     let runtime = Builder::new()
         .threads(1)
@@ -921,6 +950,7 @@ fn a_request_before_the_previous_completion_is_delivered_is_refused() {
             cx.open_file(b.clone(), create(), 11);
             Early {
                 files: Vec::new(),
+                marker: marker.clone(),
                 refused: refused.clone(),
             }
         })
@@ -1156,6 +1186,8 @@ impl Drop for Bystander {
 #[cfg(unix)]
 #[test]
 fn a_panic_stops_the_other_threads_before_waiting_for_the_file_thread() {
+    use crate::common::runtime_panic;
+
     let _guard = files_test();
     let dir = TempDir::new("panic-stop");
     let (ended, ends) = mpsc::channel();
