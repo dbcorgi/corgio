@@ -280,11 +280,13 @@ impl<M> Prepared<M> {
         });
         // Whether the message queue may still hold messages not yet taken out.
         let mut mail_pending = false;
-        // Whether the file thread may have put results in its queue that are not yet collected.
+        // Whether file results may be waiting to be collected: put in its queue by the file thread, or left over
+        // from a round that collected its limit.
         let mut files_pending = false;
         loop {
             let busy = socks.busy()
                 || mail_pending
+                || files_pending
                 || listening.iter().any(|at| at.again && at.retry.is_none());
             let release_at = pool.release_deadline();
             let (timeout, before) =
@@ -382,8 +384,7 @@ impl<M> Prepared<M> {
 
             if files_pending {
                 cx.handle.opening_files(thread);
-                cx.files.collect(cx.socks);
-                files_pending = false;
+                files_pending = cx.files.collect(cx.socks);
             }
 
             cx.socks.read_round();
