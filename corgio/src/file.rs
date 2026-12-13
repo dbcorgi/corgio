@@ -69,8 +69,14 @@ pub struct FileOptions {
 /// The refused request was not started: no completion arrives for its token, and the file and its pending
 /// request are as they were. The field hands back what the request was given: the bytes of a write, the buffer
 /// of a read, and nothing for a sync or a close.
-#[derive(Debug)]
 pub struct FileBusy<T = ()>(pub T);
+
+// Written by hand so that an `unwrap` does not print the whole buffer, and needs no `T: Debug`.
+impl<T> fmt::Debug for FileBusy<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FileBusy").finish_non_exhaustive()
+    }
+}
 
 impl<T> fmt::Display for FileBusy<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -78,7 +84,7 @@ impl<T> fmt::Display for FileBusy<T> {
     }
 }
 
-impl<T: fmt::Debug> std::error::Error for FileBusy<T> {}
+impl<T> std::error::Error for FileBusy<T> {}
 
 /// One open file in the table.
 struct Entry {
@@ -226,7 +232,8 @@ impl Files {
         if entry.pending {
             return Err(FileBusy(bytes));
         }
-        // A refused request holds the file like any other, until its completion is delivered.
+        // A request that ends on the spot for its offset holds the file like any other, until its completion
+        // is delivered.
         entry.pending = true;
         if past_the_limit(offset, bytes.len()) {
             socks.finish(
@@ -265,7 +272,8 @@ impl Files {
         if entry.pending {
             return Err(FileBusy(buffer));
         }
-        // A refused request holds the file like any other, until its completion is delivered.
+        // A request that ends on the spot for its offset holds the file like any other, until its completion
+        // is delivered.
         entry.pending = true;
         if past_the_limit(offset, buffer.len()) {
             socks.finish(token, Completion::Read(Err(too_far()), buffer), Some(file));
