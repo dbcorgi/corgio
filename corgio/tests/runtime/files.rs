@@ -894,8 +894,8 @@ fn a_second_request_before_the_first_completion_is_refused() {
 // It reports whether that write was refused.
 struct Early {
     files: Vec<corgio::FileId>,
-    // A file opened after the two writes. The file thread takes its requests in order, so once this file
-    // exists both writes have ended.
+    // A file opened after the two writes. The file thread takes its requests in order and each write is one
+    // turn of it, so once this file exists both writes have ended.
     marker: PathBuf,
     refused: mpsc::Sender<bool>,
 }

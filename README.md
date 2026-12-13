@@ -683,7 +683,7 @@ fn main() -> std::io::Result<()> {
 
 ### Delivery guarantees
 
-- Every request ends with exactly one last completion: `Recv` with `more` false, `Sent`, or `Done`.
+- Every socket request ends with exactly one last completion: `Recv` with `more` false, `Sent`, or `Done`.
 - Completions are delivered after the request method returns. The handler is never called from inside a request method.
 - A round delivers at most 256 completions; the rest are delivered in the next round without waiting. Due timers, messages, and stop are not delayed however many completions pile up.
 
