@@ -1179,8 +1179,9 @@ fn file_results_leave_room_when_other_completions_wait() {
     assert!(matches!(server.next(), Seen::Done(9, Ok(()))));
     let (mut client, sock) = server.accept();
     client.write_all(b"x").unwrap();
-    // One more trip through the loop, so that it has seen the byte arrive before the call below.
-    server.call(0, |_, _| ());
+    // The byte is in the socket and the thread has seen it through Poll, so the receive armed below reads it in
+    // the first round that has the pile.
+    crate::common::wait_in_socket(&server, sock, 1);
 
     server.call(0, move |_, cx| {
         cx.recv(sock, 7);
