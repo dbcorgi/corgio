@@ -38,8 +38,8 @@
 //! - Requests carry a user token (`0..=`[`MAX_TOKEN`]). The runtime does not know its meaning and returns it
 //!   unchanged with the completion.
 //! - Files are opened, written, read, synced, and closed through [`Context`] too ([`FileId`], [`FileOptions`]).
-//!   A file takes one request at a time; one made before the completion of the one before is delivered returns
-//!   [`FileBusy`].
+//!   A file takes one request at a time; one made before the completion of the one before is delivered is
+//!   refused with `Err(`[`FileBusy`]`)`.
 //!   A thread starts a file thread at its first [`Context::open_file`] or [`Context::sync_dir`], and that
 //!   thread does the blocking file calls, so the loop never waits on a file.
 //! - The work in one round has a limit. Each socket is read once per round of the loop (one buffer, or several
