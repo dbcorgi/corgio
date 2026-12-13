@@ -478,8 +478,8 @@ impl<M> Context<'_, M> {
     /// kind differs between systems. A write that would end past offset `i64::MAX` ends with `InvalidInput`.
     /// Empty `bytes` end with `Ok(0)` without touching the file.
     ///
-    /// A file takes one request at a time: write, read, sync, and close each wait for the completion of the one
-    /// before. So a sync started after a write's completion covers that write.
+    /// A file takes one request at a time: write, read, sync, and close must each be made after the completion
+    /// of the one before is delivered. So a sync started after a write's completion covers that write.
     ///
     /// # Errors
     ///

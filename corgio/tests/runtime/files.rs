@@ -718,8 +718,10 @@ enum First {
     Write,
     Read,
     Sync,
-    // A write refused for its offset: it ends on the spot, but holds the file until its completion is delivered.
+    // A write and a read that end on the spot for their offset, but hold the file until their completion is
+    // delivered.
     WritePastTheLimit,
+    ReadPastTheLimit,
 }
 
 // What `Overlap` asks of its file, with token 2, while the first request is pending.
@@ -734,18 +736,18 @@ enum Second {
 // What `Overlap` saw.
 #[derive(Debug, PartialEq)]
 enum Overlapped {
-    // The second request was refused, with what it handed back.
+    // A request made while the first was pending was refused, with what it handed back.
     Refused(Option<Vec<u8>>),
-    // The second request was accepted.
+    // A request made while the first was pending was accepted.
     Accepted,
     // A completion other than the close's arrived for this token.
     Completed(u64),
-    // The close made after the first request's completion ended with this.
-    Closed(Option<io::ErrorKind>),
+    // A close's completion arrived for this token, with this error.
+    Closed(u64, Option<io::ErrorKind>),
 }
 
-// A handler that, as soon as its file's open completes, makes a first and then a second request on the file,
-// and closes the file when the first request's completion arrives.
+// A handler that, as soon as its file's open completes, makes a first request on the file, then a second and a
+// sync while the first is pending, and closes the file when the first request's completion arrives.
 struct Overlap {
     first: First,
     second: Second,
@@ -767,6 +769,7 @@ impl Handler for Overlap {
                     First::Read => cx.read_file(file, 0, vec![0; 1], 1).unwrap(),
                     First::Sync => cx.sync_file(file, 1).unwrap(),
                     First::WritePastTheLimit => cx.write_file(file, u64::MAX, vec![1], 1).unwrap(),
+                    First::ReadPastTheLimit => cx.read_file(file, u64::MAX, vec![0; 1], 1).unwrap(),
                 }
                 let refused = match self.second {
                     Second::Write => cx
@@ -778,14 +781,17 @@ impl Handler for Overlap {
                     Second::Sync => cx.sync_file(file, 2).map_err(|_| None),
                     Second::Close => cx.close_file(file, 2).map_err(|_| None),
                 };
-                let seen = match refused {
-                    Ok(()) => Overlapped::Accepted,
-                    Err(back) => Overlapped::Refused(back),
-                };
-                self.seen.send(seen).unwrap();
+                // The sync shows that the refusal left the first request pending.
+                for refused in [refused, cx.sync_file(file, 4).map_err(|_| None)] {
+                    let seen = match refused {
+                        Ok(()) => Overlapped::Accepted,
+                        Err(back) => Overlapped::Refused(back),
+                    };
+                    self.seen.send(seen).unwrap();
+                }
             }
             Completion::Done(result) => {
-                let closed = Overlapped::Closed(result.err().map(|error| error.kind()));
+                let closed = Overlapped::Closed(token, result.err().map(|error| error.kind()));
                 self.seen.send(closed).unwrap();
             }
             _ => {
@@ -799,9 +805,9 @@ impl Handler for Overlap {
 }
 
 /// Catches a write, a read, a sync, or a close accepted while a request is pending on the file (a write, a read,
-/// a sync, or a write that ended on the spot for its offset); a refusal that does not hand the buffer back,
-/// that delivers a completion for its token, that ends the pending request, or that keeps the file from taking
-/// requests afterwards; and a refused close that kills the number.
+/// a sync, or a write or a read that ended on the spot for its offset); a refusal that does not hand the buffer
+/// back, that delivers a completion for its token, that ends the pending request, or that keeps the file from
+/// taking requests afterwards; and a refused close that kills the number or is carried out.
 #[test]
 fn a_second_request_before_the_first_completion_is_refused() {
     let _guard = files_test();
@@ -810,6 +816,7 @@ fn a_second_request_before_the_first_completion_is_refused() {
         First::Read,
         First::Sync,
         First::WritePastTheLimit,
+        First::ReadPastTheLimit,
     ] {
         for second in [Second::Write, Second::Read, Second::Sync, Second::Close] {
             let dir = TempDir::new("pending");
@@ -843,9 +850,11 @@ fn a_second_request_before_the_first_completion_is_refused() {
             };
             let expected = [
                 Overlapped::Refused(back),
+                Overlapped::Refused(None),
                 Overlapped::Completed(1),
-                // `None`: the close succeeded, so the number was alive and the file took a request again.
-                Overlapped::Closed(None),
+                // The close made from the first completion succeeded, so the number was alive and the file took
+                // a request again.
+                Overlapped::Closed(3, None),
             ];
             for event in expected {
                 assert_eq!(
