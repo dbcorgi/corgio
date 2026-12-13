@@ -367,10 +367,12 @@ impl<M> Context<'_, M> {
     /// and cannot be returned. If the socket has room to write, it writes on the spot; otherwise it writes when
     /// room opens up. One request writes at most `max(read_size, 2 × buffer_size)` bytes in a round of the
     /// loop, so a large send can end with fewer bytes even while the socket has room to write; the handler sends
-    /// the rest in a new request ([`Context::send_vectored`] shows how to find it). For a dead number it is
-    /// `Sent(Err(NotFound))` and the buffer does not become sending. While the empty space of `buf` is borrowed
-    /// ([`Buffers::spare`](crate::Buffers::spare)), it is `Sent(Err(ResourceBusy))` and nothing is sent: what is
-    /// written through that borrow would otherwise go out in place of the bytes given.
+    /// the rest in a new request ([`Context::send_vectored`] shows how to find it). The limit is per request: a
+    /// new request made from the `Sent` completion writes in the same round, so a handler that keeps sending from
+    /// its completions can write more than that in a round, as many times as a round delivers completions. For a
+    /// dead number it is `Sent(Err(NotFound))` and the buffer does not become sending. While the empty space of
+    /// `buf` is borrowed ([`Buffers::spare`](crate::Buffers::spare)), it is `Sent(Err(ResourceBusy))` and nothing
+    /// is sent: what is written through that borrow would otherwise go out in place of the bytes given.
     /// On Linux, macOS and Windows, a write the OS refuses for lack of buffer memory (`ENOBUFS`, `WSAENOBUFS`)
     /// ends the send with that error even after part of it was written, and is not retried: the connection's byte
     /// stream is then unknown, and the handler closes the socket.

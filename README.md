@@ -707,7 +707,7 @@ What a thread does in each round of its event loop (one pass of waiting for even
 
 - It reads each socket that has a receive armed once, up to `read_size` (64 KiB by default). So a class with 100 busy connections receives up to 100 times as much as a class with one.
 - It delivers at most 256 completions; the rest come first in the following rounds.
-- One send request writes at most `max(read_size, 2 × buffer_size)` bytes in a round; a larger one ends with a partial `Sent`, and the rest is sent in a new request.
+- One send request writes at most `max(read_size, 2 × buffer_size)` bytes in a round; a larger one ends with a partial `Sent`, and the rest is sent in a new request. The limit is per request: a request made from the `Sent` completion writes in the same round.
 - Accepting stops for the round once it has made 128 completions (a connection the handler closes on the spot makes one), and so does taking connections handed over from other threads. Reading stops for the round while 256 completions wait, and the round after that reads up to 256 new completions whatever waits.
 - Timers and messages do not wait behind receiving.
 - Receives and `cx.alloc()` take buffers from one pool per thread, and receives leave the last 4 buffers to `alloc`. When no more are free, receives wait until buffers come back; `cx.buffer_stats().waiting` counts them.
