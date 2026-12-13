@@ -44,14 +44,16 @@
 //! as one receive may read, so a big send does not hold the thread while the peer keeps reading; the request then
 //! ends with a partial `Sent`, as a blocked write does, and the handler sends the rest.
 
-use crate::buf::{Buf, BufferStats, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE, RESERVED_BUFS};
+use crate::buf::{Buf, BufferStats, Sizes, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE, RESERVED_BUFS};
 use crate::engine::{BufferStore, Engine};
 use crate::file::FileId;
 use crate::handler::Completion;
 use crate::poll::pool::Pool;
 use crate::poll::run::COMPLETION_BATCH;
 use crate::slab::Slab;
-use crate::sock::{canceled, is_no_buffers, not_found, Sock, SocketRef, MAX_SEND_BUFS};
+use crate::sock::{
+    buffer_borrowed, canceled, is_no_buffers, not_found, Sock, SocketRef, MAX_SEND_BUFS,
+};
 use mio::event::Event;
 use mio::net::TcpStream;
 use mio::{Interest, Registry};
@@ -281,6 +283,19 @@ fn push(finished: &mut VecDeque<Finished>, token: u64, completion: Completion) {
     });
 }
 
+// The bytes one send request writes in one round: as many as one receive reads in one round (`read_one` fills
+// `read_bufs` buffers), and at least two buffers, so that a TLS record of a full buffer and its header and tag goes
+// out in one write. Without the limit, a `send_vectored` of up to `MAX_SEND_BUFS` buffers (16 MiB) or a
+// `send_static` of up to `u32::MAX` bytes would keep writing while the peer reads, delaying timers, messages, and
+// the other sockets. A send that uses up the budget ends with a partial `Sent`, as after a blocked write.
+//
+// The budget is per request, not per socket: a handler that sends the rest again from each `Sent` writes again in
+// the same round, bounded like any other work by the completions a round delivers. A per-socket budget held such
+// a send back to the next round and cost about 5 % of a relay's throughput (`bench_relay`, 16 KiB buffers).
+fn send_budget(sizes: &Sizes) -> usize {
+    (sizes.read_bufs * sizes.buffer).max(2 * sizes.buffer)
+}
+
 pub(crate) struct Socks {
     registry: Registry,
     table: Slab<Entry>,
@@ -294,10 +309,16 @@ pub(crate) struct Socks {
     waiting: WaitList,
     // request_turn was called.
     turn: bool,
+    // The bytes one send request writes in one round ([`send_budget`]).
+    budget: usize,
+    // The last round's reading stopped because a round's worth of completions waited, with sockets left to read.
+    // This round reads them whatever waits, so that completions a handler keeps making cannot shut reading out.
+    reads_cut: bool,
 }
 
 impl Socks {
     pub(crate) fn new(registry: Registry, pool: Rc<Pool>) -> Socks {
+        let budget = send_budget(&pool.sizes());
         Socks {
             registry,
             table: Slab::new(),
@@ -306,6 +327,8 @@ impl Socks {
             reads: VecDeque::new(),
             waiting: WaitList::default(),
             turn: false,
+            budget,
+            reads_cut: false,
         }
     }
 
@@ -459,29 +482,27 @@ impl Socks {
         }
     }
 
-    // Writes the pending send until it blocks or uses up a round's budget: with `write_vectored` while more than
-    // one part is left, and with `write` when one is left. If even one byte was written or an error occurred,
-    // queues the result, with the parts moved into it. An error after bytes were written reports those bytes,
-    // except a lack of the OS's buffer memory: a write failing with it may have handed bytes to TCP without
+    // Writes the pending send until it blocks or uses up its budget ([`send_budget`]): with `write_vectored` while
+    // more than one part is left, and with `write` when one is left. If even one byte was written or an error
+    // occurred, queues the result, with the parts moved into it. An error after bytes were written reports those
+    // bytes, except a lack of the OS's buffer memory: a write failing with it may have handed bytes to TCP without
     // counting them (`Context::send`), so no count would be right and the error is reported.
     fn write(&mut self, sock: Sock) {
         let entry = self.table.get_mut(sock.key()).expect("live socket");
         let send = &mut entry.send;
-        // A request writes at most as many bytes in one round as one receive reads in one (`read_one` fills
-        // `read_bufs` buffers). Without the limit, a `send_vectored` of up to `MAX_SEND_BUFS` buffers (16 MiB) or
-        // a `send_static` of up to `u32::MAX` bytes would keep writing while the peer reads, delaying timers,
-        // messages, and the other sockets. The request ends with a partial `Sent` when the budget is used up, as
-        // after a blocked write, and the handler sends the rest in a new request.
-        let sizes = self.pool.sizes();
-        let budget = sizes.read_bufs * sizes.buffer;
-        let start = send.written;
+        // A request is written only while it has written nothing: one that writes any bytes ends in that call.
+        debug_assert_eq!(send.written, 0);
         let result = loop {
-            let room = budget.saturating_sub(send.written - start);
+            // Nothing left to write ends the request, so an empty send ends at once.
+            if send.at == send.parts.len() {
+                break Some(Ok(()));
+            }
+            let room = self.budget - send.written;
             if room == 0 {
                 break None;
             }
             let wrote = match &send.parts[send.at..] {
-                [] => break Some(Ok(())),
+                [] => unreachable!("checked above"),
                 // A write a test changes (`run::WRITE_FAULTS`): `Some(n)` writes only the first `n` bytes left in
                 // the current part, `None` fails with the OS's lack of buffer memory without writing.
                 #[cfg(test)]
@@ -550,9 +571,15 @@ impl Socks {
         });
     }
 
-    // Starts a send of `bufs`, in order: each buffer becomes sending and becomes a part of the socket's send.
+    // Starts a send of `bufs`, in order: each buffer becomes sending and becomes a part of the socket's send. A
+    // send of a buffer whose empty space the handler still borrows (`Buffers::spare`) does not start, since the
+    // bytes written through that borrow before the write would go out instead of those given: it ends with
+    // `ResourceBusy`, and no buffer becomes sending.
     fn start_send(&mut self, sock: Sock, bufs: &[Buf], token: u64) {
         self.start_parts(sock, token, |parts, pool| {
+            if bufs.iter().any(|buf| pool.borrowed_mut(buf.bid)) {
+                return Err(buffer_borrowed());
+            }
             for buf in bufs {
                 pool.start_send(buf.bid, buf.end);
                 parts.push(Part {
@@ -561,18 +588,26 @@ impl Socks {
                     end: buf.end,
                 });
             }
+            Ok(())
         });
     }
 
     // Starts a send of the parts `add` puts in the socket's (empty) vector of parts. `add` is not called for a
-    // dead number.
-    fn start_parts(&mut self, sock: Sock, token: u64, add: impl FnOnce(&mut Vec<Part>, &Pool)) {
+    // dead number; an error from it ends the request with that error, and it must then have added nothing.
+    fn start_parts(
+        &mut self,
+        sock: Sock,
+        token: u64,
+        add: impl FnOnce(&mut Vec<Part>, &Pool) -> io::Result<()>,
+    ) {
         let Some(entry) = self.table.get_mut(sock.key()) else {
             return self.push(token, Completion::Sent(Err(not_found())));
         };
         let send = &mut entry.send;
         assert!(!send.pending, "a send is already pending on this socket");
-        add(&mut send.parts, &self.pool);
+        if let Err(error) = add(&mut send.parts, &self.pool) {
+            return push(&mut self.finished, token, Completion::Sent(Err(error)));
+        }
         send.token = token;
         send.at = 0;
         send.written = 0;
@@ -600,10 +635,28 @@ impl Socks {
     /// Reading stops once a round's worth of completions ([`COMPLETION_BATCH`]) waits to be delivered: the
     /// sockets not read stay at the front of the queue, in order, for the next round. Otherwise reads would
     /// outrun delivery, and the completions waiting for delivery would hold every buffer of the pool.
+    ///
+    /// A round that stopped so is followed by one that reads up to a round's worth of new completions whatever
+    /// waits already: completions the handler makes on the spot, file results, or accepted connections could
+    /// otherwise keep a round's worth waiting round after round and shut reading out for good. That round counts
+    /// only what it reads, so it is bounded like any other, and the buffers stay bounded too, since a read takes
+    /// buffers only while more than the reserve is free. If that round reads nothing because no buffer is free,
+    /// the next round keeps the same allowance.
     pub(crate) fn read_round(&mut self) {
         // Only these are this round's; the ones queued below go behind them.
         let queued = self.reads.len();
-        while self.pool.free() > RESERVED_BUFS && self.finished.len() < COMPLETION_BATCH {
+        let before = self.finished.len();
+        let limit = if self.reads_cut {
+            before + COMPLETION_BATCH
+        } else {
+            COMPLETION_BATCH
+        };
+        let mut cut = false;
+        while self.pool.free() > RESERVED_BUFS {
+            if self.finished.len() >= limit {
+                cut = self.waiting.len > 0;
+                break;
+            }
             let Some(sock) = self.waiting.pop_front(&mut self.table) else {
                 break;
             };
@@ -616,8 +669,9 @@ impl Socks {
             entry.queue_read(sock, &mut self.reads);
         }
         for _ in 0..queued {
-            if self.finished.len() >= COMPLETION_BATCH {
+            if self.finished.len() >= limit {
                 // The rest keep their `queued` flag and stay in front of the sockets read in this round.
+                cut = true;
                 break;
             }
             let Some(sock) = self.reads.pop_front() else {
@@ -640,6 +694,11 @@ impl Socks {
             Self::read_one(entry, &self.pool, &mut self.finished);
             entry.queue_read(sock, &mut self.reads);
         }
+        // A round with the allowance that read nothing because no buffer was free keeps it: otherwise rounds that
+        // alternate between too many waiting completions and no free buffer would never read.
+        let starved =
+            self.finished.len() == before && (self.waiting.len > 0 || !self.reads.is_empty());
+        self.reads_cut = cut || (self.reads_cut && starved);
     }
 
     /// Reads the socket of `entry` once, and puts the completions in `finished`. More than [`RESERVED_BUFS`]
@@ -864,6 +923,7 @@ impl Engine for Socks {
                 start: 0,
                 end,
             });
+            Ok(())
         });
     }
 

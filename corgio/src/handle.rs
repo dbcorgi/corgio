@@ -8,9 +8,15 @@ use std::error::Error;
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
+
+// How many of the next wakes on this thread to fail, for the tests that make a wake fail ([`Handle::wake`]).
+#[cfg(test)]
+thread_local! {
+    pub(crate) static WAKE_FAULTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// The run state ([`Handle::state`]): the threads run and accept connections.
 pub(crate) const RUNNING: u8 = 0;
@@ -18,6 +24,18 @@ pub(crate) const RUNNING: u8 = 0;
 pub(crate) const NOT_LISTENING: u8 = 1;
 /// The run state: the threads end ([`Handle::stop`]).
 pub(crate) const STOPPED: u8 = 2;
+
+// What a queue needs from the loop thread ([`Remote`]). Senders set [`CHECK`] or [`RETRY`], and the loop thread
+// sets [`IDLE`] when it takes the queue.
+//
+// - [`IDLE`]: the loop thread has nothing to take from this queue.
+// - [`CHECK`]: the loop thread must read this queue on its next check. The wake that asked for it either got
+//   through or is on its way, so a sender that finds this state only puts its item in.
+// - [`RETRY`]: the loop thread must read this queue on its next check, but the last wake for it failed. The next
+//   sender wakes the thread again.
+const IDLE: u8 = 0;
+const CHECK: u8 = 1;
+const RETRY: u8 = 2;
 
 /// What goes into a message queue.
 pub(crate) enum Mail<M> {
@@ -36,20 +54,17 @@ pub(crate) enum Mail<M> {
 
 /// The sending end of one thread's message queue, and the way to wake that thread.
 ///
-/// It has cache lines of its own. Every sender writes a wake flag of the thread it sends to, and without the
-/// alignment the flags of neighbouring threads would share a line.
+/// It has cache lines of its own. Every sender writes a queue state of the thread it sends to, and without the
+/// alignment the states of neighbouring threads would share a line.
 #[repr(align(128))]
 pub(crate) struct Remote<M> {
     sender: Sender<Mail<M>>,
     // The mio waker registered with that thread's Poll.
     waker: Waker,
-    // Whether a wake for mail is already on its way to that thread: set by the sender that wakes it, cleared by
-    // the thread before it takes its mail out ([`Handle::post`], [`Handle::opening_mail`]).
-    woken: AtomicBool,
-    // Whether a wake for file results is already on its way to that thread: set by the file thread that wakes
-    // it, cleared by the thread before it takes the results out ([`Handle::wake_files`],
-    // [`Handle::opening_files`]).
-    files_woken: AtomicBool,
+    // What the mail queue needs from the loop thread ([`IDLE`], [`CHECK`], or [`RETRY`]).
+    mail_state: AtomicU8,
+    // What the file result queue needs from the loop thread ([`IDLE`], [`CHECK`], or [`RETRY`]).
+    files_state: AtomicU8,
 }
 
 impl<M> Remote<M> {
@@ -57,8 +72,8 @@ impl<M> Remote<M> {
         Remote {
             sender,
             waker,
-            woken: AtomicBool::new(false),
-            files_woken: AtomicBool::new(false),
+            mail_state: AtomicU8::new(IDLE),
+            files_state: AtomicU8::new(IDLE),
         }
     }
 }
@@ -173,12 +188,12 @@ impl<M> Handle<M> {
     /// # Panics
     ///
     /// Panics if a thread cannot be woken (which happens only when the OS resource the waker uses is broken).
-    /// Every thread is woken before the panic, so a broken waker of one thread does not keep the others from
-    /// ending.
+    /// A wake is tried for every thread before the panic is raised with the first error, so a broken waker of one
+    /// thread does not keep the others from ending.
     pub fn stop(&self) {
         if self.shared.state.swap(STOPPED, Ordering::Release) != STOPPED {
-            // Every thread is woken even if one wake fails: a thread left asleep would keep the runtime from
-            // ending. The first failure is raised after the others were tried.
+            // A wake is tried for every thread even if one fails: a thread left asleep would keep the runtime
+            // from ending. The first failure is raised after the others were tried.
             let mut failure = None;
             for thread in 0..self.threads() {
                 if let Err(error) = self.wake(thread) {
@@ -217,6 +232,8 @@ impl<M> Handle<M> {
     /// # Panics
     ///
     /// Panics if a thread cannot be woken (which happens only when the OS resource the waker uses is broken).
+    /// A wake is tried for every thread before the panic is raised with the first error, so a broken waker of one
+    /// thread does not keep the others from being woken.
     pub fn stop_listening(&self) {
         if self
             .shared
@@ -224,9 +241,16 @@ impl<M> Handle<M> {
             .compare_exchange(RUNNING, NOT_LISTENING, Ordering::Release, Ordering::Relaxed)
             .is_ok()
         {
+            // A wake is tried for every thread even if one fails: a thread left asleep would keep accepting on
+            // the sockets it owns. The first error is raised after the others were tried.
+            let mut failure = None;
             for thread in 0..self.threads() {
-                self.wake(thread)
-                    .expect("failed to wake an event-loop thread");
+                if let Err(error) = self.wake(thread) {
+                    failure = failure.or(Some(error));
+                }
+            }
+            if let Some(error) = failure {
+                panic!("failed to wake an event-loop thread: {error}");
             }
         }
     }
@@ -318,25 +342,56 @@ impl<M> Handle<M> {
     /// message.
     ///
     /// A wake is a system call, and one wake is enough for all the mail a thread finds when it opens its queue.
-    /// So only the sender that finds `woken` off wakes the thread; the senders after it, until the thread turns
-    /// the flag off again in [`opening_mail`](Handle::opening_mail), only put their mail in. A burst of
-    /// connections handed to one thread, or of messages sent to it, costs one wake instead of one each.
+    /// So only the sender that finds the queue [`IDLE`] or [`RETRY`] wakes the thread; the senders after it, until
+    /// the thread takes the queue out again in [`opening_mail`](Handle::opening_mail), only put their mail in. A
+    /// burst of connections handed to one thread, or of messages sent to it, costs one wake instead of one each.
     ///
     /// The order on both sides is what keeps mail from being stranded. This side puts the mail in first and
-    /// touches the flag second. The thread turns the flag off first and takes the mail out second. So for every
-    /// piece of mail, either its sender touched the flag before the thread turned it off, and then the thread's
-    /// taking-out, which comes after, finds the mail; or it touched the flag after, found it off, and woke the
-    /// thread. Both sides use `swap`, a read and a write in one step: each `swap` sees the one before it, so the
-    /// thread that turns the flag off also sees the mail put in before the swaps it follows.
+    /// touches the state second. The thread turns the state [`IDLE`] first and takes the mail out second. So for
+    /// every piece of mail, either its sender swapped the state before the thread turned it [`IDLE`], and then the
+    /// thread's taking-out, which comes after, finds the mail; or it swapped the state after, found it [`IDLE`] or
+    /// [`RETRY`], and woke the thread. Both sides use `swap`, a read and a write in one step: each `swap` sees the
+    /// one before it, so the thread that turns the state [`IDLE`] also sees the mail put in before the swaps it
+    /// follows.
+    ///
+    /// A wake that fails leaves the state [`RETRY`] ([`notify`](Handle::notify)): the mail stays in the queue, and
+    /// the next sender wakes the thread again. The thread also finds this mail when it reads the queue for another
+    /// reason.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the thread cannot be woken (which happens only when the OS resource the waker uses is broken).
+    /// The message stays in the queue, and the next send to that thread tries the wake again.
     pub(crate) fn post(&self, thread: usize, mail: Mail<M>) -> Result<(), Mail<M>> {
         let remote = &self.shared.remotes[thread];
         remote.sender.send(mail).map_err(|error| error.0)?;
-        if !remote.woken.swap(true, Ordering::AcqRel) {
+        if let Err(error) = self.notify(thread, &remote.mail_state) {
+            panic!("failed to wake an event-loop thread: {error}");
+        }
+        Ok(())
+    }
+
+    /// Makes sure thread `thread` wakes for what a sender put in its queue. `state` is that queue's state
+    /// ([`Remote`]): the caller has put the item in, and this marks the queue as needing a check and wakes the
+    /// thread when no check is already on its way.
+    ///
+    /// [`CHECK`] means the loop thread must read the queue on its next check, and a wake for it got through or is
+    /// on its way. [`RETRY`] means the same check is needed, but the last wake failed, so this sender wakes again
+    /// even though the queue is already marked. Neither state means that a wake will arrive: the loop thread may
+    /// already be checking, and a failed wake only turns [`CHECK`] into [`RETRY`] for later senders.
+    ///
+    /// A successful wake writes nothing after its `swap`: a store here could erase a failure another sender
+    /// recorded after it and leave that sender's item asleep. A failure stores [`RETRY`] even if the loop thread
+    /// or another sender changed the state meanwhile: a loop thread that turned it [`IDLE`] only makes the next
+    /// check happen once more, and another sender's [`CHECK`] also means the loop thread must read the queue, so
+    /// neither becomes a missed check. If no sender comes after the failure, nothing wakes the thread again; a
+    /// wake fails only when the OS resource the waker uses is broken, which retrying the same handle cannot fix.
+    fn notify(&self, thread: usize, state: &AtomicU8) -> io::Result<()> {
+        let previous = state.swap(CHECK, Ordering::AcqRel);
+        if previous != CHECK {
             if let Err(error) = self.wake(thread) {
-                // The flag was turned on for a wake that did not happen. Turning it back off lets the next
-                // sender wake the thread instead of trusting this wake.
-                remote.woken.swap(false, Ordering::AcqRel);
-                panic!("failed to wake an event-loop thread: {error}");
+                state.store(RETRY, Ordering::Release);
+                return Err(error);
             }
         }
         Ok(())
@@ -346,39 +401,42 @@ impl<M> Handle<M> {
     /// `try_recv`. Mail put in from now on wakes the thread again ([`post`](Handle::post)); if the thread already
     /// took that mail out in this pass, the wake finds the queue empty, which costs one round and nothing else.
     ///
-    /// Returns the flag's previous value: `true` if a wake for mail was on its way, `false` if none was. After
-    /// `false`, mail put in from now on wakes the thread again, so a caller with no other reason to look can
-    /// skip the queue.
+    /// Returns `true` if the queue said the thread must check it ([`CHECK`] or [`RETRY`]), `false` if it was
+    /// [`IDLE`]. After `false`, mail put in from now on wakes the thread again, so a caller with no other reason
+    /// to look can skip the queue.
     pub(crate) fn opening_mail(&self, thread: usize) -> bool {
         self.shared.remotes[thread]
-            .woken
-            .swap(false, Ordering::AcqRel)
+            .mail_state
+            .swap(IDLE, Ordering::AcqRel)
+            != IDLE
     }
 
     /// Puts a file result in its queue and makes sure that thread wakes for it.
     ///
     /// A wake is a system call, and one wake is enough for all the file results a thread finds when it takes
-    /// them out. So only the file thread that finds `files_woken` off wakes the thread; the results reported
-    /// after it, until the thread turns the flag off again in
+    /// them out. So only the file thread that finds the queue [`IDLE`] or [`RETRY`] wakes the loop thread; the
+    /// results reported after it, until the loop thread takes the queue out again in
     /// [`opening_files`](Handle::opening_files), only go into the queue.
     ///
     /// The order on both sides is what keeps results from being stranded. The file thread puts the result in
-    /// first and touches the flag second. The loop thread turns the flag off first and takes the results out
-    /// second. So for every result, either the file thread touched the flag before the loop thread turned it
-    /// off, and then the loop thread's taking-out, which comes after, finds the result; or it touched the flag
-    /// after, found it off, and woke the thread. Both sides use `swap`, a read and a write in one step: each
-    /// `swap` sees the one before it, so the thread that turns the flag off also sees the results put in before
-    /// the swaps it follows.
+    /// first and touches the state second. The loop thread turns the state [`IDLE`] first and takes the results
+    /// out second. So for every result, either the file thread swapped the state before the loop thread turned it
+    /// [`IDLE`], and then the loop thread's taking-out, which comes after, finds the result; or it swapped the
+    /// state after, found it [`IDLE`] or [`RETRY`], and woke the loop thread. Both sides use `swap`, a read and a
+    /// write in one step: each `swap` sees the one before it, so the thread that turns the state [`IDLE`] also
+    /// sees the results put in before the swaps it follows.
+    ///
+    /// A wake that fails does not panic here: the result stays in the queue, the state becomes [`RETRY`]
+    /// ([`notify`](Handle::notify)), and the next result tries the wake again. The file thread is the only one
+    /// that reports results, so a panic here would kill it and leave every later result unserved. The failure does
+    /// not by itself keep this result from being taken: a loop thread that is already going to read the file
+    /// queue (for an earlier wake, or for results it still holds) takes it too. The next result is only the next
+    /// chance to wake the loop thread, not the only way it can learn of this one.
     pub(crate) fn wake_files(&self, thread: usize) {
         let remote = &self.shared.remotes[thread];
-        if !remote.files_woken.swap(true, Ordering::AcqRel) {
-            if let Err(error) = self.wake(thread) {
-                // The flag was turned on for a wake that did not happen. Turning it back off lets the next
-                // result wake the thread instead of trusting this wake.
-                remote.files_woken.swap(false, Ordering::AcqRel);
-                panic!("failed to wake an event-loop thread: {error}");
-            }
-        }
+        // A file thread must not die: it is the only one that reports results. The state stays RETRY, so the next
+        // result wakes the thread again.
+        let _ = self.notify(thread, &remote.files_state);
     }
 
     /// Thread `thread` is about to take the file results out of their queue. Called by that thread, before it
@@ -386,13 +444,14 @@ impl<M> Handle<M> {
     /// if the thread already took those results out in this pass, the wake finds the queue empty, which costs
     /// one round and nothing else.
     ///
-    /// Returns the flag's previous value: `true` if a wake for file results was on its way, `false` if none was.
-    /// After `false`, results put in from now on wake the thread again, so a caller with no other reason to look
-    /// can skip the result queue.
+    /// Returns `true` if the queue said the thread must check it ([`CHECK`] or [`RETRY`]), `false` if it was
+    /// [`IDLE`]. After `false`, results put in from now on wake the thread again, so a caller with no other reason
+    /// to look can skip the result queue.
     pub(crate) fn opening_files(&self, thread: usize) -> bool {
         self.shared.remotes[thread]
-            .files_woken
-            .swap(false, Ordering::AcqRel)
+            .files_state
+            .swap(IDLE, Ordering::AcqRel)
+            != IDLE
     }
 
     /// How many times a waker was used so far, for every thread together.
@@ -422,9 +481,16 @@ impl<M> Handle<M> {
         self.shared.sources[thread].fetch_sub(1, Ordering::Relaxed);
     }
 
-    /// Wakes thread `thread`. The caller decides what a failure means: [`stop`](Handle::stop) raises the first
-    /// one after waking every thread, and the others raise it right away.
+    /// Wakes thread `thread`. The caller decides what a failure means: [`stop`](Handle::stop) and
+    /// [`stop_listening`](Handle::stop_listening) raise the first one after trying every thread,
+    /// [`post`](Handle::post) raises it right away, and [`wake_files`](Handle::wake_files) leaves it to the next
+    /// result.
     fn wake(&self, thread: usize) -> io::Result<()> {
+        #[cfg(test)]
+        if WAKE_FAULTS.with(|faults| faults.get()) > 0 {
+            WAKE_FAULTS.with(|faults| faults.set(faults.get() - 1));
+            return Err(io::Error::other("injected wake failure"));
+        }
         #[cfg(test)]
         self.shared.wakes.fetch_add(1, Ordering::Relaxed);
         // The waker writes to an eventfd, triggers a kqueue user event, or posts one completion to a Windows
@@ -480,6 +546,13 @@ mod tests {
 
     fn assert_send_sync<T: Send + Sync>() {}
 
+    // A handle with one thread whose waker is never polled: these tests only look at the queue states and the
+    // wake count, so no event loop runs and nothing depends on timing.
+    fn one_thread_handle() -> (Handle<()>, crate::poll::wait::Seat<()>) {
+        let (seat, remote) = crate::poll::wait::seat().expect("a seat");
+        (Handle::new(vec![remote], 0, 0, false), seat)
+    }
+
     // A handle that sends messages carrying sockets must be movable between threads and usable from them together.
     #[test]
     fn handle_is_send_and_sync() {
@@ -498,5 +571,114 @@ mod tests {
         handle.stop();
         handle.stop_listening();
         assert_eq!(handle.state(), STOPPED);
+    }
+
+    /// Catches a failed wake that turns its queue state off: the mail is still in the queue, so the state must
+    /// stay marked for a check, and a late failure must not clear the state a later sender set.
+    #[test]
+    fn a_failed_wake_leaves_the_queue_marked() {
+        let (handle, _seat) = one_thread_handle();
+        WAKE_FAULTS.with(|faults| faults.set(1));
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = handle.send(0, ());
+        }));
+        assert!(failed.is_err(), "send must panic when the wake fails");
+        assert_eq!(
+            handle.shared.remotes[0].mail_state.load(Ordering::Acquire),
+            RETRY,
+            "a failed wake must leave the queue marked for retry"
+        );
+        assert!(
+            handle.opening_mail(0),
+            "a failed wake must not clear the queue state"
+        );
+    }
+
+    /// Catches a failed wake whose RETRY is dropped: the next send would trust the CHECK that came with the
+    /// failed wake and leave its message asleep. It must wake once, and the send after that must not.
+    #[test]
+    fn the_next_post_wakes_after_a_failed_wake() {
+        let (handle, _seat) = one_thread_handle();
+        WAKE_FAULTS.with(|faults| faults.set(1));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = handle.send(0, ());
+        }));
+        let before = handle.wakes();
+        handle.send(0, ()).expect("the thread has not stopped");
+        assert_eq!(
+            handle.wakes(),
+            before + 1,
+            "the send after a failed wake must wake the thread again"
+        );
+        let after_wake = handle.wakes();
+        handle.send(0, ()).expect("the thread has not stopped");
+        assert_eq!(
+            handle.wakes(),
+            after_wake,
+            "the wake already on its way is enough"
+        );
+    }
+
+    /// Catches a `wake_files` that panics (killing the only thread that reports results) or turns its state off,
+    /// instead of recording RETRY for the next result to retry.
+    #[test]
+    fn a_failed_file_wake_does_not_panic_and_is_retried() {
+        let (handle, _seat) = one_thread_handle();
+        WAKE_FAULTS.with(|faults| faults.set(1));
+        handle.wake_files(0);
+        // Read the state without turning it IDLE: doing so here would hide a wake that cleared it and leave the
+        // retry check below testing a state this test cleared itself.
+        assert_eq!(
+            handle.shared.remotes[0].files_state.load(Ordering::Acquire),
+            RETRY,
+            "a failed wake must leave the queue marked for retry"
+        );
+        let before = handle.wakes();
+        handle.wake_files(0);
+        assert_eq!(
+            handle.wakes(),
+            before + 1,
+            "the result after a failed wake must wake the thread again"
+        );
+        let after_wake = handle.wakes();
+        handle.wake_files(0);
+        assert_eq!(
+            handle.wakes(),
+            after_wake,
+            "the wake already on its way is enough"
+        );
+        assert!(
+            handle.opening_files(0),
+            "the successful wake must leave the queue marked"
+        );
+    }
+
+    /// Catches a successful wake writing after its swap and clearing a failure another sender recorded after it:
+    /// the next sender then trusts a CHECK that came with no wake, and the mail waits.
+    #[test]
+    fn a_successful_wake_does_not_clear_a_later_failure() {
+        let (handle, _seat) = one_thread_handle();
+        // (1) The loop thread takes the queue, so it has no reason to look again.
+        assert!(!handle.opening_mail(0));
+        // (2) B's wake fails: the state must say the next sender has to wake again.
+        WAKE_FAULTS.with(|faults| faults.set(1));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = handle.send(0, ());
+        }));
+        assert_eq!(
+            handle.shared.remotes[0].mail_state.load(Ordering::Acquire),
+            RETRY,
+            "a failed wake must leave the queue marked for retry"
+        );
+        // (3) A sender whose earlier wake succeeded resumes here. It writes nothing after its swap, so there is no
+        // state to clear: the state is still RETRY.
+        // (4) C's send must wake the thread again.
+        let before = handle.wakes();
+        handle.send(0, ()).expect("the thread has not stopped");
+        assert_eq!(
+            handle.wakes(),
+            before + 1,
+            "a successful wake must not clear a later sender's failure"
+        );
     }
 }

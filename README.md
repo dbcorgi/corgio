@@ -37,7 +37,7 @@ In a server that receives requests, forwards them to a backend, and returns the 
 
 So in corgio the thread that receives a request processes it to the end. A limit on the work of one round keeps the connections within a thread from taking over the thread.
 
-- **Per-round limits**: In one round of the event loop the runtime reads each socket once (one buffer, or `read_size` worth of buffers after a read that filled its buffers), delivers at most 256 completions, fires at most 256 timers, takes at most 256 messages, and accepts at most 64 connections per listening socket, so a busy connection cannot hold the thread.
+- **Per-round limits**: In one round of the event loop the runtime reads each socket once (one buffer, or `read_size` worth of buffers after a read that filled its buffers), writes at most `max(read_size, 2 × buffer_size)` bytes per send request, delivers at most 256 completions, fires at most 256 timers, takes at most 256 messages, and accepts at most 64 connections per listening socket and stops accepting once accepting has made 128 completions (connections handed over from other threads have a room of 128 of their own), so a busy connection cannot hold the thread. Reading stops for a round while 256 completions wait, and the round after reads whatever waits, so completions a handler keeps making cannot shut reading out.
 
 ### Use cases
 
@@ -73,7 +73,7 @@ flowchart LR
 
 ### Process layout
 
-A process has N threads, and each thread has its own event loop and handler. Listening socket k (a socket that accepts new connections, numbered in the order of the `Builder::listen` and `Builder::listen_with` calls; sockets opened later with `Handle::listen` continue the numbering) is owned by thread k % N, so a single listening socket is owned by thread 0. By default the nth connection goes to thread n % N; with `Balance::FewestSources` it goes to the thread with the fewest sockets, and with `Balance::Handler` to the thread the handler picks. Each listening socket can have its own balance (see "Connection placement" below).
+A process has N event-loop threads, and each has its own event loop and handler. A thread that makes file requests also starts one file thread of its own, which does the blocking file calls and reports back to it. Listening socket k (a socket that accepts new connections, numbered in the order of the `Builder::listen` and `Builder::listen_with` calls; sockets opened later with `Handle::listen` continue the numbering) is owned by thread k % N, so a single listening socket is owned by thread 0. By default the nth connection goes to thread n % N; with `Balance::FewestSources` it goes to the thread with the fewest sockets, and with `Balance::Handler` to the thread the handler picks. Each listening socket can have its own balance (see "Connection placement" below).
 
 ```mermaid
 flowchart TB
@@ -108,7 +108,7 @@ flowchart TB
 ```
 
 - Threads share almost no state. Poll, sockets, buffers, timers, and connection state all belong to one thread. So handlers and their state need not be `Send`, and there is nothing to lock. Besides the message queues, the threads share only the run state (running, not listening, stopped), the counter that numbers connections placed in turn, the counter that numbers listening sockets, and, when a listening socket uses `Balance::FewestSources`, one atomic per thread that counts its sockets. A thread that uses files also shares a locked queue of file results with its own file thread.
-- The only path between threads is a message queue. It is used only when the thread that owns a listening socket hands an accepted connection to another thread, when a handler sends a message (a detached socket included) to another thread, and when `Handle::listen` or `Handle::close_listener` sends a listening socket or a close request to the thread that owns it. The sender pushes onto the message queue and wakes the receiving thread, unless a wake is already on its way to it: a burst of messages or handed-over connections costs one wake (a system call), not one each.
+- The only path between event-loop threads is a message queue (a file thread reports to its event-loop thread through a queue of its own). It is used only when the thread that owns a listening socket hands an accepted connection to another thread, when a handler sends a message (a detached socket included) to another thread, and when `Handle::listen` or `Handle::close_listener` sends a listening socket or a close request to the thread that owns it. The sender pushes onto the message queue and wakes the receiving thread, unless a wake is already on its way to it: a burst of messages or handed-over connections costs one wake (a system call), not one each.
 - A thread with nothing to do sleeps. It waits in Poll until the next event or the nearest timer deadline, and does not wake periodically. The one exception is returning buffer memory: while more than 4 MiB of buffers have memory attached, the thread wakes once every 10 seconds to look for unused memory, and every 10 ms while it has some to return.
 
 ### Module layout
@@ -206,11 +206,13 @@ A thread repeats the order below forever. Each round reads each socket once and 
 
 ```mermaid
 flowchart LR
-  P(["Wait in Poll"]) --> T["Due<br/>timers"]
+  P(["Wait in Poll"]) --> W["Sends left<br/>from the last round"]
+  W --> T["Due<br/>timers"]
   T --> E["Events<br/>(mark sockets)"]
   E --> A["Accept"]
   A --> M["Received<br/>messages"]
-  M --> R["Read<br/>(each socket once)"]
+  M --> FR["File<br/>results"]
+  FR --> R["Read<br/>(each socket once)"]
   R --> C["Deliver<br/>completions"]
   C --> F["after_completions"]
   F --> P
@@ -511,10 +513,10 @@ File requests work like socket requests: the handler puts one into `Context`, an
 - One file takes one request at a time: a write, a read, a sync, and a close must each be made after the completion of the one before is delivered. So a sync started after a write's completion covers that write. A request made before the previous one's completion is delivered is refused: the call returns `Err(FileBusy)`, which hands the bytes or the buffer back, nothing is started, and no completion arrives for it. A request on a closed `FileId` is accepted and ends with `NotFound`.
 - A write ends with one `Written(Ok(n), bytes)` when every byte is written (or with an error, and then with `bytes` handed back), so the `Vec` can be reused. A read fills the buffer it is given up to the buffer's length and ends with one `Read(Ok(n), buffer)`; `n` is less than the length only when the file ended first, and 0 at the end of the file. `open_file` ends with `Opened(io::Result<FileId>)`, `sync_file` and `sync_dir` with `Synced`, and `close_file` with `Done`.
 - The requests of a thread are carried out by a file thread that the thread starts at its first `open_file` or `sync_dir`. It is pinned to the thread's CPU when the thread is pinned. It writes or reads at most 64 KiB of a request per turn and then lets the other files' requests run, so a large write or read on one file does not hold up a small request on another. If it cannot be started, the request that would start it ends at once with `Opened(Err(_))` or `Synced(Err(_))`, and a later request tries again.
-- A thread allows 64 opens and directory syncs unfinished at once. A request past that ends at once with `Opened(Err(WouldBlock))` or `Synced(Err(WouldBlock))` and starts nothing; make it again after a completion arrives. So a slow file system cannot let paths and requests pile up without bound.
-- File results become completions only while fewer than 128 completions wait to be delivered (half of a round's 256), or up to 16 of them in a round while that leaves fewer than 256 waiting; the rest come in the next rounds without waiting. A round that the limit gives none is followed by one that turns at least 16 when results wait, even when 240 or more completions wait already; otherwise a handler that keeps 255 or more completions waiting round after round would hold every file result up for good. So a pile of file results does not keep the sockets from being read, except in a round that the minimum brings to 256 waiting completions.
+- Open and directory sync requests made before their completions arrive queue on the file thread without bound, like messages to a thread. A handler that must not let a slow file system (a network mount, a spinning disk) pile them up waits for completions before making more.
+- File results become completions only while fewer than 128 completions wait to be delivered, as many as the room left below 128; the rest come in later rounds without waiting. A round that turns none while results are left is followed by one that turns 16 even with no room left, so completions a handler keeps waiting cannot hold the file results up for good.
 - A write or a read that would end past offset `i64::MAX` ends with `InvalidInput`.
-- When the runtime stops, the file thread ends after the call it is in and drops its open files. The runtime does not wait for that call: if it does not return (the open of a FIFO with no writer, a hung network file system), `stop` and `join` return anyway and the file thread is let go until the call returns. Requests not finished by then are dropped (a write among them may be partly written), and a request made after the stop is not started. A thread delivers no completion once it has seen the stop. The cycle in which a handler makes the stop still finishes and may deliver completions.
+- When the runtime stops, the file thread drops its open files after the call it is in and ends. The runtime waits for that call: if it does not return (the open of a FIFO with no writer, a hung network file system), `join` (or dropping the runtime) waits until it does, and `Runtime::join_timeout` bounds the wait. Requests not finished by then are dropped (a write among them may be partly written), and a request made after the stop is not started. A thread delivers no completion once it has seen the stop. The cycle in which a handler makes the stop still finishes and may deliver completions.
 
 ```rust
 use corgio::{Builder, Completion, Context, FileId, FileOptions, Handler, Sock};
@@ -705,8 +707,10 @@ The runtime divides a thread's reading among connections, not among the classes 
 What a thread does in each round of its event loop (one pass of waiting for events, reading sockets, and delivering completions):
 
 - It reads each socket that has a receive armed once, up to `read_size` (64 KiB by default). So a class with 100 busy connections receives up to 100 times as much as a class with one.
-- It delivers at most 256 completions; the rest come first in the next round.
-- Sends, timers, messages, and accepts do not wait behind receiving.
+- It delivers at most 256 completions; the rest come first in the following rounds.
+- One send request writes at most `max(read_size, 2 × buffer_size)` bytes in a round; a larger one ends with a partial `Sent`, and the rest is sent in a new request.
+- Accepting stops for the round once it has made 128 completions (a connection the handler closes on the spot makes one), and so does taking connections handed over from other threads. Reading stops for the round while 256 completions wait, and the round after that reads up to 256 new completions whatever waits.
+- Timers and messages do not wait behind receiving.
 - Receives and `cx.alloc()` take buffers from one pool per thread, and receives leave the last 4 buffers to `alloc`. When no more are free, receives wait until buffers come back; `cx.buffer_stats().waiting` counts them.
 
 ### Limiting a class on each thread

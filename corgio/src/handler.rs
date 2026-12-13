@@ -202,8 +202,9 @@ pub trait Handler {
 ///    ([`Builder::read_size`](crate::Builder::read_size)). Sockets not read this round are read first in the
 ///    next round. The handler gets one completion per received buffer.
 ///
-///    The handler gets at most 256 completions per round; the rest are delivered first in the next round.
-///    Sends, timers, messages, and accepts are not held back by receiving.
+///    The handler gets at most 256 completions per round; the rest are delivered first in the following
+///    rounds. Reading stops for a round while 256 completions wait to be delivered, and the round after that
+///    reads whatever waits. Timers and messages are not held back by receiving.
 /// 2. **Out of buffers.** Receives and [`alloc`](Context::alloc) take buffers from the thread's shared pool.
 ///    Receives leave the last 4 buffers to `alloc` (a thread has at least 64). A receive about to read when 4 or
 ///    fewer buffers are free stays armed and goes to the back of the thread's wait queue. Once more than 4
@@ -357,10 +358,12 @@ impl<M> Context<'_, M> {
     /// Sends the used range of `buf`. The number sent arrives as [`Completion::Sent`] (it can send less; the rest
     /// starts `n` bytes into the buffer, [`Buf::advance`]). Until that completion arrives the buffer is "sending"
     /// and cannot be returned. If the socket has room to write, it writes on the spot; otherwise it writes when
-    /// room opens up. One request writes at most as many bytes in a round of the loop as one receive may read, so a
-    /// large send can end with fewer bytes even while the socket has room to write; the handler sends the rest in
-    /// a new request ([`Context::send_vectored`] shows how to find it). For a dead number it is
-    /// `Sent(Err(NotFound))` and the buffer does not become sending.
+    /// room opens up. One request writes at most `max(read_size, 2 × buffer_size)` bytes in a round of the
+    /// loop, so a large send can end with fewer bytes even while the socket has room to write; the handler sends
+    /// the rest in a new request ([`Context::send_vectored`] shows how to find it). For a dead number it is
+    /// `Sent(Err(NotFound))` and the buffer does not become sending. While the empty space of `buf` is borrowed
+    /// ([`Buffers::spare`](crate::Buffers::spare)), it is `Sent(Err(ResourceBusy))` and nothing is sent: what is
+    /// written through that borrow would otherwise go out in place of the bytes given.
     /// On Linux, macOS and Windows, a write the OS refuses for lack of buffer memory (`ENOBUFS`, `WSAENOBUFS`)
     /// ends the send with that error even after part of it was written, and is not retried: the connection's byte
     /// stream is then unknown, and the handler closes the socket.
@@ -463,16 +466,17 @@ impl<M> Context<'_, M> {
     /// ([`Context::cpu`]). If it cannot be started, this request ends with `Opened(Err(_))` and a later request
     /// tries again.
     ///
-    /// A thread allows 64 opens and directory syncs unfinished at once: a request past that ends at once with
-    /// `Opened(Err(WouldBlock))` and starts nothing. Make it again after a completion arrives; the same holds for
-    /// [`Context::sync_dir`], which shares the count.
+    /// Requests made before their completions arrive queue on the file thread without bound, like messages to a
+    /// thread. A handler that must keep a slow file system (a network mount, a spinning disk) from piling them up
+    /// waits for completions before making more.
     ///
-    /// When the runtime stops, the file thread ends after the call it is in and drops its open files. The
-    /// runtime does not wait for that call: if it does not return (the open of a FIFO with no writer, a hung
-    /// network file system), stop and join return anyway. Requests not finished by then are dropped (a write
-    /// among them may be partly written), and a request made after the stop is not started. A thread delivers
-    /// no completion once it has seen the stop. The cycle in which a handler makes the stop still finishes, as
-    /// [`Handle::stop`](crate::Handle::stop) says, and may deliver completions.
+    /// When the runtime stops, the file thread drops its open files after the call it is in and ends. The runtime
+    /// waits for that call: if it does not return (the open of a FIFO with no writer, a hung network file system),
+    /// `join` (or dropping the runtime) waits until it does, and
+    /// [`join_timeout`](crate::Runtime::join_timeout) bounds that wait. Requests not finished by then are dropped
+    /// (a write among them may be partly written), and a request made after the stop is not started. A thread
+    /// delivers no completion once it has seen the stop. The cycle in which a handler makes the stop still
+    /// finishes, as [`Handle::stop`](crate::Handle::stop) says, and may deliver completions.
     pub fn open_file(&mut self, path: PathBuf, options: FileOptions, token: u64) {
         check_token(token);
         self.files.open(self.socks, path, options, token);
@@ -546,9 +550,9 @@ impl<M> Context<'_, M> {
     /// Makes the entries of the directory at `path` durable, so that a file created in it survives a crash of
     /// the machine. On Windows it does nothing and succeeds. The result arrives as [`Completion::Synced`].
     ///
-    /// It shares [`Context::open_file`]'s file thread and its bound: a thread allows 64 opens and directory
-    /// syncs unfinished at once, and one past that ends at once with `Synced(Err(WouldBlock))`. A start of the
-    /// file thread that fails ends this request with `Synced(Err(_))`, and a later request tries again.
+    /// It shares [`Context::open_file`]'s file thread: requests made before their completions arrive queue on it
+    /// without bound. A start of the file thread that fails ends this request with `Synced(Err(_))`, and a later
+    /// request tries again.
     pub fn sync_dir(&mut self, path: PathBuf, token: u64) {
         check_token(token);
         self.files.sync_dir(self.socks, path, token);

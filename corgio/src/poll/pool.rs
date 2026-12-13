@@ -95,6 +95,15 @@ impl Pool {
     pub(crate) fn end_send(&self, bid: u16) {
         self.inner.borrow_mut().state.end_send(bid);
     }
+
+    /// Whether buffer `bid` is borrowed to write it (`Buffers::spare`, or the runtime reading into it).
+    pub(crate) fn borrowed_mut(&self, bid: u16) -> bool {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let borrowed = self.mem.borrowed_mut(bid);
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let borrowed = self.bufs[bid as usize].try_borrow().is_err();
+        borrowed
+    }
 }
 
 impl BufferStore for Pool {
