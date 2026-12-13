@@ -661,7 +661,15 @@ fn many_sockets_in_bulk_keep_the_completions_waiting_near_a_rounds_worth() {
                 let chunk = vec![7u8; 64 * 1024];
                 while !stop.load(Relaxed) {
                     for client in &mut share {
-                        client.write_all(&chunk).unwrap();
+                        // macOS can run short of loopback buffer memory under this load, as `pour` notes; the
+                        // bytes are only counted, so a write that fails so is not tried again.
+                        match client.write_all(&chunk) {
+                            Ok(()) => {}
+                            Err(error) if is_no_buffers(&error) => {
+                                thread::sleep(Duration::from_millis(1))
+                            }
+                            Err(error) => panic!("write: {error}"),
+                        }
                     }
                 }
                 share
