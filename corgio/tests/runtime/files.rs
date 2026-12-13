@@ -1134,13 +1134,15 @@ fn a_pile_of_file_results_does_not_hold_up_a_socket_read() {
         }
     });
 
-    let mut before = 0;
-    let mut after = 0;
-    let mut received = false;
-    while before + after < PILE + 1 || !received {
+    // The failed opens seen before and after the byte. The marker's open is not counted: it ends last, and its
+    // result may come well after the file exists.
+    let (mut before, mut after) = (0, 0);
+    let (mut received, mut marked) = (false, false);
+    while before + after < PILE || !received || !marked {
         match server.next() {
-            Seen::Opened(1, Err(_)) | Seen::Opened(2, Ok(_)) if received => after += 1,
-            Seen::Opened(1, Err(_)) | Seen::Opened(2, Ok(_)) => before += 1,
+            Seen::Opened(1, Err(_)) if received => after += 1,
+            Seen::Opened(1, Err(_)) => before += 1,
+            Seen::Opened(2, Ok(_)) => marked = true,
             Seen::Recv(7, Ok(Some(bytes)), _) => {
                 assert_eq!(bytes, b"x");
                 received = true;
