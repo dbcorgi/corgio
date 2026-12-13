@@ -392,8 +392,10 @@ impl<M> Context<'_, M> {
     /// It is [`send`](Context::send) with several buffers: the socket has one send in progress, every buffer in
     /// `bufs` is "sending" until the request's one [`Completion::Sent`] arrives, it writes on the spot if the
     /// socket has room and otherwise when room opens up, and for a dead number it is `Sent(Err(NotFound))` and no
-    /// buffer becomes sending. Buffers whose used range is empty are skipped. A lack of the OS's buffer memory
-    /// ends it with that error as for `send`, and the handler closes the socket.
+    /// buffer becomes sending. As for `send`, while the empty space of any buffer in `bufs` is borrowed
+    /// ([`Buffers::spare`](crate::Buffers::spare)) it is `Sent(Err(ResourceBusy))`, nothing is sent, and no buffer
+    /// becomes sending. Buffers whose used range is empty are skipped. A lack of the OS's buffer memory ends it
+    /// with that error as for `send`, and the handler closes the socket.
     ///
     /// `Sent(Ok(n))` counts the bytes written across the buffers in order, and `n` can be less than their total.
     /// What is left is the tail of the buffer the count ends in, then the buffers after it. This finds it, returns

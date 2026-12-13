@@ -206,8 +206,7 @@ A thread repeats the order below forever. Each round reads each socket once and 
 
 ```mermaid
 flowchart LR
-  P(["Wait in Poll"]) --> W["Sends left<br/>from the last round"]
-  W --> T["Due<br/>timers"]
+  P(["Wait in Poll"]) --> T["Due<br/>timers"]
   T --> E["Events<br/>(mark sockets)"]
   E --> A["Accept"]
   A --> M["Received<br/>messages"]

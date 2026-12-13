@@ -13,7 +13,7 @@ use crate::common::{connect, is_no_buffers, TIMEOUT};
 use corgio::{Builder, Completion, Context, Handler, Runtime, Sock, TimerId};
 use std::io::{self, Write};
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
@@ -561,4 +561,127 @@ fn new_connections_are_accepted_while_connections_are_saturated() {
     // Meanwhile both listening sockets' connections kept receiving.
     assert_both_sockets_receive(&fixture, &silent);
     fixture.stop();
+}
+
+// A handler that receives on every connection with a continuing receive and returns each buffer at once, noting
+// the most buffers the completions waiting for delivery held and the bytes received.
+struct Bulk {
+    socks: Vec<Sock>,
+    max_held: Arc<AtomicUsize>,
+    bytes: Arc<AtomicU64>,
+}
+
+impl Handler for Bulk {
+    type Message = ();
+
+    fn accepted(&mut self, cx: &mut Context<'_, ()>, _listener: usize, sock: Sock) {
+        cx.recv(sock, self.socks.len() as u64);
+        self.socks.push(sock);
+    }
+
+    fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, completion: Completion) {
+        if let Completion::Recv(Ok(Some(buf)), more) = completion {
+            self.max_held.fetch_max(cx.buffer_stats().held, Relaxed);
+            self.bytes.fetch_add(buf.len() as u64, Relaxed);
+            cx.release(buf);
+            if !more {
+                cx.recv(self.socks[token as usize], token);
+            }
+        }
+    }
+}
+
+// The test below needs about two descriptors per connection, and some systems start a process with a soft limit
+// of 256 open files (macOS). The soft limit is raised toward the hard one and not lowered again: other tests run
+// in this process at the same time, and a lower limit could fail their opens.
+#[cfg(unix)]
+fn raise_open_files(want: u64) {
+    let want = want as libc::rlim_t;
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `limit` is a valid rlimit that lives through the calls.
+    unsafe {
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        if limit.rlim_cur < want {
+            limit.rlim_cur = want.min(limit.rlim_max);
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_open_files(_want: u64) {}
+
+/// Catches a round after a cut one that read until the queue held its length at the start plus a round's worth,
+/// while it delivered between the reads (a read that fills its buffers is delivered at once): with enough sockets
+/// in bulk each such round read twice what it delivered and handed its allowance on, so the completions waiting
+/// grew by a round's worth every round until they held the whole buffer pool. They must stay near a round's
+/// worth (256 completions here are 256 buffers); before the fix they reached 8188 of 8192.
+#[test]
+fn many_sockets_in_bulk_keep_the_completions_waiting_near_a_rounds_worth() {
+    // Even if an earlier test fails while holding the lock, this one still runs.
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // More than 512 / 4: at the default sizes a full read fills four buffers, and a round after a cut one read up
+    // to 512 completions.
+    const SOCKETS: usize = 200;
+    const WRITERS: usize = 8;
+    raise_open_files(4 * SOCKETS as u64 + 256);
+    let max_held = Arc::new(AtomicUsize::new(0));
+    let bytes = Arc::new(AtomicU64::new(0));
+    let (held, received) = (Arc::clone(&max_held), Arc::clone(&bytes));
+    let runtime = Builder::new()
+        .threads(1)
+        .listen("127.0.0.1:0".parse().unwrap())
+        .start(move |_cx| Bulk {
+            socks: Vec::new(),
+            max_held: Arc::clone(&held),
+            bytes: Arc::clone(&received),
+        })
+        .unwrap();
+    let addr = runtime.local_addrs()[0];
+    let clients: Vec<TcpStream> = (0..SOCKETS)
+        .map(|_| TcpStream::connect(addr).unwrap())
+        .collect();
+
+    // Every writer keeps its share of the connections full until told to stop.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut shares: Vec<Vec<TcpStream>> = (0..WRITERS).map(|_| Vec::new()).collect();
+    for (at, client) in clients.into_iter().enumerate() {
+        shares[at % WRITERS].push(client);
+    }
+    let writers: Vec<_> = shares
+        .into_iter()
+        .map(|mut share| {
+            let stop = Arc::clone(&stop);
+            thread::spawn(move || {
+                let chunk = vec![7u8; 64 * 1024];
+                while !stop.load(Relaxed) {
+                    for client in &mut share {
+                        client.write_all(&chunk).unwrap();
+                    }
+                }
+                share
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_secs(1));
+    stop.store(true, Relaxed);
+    let shares: Vec<Vec<TcpStream>> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+
+    // The load happened: a lot went through, which takes full reads on many sockets.
+    let total = bytes.load(Relaxed);
+    assert!(total > 64 << 20, "only {total} bytes were received");
+    let most = max_held.load(Relaxed);
+    assert!(
+        most < 1024,
+        "completions waiting for delivery held {most} buffers"
+    );
+
+    drop(shares);
+    runtime.stop();
+    runtime.join().unwrap();
 }
