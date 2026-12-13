@@ -35,6 +35,11 @@ pub(crate) struct Config {
 /// every thread finishes. Dropping it without [`join`](Runtime::join) writes one line to standard error for each
 /// thread whose loop ended with an error (`corgio: thread <number>: <error>`). A panic is written only by the
 /// panic hook.
+///
+/// A runtime can be dropped from one of its own threads, for example by a handler that owns the last reference
+/// to it. A thread never waits for itself: such a drop stops the runtime and waits until the other threads
+/// finish, and the calling thread ends when it returns into its loop. [`join`](Runtime::join) called from a
+/// runtime thread cannot return nothing in that case, so it reports the call as an error instead.
 pub struct Runtime<M> {
     handle: Handle<M>,
     threads: Vec<JoinHandle<io::Result<()>>>,
@@ -326,8 +331,13 @@ impl<M> Runtime<M> {
         self.handle.stop_listening();
     }
 
-    /// Waits until every thread finishes. It returns only after someone calls [`stop`](Runtime::stop) or a
-    /// thread ends with an error or a panic.
+    /// Waits until every thread finishes. It returns only after someone calls [`stop`](Runtime::stop), a thread
+    /// ends with an error or a panic, or it is called from one of the runtime's own threads (below).
+    ///
+    /// A thread cannot wait for itself. If `join` is called from one of the runtime's threads (for example a
+    /// handler that owns the runtime), it stops the runtime, waits for the other threads, and returns an error
+    /// of kind `Other` saying so. The calling thread's own end is not waited for: it ends when the handler
+    /// returns into its loop.
     ///
     /// # Errors
     ///
@@ -335,14 +345,36 @@ impl<M> Runtime<M> {
     /// thread with the lowest number). Without `join`, dropping the runtime writes each such error to standard
     /// error instead.
     ///
+    /// If it was called from one of the runtime's threads, returns an error of kind `Other` instead (after
+    /// stopping the runtime and waiting for the other threads).
+    ///
     /// # Panics
     ///
     /// If a handler (or the function that creates handlers) panicked, it resumes that panic after every thread
     /// finishes.
     pub fn join(mut self) -> io::Result<()> {
-        let mut result = Ok(());
+        let current = thread::current().id();
+        let own = self
+            .threads
+            .iter()
+            .any(|thread| thread.thread().id() == current);
+        let mut result = if own {
+            // The caller is one of the threads this call would wait for. It is stopped like the others, but
+            // it cannot be waited for, so the error says what this call left out.
+            self.handle.stop();
+            Err(io::Error::other(
+                "Runtime::join was called from one of the runtime's own threads",
+            ))
+        } else {
+            Ok(())
+        };
         let mut panicked = None;
         for thread in std::mem::take(&mut self.threads) {
+            // Dropping this thread's handle detaches it. It is the thread running this call, which ends when it
+            // returns from the handler into its loop.
+            if thread.thread().id() == current {
+                continue;
+            }
             match thread.join() {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => result = result.and(Err(error)),
@@ -359,7 +391,13 @@ impl<M> Runtime<M> {
 impl<M> Drop for Runtime<M> {
     fn drop(&mut self) {
         self.handle.stop();
+        let current = thread::current().id();
         for (number, thread) in self.threads.drain(..).enumerate() {
+            // A handler that owns the runtime drops it on a runtime thread. Waiting for that thread would never
+            // return, so its handle is dropped instead, which detaches it: it ends when it returns into its loop.
+            if thread.thread().id() == current {
+                continue;
+            }
             // Nobody called join, so an error a thread's loop ended with is written here. A panic was already
             // written by the panic hook, and a thread that ended normally writes nothing.
             if let Ok(Err(error)) = thread.join() {

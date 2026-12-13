@@ -186,13 +186,17 @@ impl Buf {
     }
 }
 
-/// The per-buffer state: whether the caller holds the buffer (it is taken) and whether it is sending.
+/// The per-buffer state: whether the caller holds the buffer (it is taken), whether it is sending, and up to where
+/// its bytes are being sent.
 ///
 /// If a buffer is returned before its send ends, another receive can write into it and another connection's
 /// bytes can go out mixed in. So [`give`](BufState::give) panics even in release builds.
 pub(crate) struct BufState {
     taken: Box<[bool]>,
     sending: Box<[bool]>,
+    // The end of the range a sending buffer's send reads. The space before it is not empty while the buffer is
+    // sending, even if the caller cut the used range back ([`Buf::truncate`]).
+    sent_end: Box<[u32]>,
 }
 
 impl BufState {
@@ -201,6 +205,7 @@ impl BufState {
         BufState {
             taken: vec![false; count].into_boxed_slice(),
             sending: vec![false; count].into_boxed_slice(),
+            sent_end: vec![0; count].into_boxed_slice(),
         }
     }
 
@@ -227,18 +232,24 @@ impl BufState {
         assert!(self.taken[bid as usize], "buffer {bid} is not taken");
     }
 
-    /// Starts a send. Panics if the buffer is already sending (with overlapping sends the buffer could be
-    /// returned after the first completion).
-    pub(crate) fn start_send(&mut self, bid: u16) {
+    /// Starts a send that reads the buffer up to `end`. Panics if the buffer is already sending (with overlapping
+    /// sends the buffer could be returned after the first completion).
+    pub(crate) fn start_send(&mut self, bid: u16, end: u32) {
         self.check(bid);
         let sending = &mut self.sending[bid as usize];
         assert!(!*sending, "buffer {bid} is already being sent");
         *sending = true;
+        self.sent_end[bid as usize] = end;
     }
 
     /// The send has ended. Called right before delivering the `Sent` completion.
     pub(crate) fn end_send(&mut self, bid: u16) {
         self.sending[bid as usize] = false;
+    }
+
+    /// Whether the empty space of a buffer whose used range ends at `end` would overlap bytes being sent.
+    pub(crate) fn overlaps_send(&self, bid: u16, end: u32) -> bool {
+        self.sending[bid as usize] && end < self.sent_end[bid as usize]
     }
 }
 
@@ -352,6 +363,10 @@ impl Buffers {
     /// The empty space at the back of the buffer (from the end of the used range to the end of the buffer). Write
     /// bytes here and add them to the used range with [`Buf::fill`]. Panics if the same buffer is already borrowed
     /// ([Borrowing](Buffers#borrowing)).
+    ///
+    /// While the buffer is sending, the bytes being sent are not empty space. If the used range was cut back into
+    /// them ([`Buf::truncate`]) before the send's `Sent` arrived, the empty space is empty (length 0) until then,
+    /// so the bytes on their way out cannot be changed.
     pub fn spare(&self, buf: &mut Buf) -> RefMut<'_, [u8]> {
         self.pool.spare(buf)
     }

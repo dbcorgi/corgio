@@ -4,10 +4,11 @@
 //! to read, receives waiting while buffers are free, a requested turn, messages, file results, or connections to
 //! accept remain), check the run state (end on stop; close the listening sockets once on a request to stop
 //! listening), fire due timers, mark sockets from the events to move pending requests forward, accept on the
-//! listening sockets, take messages up to the limit, turn file results into completions while there is room for
-//! them (and a few even when there is not, short of filling the round), read the receives waiting for buffers while buffers are free and then each socket with a receive armed
-//! once, deliver completions up to the limit, and then call `after_completions` if anything was delivered to the
-//! handler in that round.
+//! listening sockets while there is room for their completions, take messages up to the limit, turn file results
+//! into completions while there is room for them (and a few after a round that turned none), read the receives
+//! waiting for buffers while buffers are free and then each socket with a receive armed once, deliver
+//! completions up to the limit, and then call `after_completions` if anything was delivered to the handler in
+//! that round.
 //!
 //! Waiting and the message limit come from `wait` (`wait::wait`, `wait::poll_timeout`, `INBOX_BATCH`). The run
 //! state is loaded once per round, only right after returning from Poll.
@@ -39,6 +40,10 @@ use std::time::Instant;
 // The limit on completions delivered in one round. Beyond it, the rest are delivered in the next round without
 // waiting.
 pub(crate) const COMPLETION_BATCH: usize = 256;
+
+// Accepting stops for the round once this many completions wait to be delivered: half a round's worth, so the
+// other half is left for what the sockets read.
+const ACCEPT_ROOM: usize = COMPLETION_BATCH / 2;
 
 #[cfg(test)]
 thread_local! {
@@ -225,8 +230,8 @@ impl<M> Thread<M> {
 
 impl<M> Prepared<M> {
     /// Creates this thread's handler and runs the loop until the runtime stops. On return the handler is dropped
-    /// first, then the file table (joining the file thread), the socket table (closing open sockets), the buffer
-    /// pool, and Poll, in that order.
+    /// first, then the file table (joining the file thread, or letting it go when it is in a call), the socket
+    /// table (closing open sockets), the buffer pool, and Poll, in that order.
     pub(crate) fn run<H, F>(self, cpu: Option<usize>, factory: F) -> io::Result<()>
     where
         M: Send + 'static,
@@ -249,12 +254,12 @@ impl<M> Prepared<M> {
         let mut timers = Timers::default();
         let mut meter = LoopMeter::default();
         let mut socks = Socks::new(poll.registry().try_clone()?, Rc::clone(&pool));
-        // Declared after Poll and the socket table, so it is dropped before them: the file thread is joined
-        // while the waker it uses still has its Poll.
+        // Declared after Poll and the socket table, so it is dropped before them. The stop has happened by then
+        // (below), so dropping it joins the file thread unless that thread is in a call; then it lets the thread
+        // go, which is safe because the waker the thread wakes with owns its OS handle rather than Poll's.
         let mut files = Files::new(handle.clone(), thread, cpu);
-        // Declared after the file table, so it is dropped before it: when this thread ends by a panic or an
-        // error, the other threads are told to stop before this one waits for its file thread, which may be in
-        // a long call.
+        // Declared after the file table, so it is dropped before it: however this thread ends, the runtime is
+        // stopped before this one waits for (or lets go of) its file thread, which may be in a long call.
         let _stop = StopOnExit(handle.clone());
         let buffers = Buffers {
             pool: Rc::clone(&pool),
@@ -284,6 +289,9 @@ impl<M> Prepared<M> {
         // Whether file results may be waiting to be collected: put in its queue by the file thread, or left over
         // from a round that collected its limit.
         let mut files_pending = false;
+        // The listening socket that accepts first in the next round. It moves on every round, so that when the
+        // round runs out of room for accepting, the same sockets are not the ones left out every time.
+        let mut accept_from = 0;
         loop {
             let busy = socks.busy()
                 || mail_pending
@@ -350,11 +358,13 @@ impl<M> Prepared<M> {
                 cx.meter.unclocked();
             }
 
+            // The waker is shared by messages and file results. Each has its own flag, so a wake for one does not
+            // make the other's queue be looked at.
+            let mut woken = false;
             for event in events.iter() {
                 let token = event.token();
                 if token == WAKER {
-                    mail_pending = true;
-                    files_pending = true;
+                    woken = true;
                 } else if let Some(number) = listener_number(token) {
                     // An event Poll returned for a listening socket closed since finds no entry.
                     if let Some(at) = listening_at(&listening, number) {
@@ -365,27 +375,34 @@ impl<M> Prepared<M> {
                 }
             }
 
-            for listening in listening.iter_mut() {
+            let count = listening.len();
+            for at in 0..count {
+                let listening = &mut listening[(accept_from + at) % count];
                 if listening.again && listening.retry.is_none() {
                     delivered |= accept(&mut handler, &mut cx, listening);
                 }
             }
+            accept_from = (accept_from + 1) % count.max(1);
 
-            if mail_pending {
+            if woken || mail_pending {
                 let (pending, opened) = open_mail(
                     &inbox,
                     &mut handler,
                     &mut cx,
                     &mut listening,
                     poll.registry(),
+                    mail_pending,
                 );
                 mail_pending = pending;
                 delivered |= opened;
             }
 
-            if files_pending {
-                cx.handle.opening_files(thread);
-                files_pending = cx.files.collect(cx.socks);
+            if woken || files_pending {
+                // Turning the flag off comes before looking at the results, so a result put in after this wakes
+                // the thread again ([`Handle::wake_files`]).
+                if cx.handle.opening_files(thread) || files_pending {
+                    files_pending = cx.files.collect(cx.socks);
+                }
             }
 
             cx.socks.read_round();
@@ -440,6 +457,14 @@ fn accept<H: Handler>(
     listening.again = false;
     let (handle, thread, count_sources) = (cx.handle, cx.thread, cx.count_sources);
     for _ in 0..ACCEPT_BATCH {
+        // The completions a handler makes when it accepts (closing a connection it refuses, a send that ends at
+        // once) wait for delivery like any other. Once half a round's worth waits, the rest of the connections
+        // wait for the next round: otherwise accepting alone could fill the round, keep the sockets from being
+        // read, and pile up completions faster than a round delivers them.
+        if cx.socks.waiting_completions() >= ACCEPT_ROOM {
+            listening.again = true;
+            return delivered;
+        }
         // `place` is called only for a listening socket with `Balance::Handler`.
         let place = |peer| {
             delivered = true;
@@ -490,15 +515,19 @@ fn deliver<H: Handler>(
 ///
 /// Before taking anything out, it tells the senders that mail put in from now on must wake this thread again
 /// ([`Handle::opening_mail`](crate::Handle::opening_mail)). Doing that after the queue is seen empty would strand
-/// mail put in between the two.
+/// mail put in between the two. If no wake for mail was on its way and the last call left none (`left`), the
+/// queue is empty and is not looked at.
 pub(crate) fn open_mail<H: Handler>(
     inbox: &Receiver<Mail<H::Message>>,
     handler: &mut H,
     cx: &mut Context<'_, H::Message>,
     listening: &mut Vec<Listening>,
     registry: &mio::Registry,
+    left: bool,
 ) -> (bool, bool) {
-    cx.handle.opening_mail(cx.thread);
+    if !cx.handle.opening_mail(cx.thread) && !left {
+        return (false, false);
+    }
     let mut opened = false;
     for _ in 0..INBOX_BATCH {
         match inbox.try_recv() {

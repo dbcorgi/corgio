@@ -40,7 +40,9 @@
 //! completion is produced for each received buffer, in order.
 //!
 //! A send writes the parts of its request (one per buffer) in order: with `writev` while more than one part is
-//! left, and with `write` when one is left ([`Socks::write`]).
+//! left, and with `write` when one is left ([`Socks::write`]). One request writes at most as many bytes in a round
+//! as one receive may read, so a big send does not hold the thread while the peer keeps reading; the request then
+//! ends with a partial `Sent`, as a blocked write does, and the handler sends the rest.
 
 use crate::buf::{Buf, BufferStats, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE, RESERVED_BUFS};
 use crate::engine::{BufferStore, Engine};
@@ -179,10 +181,10 @@ struct Entry {
 
 impl Entry {
     // If a receive is armed and the socket is worth trying to read, puts it in the read queue `reads`.
-    fn queue_read(&mut self, sock: Sock, reads: &mut Vec<Sock>) {
+    fn queue_read(&mut self, sock: Sock, reads: &mut VecDeque<Sock>) {
         if self.recv.is_some() && self.readable && !self.queued && self.waiting.is_none() {
             self.queued = true;
-            reads.push(sock);
+            reads.push_back(sock);
         }
     }
 }
@@ -285,11 +287,9 @@ pub(crate) struct Socks {
     pool: Rc<Pool>,
     // Completions to deliver. They are delivered in the order they were put in.
     finished: VecDeque<Finished>,
-    // Sockets to read in this round.
-    reads: Vec<Sock>,
-    // The queue being read in this round. It is swapped with `reads` and kept empty, so that it is not allocated
-    // every round.
-    reading: Vec<Sock>,
+    // Sockets to read, in order. A round reads the sockets that were in it when the round started; sockets queued
+    // during the round go behind them, so a round that stops early leaves the rest at the front, in place.
+    reads: VecDeque<Sock>,
     // Sockets whose receive waits for buffers, in the order they started waiting.
     waiting: WaitList,
     // request_turn was called.
@@ -303,8 +303,7 @@ impl Socks {
             table: Slab::new(),
             pool,
             finished: VecDeque::new(),
-            reads: Vec::new(),
-            reading: Vec::new(),
+            reads: VecDeque::new(),
             waiting: WaitList::default(),
             turn: false,
         }
@@ -460,15 +459,27 @@ impl Socks {
         }
     }
 
-    // Writes the pending send until it blocks: with `write_vectored` while more than one part is left, and with
-    // `write` when one is left. If even one byte was written or an error occurred, queues the result, with the
-    // parts moved into it. An error after bytes were written reports those bytes, except a lack of the OS's buffer
-    // memory: a write failing with it may have handed bytes to TCP without counting them (`Context::send`), so
-    // no count would be right and the error is reported.
+    // Writes the pending send until it blocks or uses up a round's budget: with `write_vectored` while more than
+    // one part is left, and with `write` when one is left. If even one byte was written or an error occurred,
+    // queues the result, with the parts moved into it. An error after bytes were written reports those bytes,
+    // except a lack of the OS's buffer memory: a write failing with it may have handed bytes to TCP without
+    // counting them (`Context::send`), so no count would be right and the error is reported.
     fn write(&mut self, sock: Sock) {
         let entry = self.table.get_mut(sock.key()).expect("live socket");
         let send = &mut entry.send;
+        // A request writes at most as many bytes in one round as one receive reads in one (`read_one` fills
+        // `read_bufs` buffers). Without the limit, a `send_vectored` of up to `MAX_SEND_BUFS` buffers (16 MiB) or
+        // a `send_static` of up to `u32::MAX` bytes would keep writing while the peer reads, delaying timers,
+        // messages, and the other sockets. The request ends with a partial `Sent` when the budget is used up, as
+        // after a blocked write, and the handler sends the rest in a new request.
+        let sizes = self.pool.sizes();
+        let budget = sizes.read_bufs * sizes.buffer;
+        let start = send.written;
         let result = loop {
+            let room = budget.saturating_sub(send.written - start);
+            if room == 0 {
+                break None;
+            }
             let wrote = match &send.parts[send.at..] {
                 [] => break Some(Ok(())),
                 // A write a test changes (`run::WRITE_FAULTS`): `Some(n)` writes only the first `n` bytes left in
@@ -484,18 +495,28 @@ impl Socks {
                         None => Err(crate::sock::no_buffers()),
                     }
                 }
-                [part] => (&entry.stream).write(&part.left(&self.pool)),
+                [part] => {
+                    let left = part.left(&self.pool);
+                    (&entry.stream).write(&left[..left.len().min(room)])
+                }
                 left => {
                     // Each buffer is borrowed separately. The borrow lives only during the write. Empty parts
-                    // are left out.
+                    // are left out, and so is the rest of the request past this round's budget.
                     let mut storage: [Option<Left<'_>>; MAX_SEND_BUFS] =
                         std::array::from_fn(|_| None);
                     let mut slices: [IoSlice<'_>; MAX_SEND_BUFS] =
                         std::array::from_fn(|_| IoSlice::new(&[]));
                     let mut count = 0;
+                    let mut room = room;
                     let parts = left.iter().filter(|part| part.start < part.end);
                     for ((held, slice), part) in storage.iter_mut().zip(&mut slices).zip(parts) {
-                        *slice = IoSlice::new(held.insert(part.left(&self.pool)));
+                        if room == 0 {
+                            break;
+                        }
+                        let held = held.insert(part.left(&self.pool));
+                        let len = held.len().min(room);
+                        *slice = IoSlice::new(&held[..len]);
+                        room -= len;
                         count += 1;
                     }
                     (&entry.stream).write_vectored(&slices[..count])
@@ -533,7 +554,7 @@ impl Socks {
     fn start_send(&mut self, sock: Sock, bufs: &[Buf], token: u64) {
         self.start_parts(sock, token, |parts, pool| {
             for buf in bufs {
-                pool.start_send(buf.bid);
+                pool.start_send(buf.bid, buf.end);
                 parts.push(Part {
                     bytes: Bytes::Buf(buf.bid),
                     start: buf.start,
@@ -559,27 +580,29 @@ impl Socks {
         send.finished = false;
         // Passes over empty parts at the front.
         send.advance(0);
-        if entry.writable {
+        // A request whose parts are all empty (an empty `Buf` or static slice) has nothing to write, so it ends
+        // now even when the socket is not writable: waiting for a write event would hold the socket's next send
+        // and its `shutdown_write` until the peer reads.
+        let empty = send.at == send.parts.len();
+        if entry.writable || empty {
             self.write(sock);
         }
     }
 
     /// This round's receiving. First the sockets at the front of the wait queue are read, in order, while more
-    /// than [`RESERVED_BUFS`] buffers are free. Then each socket in the read queue is read once (one buffer, or
-    /// `read_size` worth if the previous read was full), or goes to the back of the wait queue if no more than
-    /// `RESERVED_BUFS` buffers are free. Sockets are left waiting only then (or when the round is full), so a
-    /// socket never reads ahead of waiting ones. A socket whose receive continues and that is still worth trying
-    /// to read is put back in the next round's queue.
+    /// than [`RESERVED_BUFS`] buffers are free. Then each socket that was in the read queue when the round started
+    /// is read once (one buffer, or `read_size` worth if the previous read was full), or goes to the back of the
+    /// wait queue if no more than `RESERVED_BUFS` buffers are free. Sockets are left waiting only then (or when
+    /// the round is full), so a socket never reads ahead of waiting ones. A socket queued during the round (read
+    /// from the wait queue here, or a receive that continues) goes behind the sockets not read yet, so it is read
+    /// in a later round.
     ///
     /// Reading stops once a round's worth of completions ([`COMPLETION_BATCH`]) waits to be delivered: the
-    /// sockets not read stay at the front of their queue for the next round. Otherwise reads would outrun
-    /// delivery, and the completions waiting for delivery would hold every buffer of the pool.
+    /// sockets not read stay at the front of the queue, in order, for the next round. Otherwise reads would
+    /// outrun delivery, and the completions waiting for delivery would hold every buffer of the pool.
     pub(crate) fn read_round(&mut self) {
-        std::mem::swap(&mut self.reads, &mut self.reading);
-        // `queue_read` pushes to `self.reads` during the loop, so the queue is taken out for a while. An empty
-        // `Vec` does not allocate.
-        let mut reading = std::mem::take(&mut self.reading);
-        // Sockets read here and still worth reading go to `self.reads`, the next round's queue, not `reading`.
+        // Only these are this round's; the ones queued below go behind them.
+        let queued = self.reads.len();
         while self.pool.free() > RESERVED_BUFS && self.finished.len() < COMPLETION_BATCH {
             let Some(sock) = self.waiting.pop_front(&mut self.table) else {
                 break;
@@ -592,12 +615,14 @@ impl Socks {
             Self::read_one(entry, &self.pool, &mut self.finished);
             entry.queue_read(sock, &mut self.reads);
         }
-        for (at, &sock) in reading.iter().enumerate() {
+        for _ in 0..queued {
             if self.finished.len() >= COMPLETION_BATCH {
-                // The rest keep their `queued` flag and go before the sockets read in this round.
-                self.reads.splice(0..0, reading[at..].iter().copied());
+                // The rest keep their `queued` flag and stay in front of the sockets read in this round.
                 break;
             }
+            let Some(sock) = self.reads.pop_front() else {
+                break;
+            };
             let Some(entry) = self.table.get_mut(sock.key()) else {
                 continue;
             };
@@ -615,8 +640,6 @@ impl Socks {
             Self::read_one(entry, &self.pool, &mut self.finished);
             entry.queue_read(sock, &mut self.reads);
         }
-        reading.clear();
-        self.reading = reading;
     }
 
     /// Reads the socket of `entry` once, and puts the completions in `finished`. More than [`RESERVED_BUFS`]
@@ -783,7 +806,7 @@ impl Engine for Socks {
         entry.recv = Some(Recv { token, once });
         if entry.readable && !entry.queued {
             entry.queued = true;
-            self.reads.push(sock);
+            self.reads.push_back(sock);
         }
     }
 
@@ -928,9 +951,17 @@ impl Engine for Socks {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bytes, Link, Part, Sending, WaitList, Waiter};
+    use super::{Bytes, Link, Part, Sending, Socks, WaitList, Waiter};
+    use crate::buf::{Buf, Sizes};
+    use crate::engine::{BufferStore, Engine};
+    use crate::handler::Completion;
+    use crate::poll::pool::Pool;
+    use crate::poll::run::COMPLETION_BATCH;
     use crate::slab::Slab;
     use crate::sock::Sock;
+    use std::io::Write;
+    use std::rc::Rc;
+    use std::time::{Duration, Instant};
 
     impl Waiter for Option<Link> {
         fn link(&mut self) -> &mut Option<Link> {
@@ -1046,5 +1077,116 @@ mod tests {
         let mut send = sending(&[4, 4]);
         send.advance(6);
         assert_eq!(state(&send), (1, vec![0, 2], 6));
+    }
+
+    // A connected socket whose peer wrote `bytes` bytes, once the whole of them is in the socket, so that a read
+    // of one buffer fills it. The peer connection is returned to keep the socket open.
+    fn socket_with(
+        listener: &std::net::TcpListener,
+        bytes: usize,
+    ) -> (std::net::TcpStream, mio::net::TcpStream) {
+        let mut peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        peer.write_all(&vec![0; bytes]).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut held = vec![0u8; bytes];
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while stream.peek(&mut held).unwrap() < bytes {
+            assert!(Instant::now() < deadline, "the bytes did not arrive");
+        }
+        stream.set_nonblocking(true).unwrap();
+        (peer, mio::net::TcpStream::from_std(stream))
+    }
+
+    /// Catches a round that hits the completion limit and moves the sockets it has not read (copies them to the
+    /// front of another queue) instead of leaving them where they are. It reads the first socket, then must leave
+    /// the two after it in place at the front, in order, with the socket read and queued again behind them.
+    #[test]
+    fn a_round_that_hits_the_completion_limit_leaves_the_sockets_not_read_in_place() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sizes = Sizes::default();
+        let poll = mio::Poll::new().unwrap();
+        let pool = Rc::new(Pool::new(sizes).unwrap());
+        let mut socks = Socks::new(poll.registry().try_clone().unwrap(), pool);
+        let mut peers = Vec::new();
+        let mut numbers = Vec::new();
+        // The first socket's read fills its buffer, so its continuing receive queues it again.
+        for bytes in [sizes.buffer, 1, 1] {
+            let (peer, stream) = socket_with(&listener, bytes);
+            peers.push(peer);
+            numbers.push(socks.insert(stream, true, true, None).unwrap());
+        }
+        let (first, second, third) = (numbers[0], numbers[1], numbers[2]);
+        for (at, &sock) in numbers.iter().enumerate() {
+            socks.recv(sock, at as u64 + 1, false);
+        }
+        // The round has room for exactly one completion more.
+        for _ in 0..COMPLETION_BATCH - 1 {
+            socks.push(0, Completion::Done(Ok(())));
+        }
+        // The second socket is not read; after the round it must be first, at the same address.
+        let unread = &socks.reads[1] as *const Sock;
+        socks.read_round();
+        assert_eq!(
+            &socks.reads[0] as *const Sock, unread,
+            "a socket not read was moved"
+        );
+        assert_eq!(
+            socks.reads.iter().copied().collect::<Vec<_>>(),
+            [second, third, first]
+        );
+        assert_eq!(socks.finished.len(), COMPLETION_BATCH);
+        drop(peers);
+    }
+
+    /// Catches an empty send that waits for a write event when the socket is not writable after an earlier write
+    /// blocked, instead of ending at once with `Sent(Ok(0))`. Without that, the socket's next send and its
+    /// `shutdown_write` wait for the peer to read. Both an empty `Buf` and an empty static slice must end at once.
+    #[test]
+    fn an_empty_send_ends_at_once_when_the_socket_is_not_writable() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sizes = Sizes::default();
+        let poll = mio::Poll::new().unwrap();
+        let pool = Rc::new(Pool::new(sizes).unwrap());
+        let mut socks = Socks::new(poll.registry().try_clone().unwrap(), pool);
+        let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let stream = mio::net::TcpStream::from_std(stream);
+        let sock = socks.insert(stream, true, true, None).unwrap();
+        // A write hit `WouldBlock`: the socket is not writable until an event comes.
+        socks.table.get_mut(sock.key()).unwrap().writable = false;
+
+        socks.send_static(sock, b"", 1);
+        match socks.finished.front() {
+            Some(finished) => {
+                assert_eq!(finished.token, 1);
+                assert!(
+                    matches!(&finished.completion, Completion::Sent(Ok(0))),
+                    "an empty static send did not end at once"
+                );
+            }
+            None => panic!("an empty static send did not end at once"),
+        }
+        socks.pop().expect("the empty static send ended");
+
+        let bid = socks.pool.take().expect("a free buffer");
+        let empty = Buf::new(bid, 0, sizes.buffer);
+        socks.send(sock, &empty, 2);
+        match socks.finished.front() {
+            Some(finished) => {
+                assert_eq!(finished.token, 2);
+                assert!(
+                    matches!(&finished.completion, Completion::Sent(Ok(0))),
+                    "an empty buffer send did not end at once"
+                );
+            }
+            None => panic!("an empty buffer send did not end at once"),
+        }
+        socks.pop();
+        assert!(socks.finished.is_empty());
+        drop(peer);
     }
 }

@@ -138,7 +138,8 @@ impl<M> Handle<M> {
     /// # Panics
     ///
     /// Panics if `thread` is [`threads`](Handle::threads) or more. Also panics if the thread cannot be woken
-    /// (which happens only when the OS resource the waker uses is broken).
+    /// (which happens only when the OS resource the waker uses is broken). The message stays in the queue, and
+    /// the next send to that thread tries the wake again.
     pub fn send(&self, thread: usize, message: M) -> Result<(), SendError<M>> {
         // What comes back is the very message just being put in.
         if let Err(Mail::Message(message)) = self.post(thread, Mail::Message(message)) {
@@ -172,10 +173,20 @@ impl<M> Handle<M> {
     /// # Panics
     ///
     /// Panics if a thread cannot be woken (which happens only when the OS resource the waker uses is broken).
+    /// Every thread is woken before the panic, so a broken waker of one thread does not keep the others from
+    /// ending.
     pub fn stop(&self) {
         if self.shared.state.swap(STOPPED, Ordering::Release) != STOPPED {
+            // Every thread is woken even if one wake fails: a thread left asleep would keep the runtime from
+            // ending. The first failure is raised after the others were tried.
+            let mut failure = None;
             for thread in 0..self.threads() {
-                self.wake(thread);
+                if let Err(error) = self.wake(thread) {
+                    failure = failure.or(Some(error));
+                }
+            }
+            if let Some(error) = failure {
+                panic!("failed to wake an event-loop thread: {error}");
             }
         }
     }
@@ -214,7 +225,8 @@ impl<M> Handle<M> {
             .is_ok()
         {
             for thread in 0..self.threads() {
-                self.wake(thread);
+                self.wake(thread)
+                    .expect("failed to wake an event-loop thread");
             }
         }
     }
@@ -320,7 +332,12 @@ impl<M> Handle<M> {
         let remote = &self.shared.remotes[thread];
         remote.sender.send(mail).map_err(|error| error.0)?;
         if !remote.woken.swap(true, Ordering::AcqRel) {
-            self.wake(thread);
+            if let Err(error) = self.wake(thread) {
+                // The flag was turned on for a wake that did not happen. Turning it back off lets the next
+                // sender wake the thread instead of trusting this wake.
+                remote.woken.swap(false, Ordering::AcqRel);
+                panic!("failed to wake an event-loop thread: {error}");
+            }
         }
         Ok(())
     }
@@ -328,10 +345,14 @@ impl<M> Handle<M> {
     /// Thread `thread` is about to take the mail out of its queue. Called by that thread, before the first
     /// `try_recv`. Mail put in from now on wakes the thread again ([`post`](Handle::post)); if the thread already
     /// took that mail out in this pass, the wake finds the queue empty, which costs one round and nothing else.
-    pub(crate) fn opening_mail(&self, thread: usize) {
+    ///
+    /// Returns the flag's previous value: `true` if a wake for mail was on its way, `false` if none was. After
+    /// `false`, mail put in from now on wakes the thread again, so a caller with no other reason to look can
+    /// skip the queue.
+    pub(crate) fn opening_mail(&self, thread: usize) -> bool {
         self.shared.remotes[thread]
             .woken
-            .swap(false, Ordering::AcqRel);
+            .swap(false, Ordering::AcqRel)
     }
 
     /// Puts a file result in its queue and makes sure that thread wakes for it.
@@ -351,7 +372,12 @@ impl<M> Handle<M> {
     pub(crate) fn wake_files(&self, thread: usize) {
         let remote = &self.shared.remotes[thread];
         if !remote.files_woken.swap(true, Ordering::AcqRel) {
-            self.wake(thread);
+            if let Err(error) = self.wake(thread) {
+                // The flag was turned on for a wake that did not happen. Turning it back off lets the next
+                // result wake the thread instead of trusting this wake.
+                remote.files_woken.swap(false, Ordering::AcqRel);
+                panic!("failed to wake an event-loop thread: {error}");
+            }
         }
     }
 
@@ -359,10 +385,14 @@ impl<M> Handle<M> {
     /// takes them out. Results put in from now on wake the thread again ([`wake_files`](Handle::wake_files));
     /// if the thread already took those results out in this pass, the wake finds the queue empty, which costs
     /// one round and nothing else.
-    pub(crate) fn opening_files(&self, thread: usize) {
+    ///
+    /// Returns the flag's previous value: `true` if a wake for file results was on its way, `false` if none was.
+    /// After `false`, results put in from now on wake the thread again, so a caller with no other reason to look
+    /// can skip the result queue.
+    pub(crate) fn opening_files(&self, thread: usize) -> bool {
         self.shared.remotes[thread]
             .files_woken
-            .swap(false, Ordering::AcqRel);
+            .swap(false, Ordering::AcqRel)
     }
 
     /// How many times a waker was used so far, for every thread together.
@@ -392,16 +422,15 @@ impl<M> Handle<M> {
         self.shared.sources[thread].fetch_sub(1, Ordering::Relaxed);
     }
 
-    fn wake(&self, thread: usize) {
+    /// Wakes thread `thread`. The caller decides what a failure means: [`stop`](Handle::stop) raises the first
+    /// one after waking every thread, and the others raise it right away.
+    fn wake(&self, thread: usize) -> io::Result<()> {
         #[cfg(test)]
         self.shared.wakes.fetch_add(1, Ordering::Relaxed);
         // The waker writes to an eventfd, triggers a kqueue user event, or posts one completion to a Windows
         // completion port, so a failure means that fd or handle is broken. Ignoring it could leave the thread
-        // never waking, so it is surfaced here.
-        self.shared.remotes[thread]
-            .waker
-            .wake()
-            .expect("failed to wake an event-loop thread");
+        // never waking, so it is returned and surfaced by the caller.
+        self.shared.remotes[thread].waker.wake()
     }
 }
 

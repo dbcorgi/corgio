@@ -311,3 +311,109 @@ fn a_handler_opens_a_socket_whose_connections_it_places() {
     runtime.stop();
     runtime.join().unwrap();
 }
+
+// What `Refuser` saw.
+#[derive(Debug, PartialEq, Eq)]
+enum Flood {
+    Kept,
+    Blocked,
+    Closed,
+    Byte,
+}
+
+// A handler that keeps the first connection it accepts and receives on it, and closes every later one at once,
+// as a server under load does. A message holds the thread until the sender lets it go.
+struct Refuser {
+    seen: Sender<Flood>,
+    kept: Option<Sock>,
+}
+
+impl Handler for Refuser {
+    type Message = Receiver<()>;
+
+    fn accepted(&mut self, cx: &mut Context<'_, Receiver<()>>, _listener: usize, sock: Sock) {
+        if self.kept.is_none() {
+            self.kept = Some(sock);
+            cx.recv(sock, 7);
+            self.seen.send(Flood::Kept).unwrap();
+        } else {
+            cx.close(sock, 1);
+        }
+    }
+
+    fn completed(
+        &mut self,
+        cx: &mut Context<'_, Receiver<()>>,
+        token: u64,
+        completion: Completion,
+    ) {
+        match (token, completion) {
+            (7, Completion::Recv(Ok(Some(buf)), _)) => {
+                cx.release(buf);
+                self.seen.send(Flood::Byte).unwrap();
+            }
+            (1, Completion::Done(_)) => self.seen.send(Flood::Closed).unwrap(),
+            (_, other) => panic!("unexpected completion: {other:?}"),
+        }
+    }
+
+    fn message(&mut self, _cx: &mut Context<'_, Receiver<()>>, release: Receiver<()>) {
+        self.seen.send(Flood::Blocked).unwrap();
+        let _ = release.recv_timeout(TIMEOUT);
+    }
+}
+
+/// Catches connections accepted and closed on several listening sockets that fill the round with their
+/// completions: the sockets would not be read while that lasts, and the completions would pile up.
+#[test]
+fn closing_a_flood_of_connections_does_not_hold_up_a_socket_read() {
+    use std::io::Write;
+
+    const LISTENERS: usize = 5;
+    // Fewer than the shortest listen backlog the tests meet (128 on macOS), so every connect completes.
+    const PER_LISTENER: usize = 100;
+    let mut builder = Builder::new().threads(1).listen_backlog(1024);
+    for _ in 0..LISTENERS {
+        builder = builder.listen("127.0.0.1:0".parse().unwrap());
+    }
+    let (seen, events) = mpsc::channel();
+    let runtime = builder
+        .start(move |_cx| Refuser {
+            seen: seen.clone(),
+            kept: None,
+        })
+        .unwrap();
+    let addrs: Vec<SocketAddr> = runtime.local_addrs().to_vec();
+
+    let mut kept = TcpStream::connect(addrs[0]).unwrap();
+    assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), Flood::Kept);
+
+    // The thread is held while the byte and every connection arrive, so the next round finds them all at once.
+    let (release, held) = mpsc::channel();
+    assert!(runtime.handle().send(0, held).is_ok());
+    assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), Flood::Blocked);
+    kept.write_all(b"x").unwrap();
+    let clients: Vec<TcpStream> = addrs
+        .iter()
+        .flat_map(|&addr| (0..PER_LISTENER).map(move |_| TcpStream::connect(addr).unwrap()))
+        .collect();
+    release.send(()).unwrap();
+
+    let mut closed_before = 0;
+    loop {
+        match events.recv_timeout(TIMEOUT).unwrap() {
+            Flood::Closed => closed_before += 1,
+            Flood::Byte => break,
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    // Before the fix all 500 came first: 320 accepted in the first round closed the round to reads.
+    assert!(
+        closed_before < 256,
+        "{closed_before} closed connections were delivered before the byte"
+    );
+
+    drop(clients);
+    runtime.stop();
+    runtime.join().unwrap();
+}
