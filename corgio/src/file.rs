@@ -93,7 +93,8 @@ impl<T> std::error::Error for FileBusy<T> {}
 const FILE_RESULT_ROOM: usize = COMPLETION_BATCH / 2;
 
 // The file results turned into completions in a round even when that many completions wait already, so that
-// completions the handler keeps making on the spot cannot hold the file results up for good.
+// completions the handler keeps making on the spot do not hold the file results up. They still stop one short of
+// a whole round's worth: file results never close a round to the sockets' reads.
 const FILE_RESULT_MIN: usize = 16;
 
 /// One open file in the table.
@@ -346,9 +347,10 @@ impl Files {
 
     /// Applies the results the file thread has finished, oldest first: fills slots for opened files, and queues
     /// each completion in the socket table's completion queue. It stops when [`FILE_RESULT_ROOM`] completions
-    /// wait to be delivered, but applies at least [`FILE_RESULT_MIN`] results. Returns whether results are left
-    /// for the next round, which must then not wait. The pending mark of a file whose request ended is cleared
-    /// when that completion is delivered ([`ended`](Files::ended)).
+    /// wait to be delivered, but applies at least [`FILE_RESULT_MIN`] results while fewer than a round's worth
+    /// of completions wait after each. Returns whether results are left for the next round, which must then not
+    /// wait. The pending mark of a file whose request ended is cleared when that completion is delivered
+    /// ([`ended`](Files::ended)).
     pub(crate) fn collect(&mut self, socks: &mut Socks) -> bool {
         let Some(worker) = &self.worker else {
             return false;
@@ -365,9 +367,11 @@ impl Files {
                 self.results.append(&mut queued);
             }
         }
+        let waiting = socks.waiting_completions();
         let limit = FILE_RESULT_ROOM
-            .saturating_sub(socks.waiting_completions())
-            .max(FILE_RESULT_MIN);
+            .saturating_sub(waiting)
+            .max(FILE_RESULT_MIN)
+            .min((COMPLETION_BATCH - 1).saturating_sub(waiting));
         for _ in 0..limit {
             let Some(result) = self.results.pop_front() else {
                 break;
