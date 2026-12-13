@@ -80,6 +80,11 @@ impl BufMem {
         self.cells[bid as usize].try_borrow_mut().is_ok()
     }
 
+    /// Whether buffer `bid` is borrowed with `get_mut`.
+    pub(crate) fn borrowed_mut(&self, bid: u16) -> bool {
+        self.cells[bid as usize].try_borrow().is_err()
+    }
+
     /// Borrows the whole of buffer `bid` shared. Panics if the same buffer is borrowed with `get_mut`.
     pub(crate) fn get(&self, bid: u16) -> Ref<'_, [u8]> {
         let (base, len) = (self.ptr(bid), self.buffer);

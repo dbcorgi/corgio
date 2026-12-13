@@ -160,8 +160,9 @@ impl Buf {
     }
 
     /// Keeps only the first `len` bytes of the used range. The bytes after them are no longer part of it, and the
-    /// space they took counts as empty again ([`Context::spare`](crate::Context::spare)). Use it to send the
-    /// front of a buffer without copying it.
+    /// space they took counts as empty again ([`Context::spare`](crate::Context::spare)), except bytes still being
+    /// sent, which count as empty only once that send's `Sent` arrives. Use it to send the front of a buffer
+    /// without copying it.
     ///
     /// # Panics
     ///
@@ -364,9 +365,10 @@ impl Buffers {
     /// bytes here and add them to the used range with [`Buf::fill`]. Panics if the same buffer is already borrowed
     /// ([Borrowing](Buffers#borrowing)).
     ///
-    /// While the buffer is sending, the bytes being sent are not empty space. If the used range was cut back into
-    /// them ([`Buf::truncate`]) before the send's `Sent` arrived, the empty space is empty (length 0) until then,
-    /// so the bytes on their way out cannot be changed.
+    /// While the buffer is sending, the bytes being sent are not empty space: while the used range ends inside
+    /// them (after [`Buf::truncate`]), the empty space has length 0 until the send's `Sent` arrives, so the bytes
+    /// on their way out cannot be changed. A send made while this borrow is alive ends with `ResourceBusy` and
+    /// sends nothing ([`Context::send`](crate::Context::send)).
     pub fn spare(&self, buf: &mut Buf) -> RefMut<'_, [u8]> {
         self.pool.spare(buf)
     }

@@ -11,9 +11,10 @@ use crate::poll::wait::{self, Seat};
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::panic;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{mpsc, Arc};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// The validated configuration used to start the runtime. Every value is at least 1, and if `cpus` is set, its
 /// length is `threads` and no CPU appears twice.
@@ -32,9 +33,13 @@ pub(crate) struct Config {
 /// A running runtime. Created by [`Builder::start`](crate::Builder::start).
 ///
 /// The thread count is set at start and does not change. Dropping the value stops the runtime and waits until
-/// every thread finishes. Dropping it without [`join`](Runtime::join) writes one line to standard error for each
-/// thread whose loop ended with an error (`corgio: thread <number>: <error>`). A panic is written only by the
-/// panic hook.
+/// every thread finishes, each thread's file thread included. Dropping it without [`join`](Runtime::join) writes
+/// one line to standard error for each thread whose loop ended with an error (`corgio: thread <number>:
+/// <error>`). A panic is written only by the panic hook.
+///
+/// A file thread ends after the file call it is in. A call that does not return (the open of a FIFO with no
+/// writer, a hung network file system) holds up the drop and [`join`](Runtime::join) until it does; use
+/// [`join_timeout`](Runtime::join_timeout) to bound that wait.
 ///
 /// A runtime can be dropped from one of its own threads, for example by a handler that owns the last reference
 /// to it. A thread never waits for itself: such a drop stops the runtime and waits until the other threads
@@ -42,9 +47,33 @@ pub(crate) struct Config {
 /// runtime thread cannot return nothing in that case, so it reports the call as an error instead.
 pub struct Runtime<M> {
     handle: Handle<M>,
-    threads: Vec<JoinHandle<io::Result<()>>>,
+    threads: Vec<Loop>,
     local_addrs: Vec<SocketAddr>,
     cpus: Vec<Option<usize>>,
+}
+
+// A runtime thread: its handle, and the channel its outcome comes through. The thread sends the outcome when its
+// body has ended (the handler, the file thread, and the sockets dropped, and the runtime stopped), before the
+// thread's thread-local destructors run: those can run user code for any time, and a wait with a deadline must
+// not be held up by them.
+struct Loop {
+    handle: JoinHandle<()>,
+    outcome: mpsc::Receiver<thread::Result<io::Result<()>>>,
+}
+
+impl Loop {
+    // Waits for the outcome and then for the thread to end, thread-local destructors included.
+    fn join(self) -> thread::Result<io::Result<()>> {
+        let outcome = self.outcome.recv();
+        let joined = self.handle.join();
+        match (outcome, joined) {
+            (Ok(outcome), _) => outcome,
+            // The thread ended without sending: it panicked after its body (in a destructor of the outcome's
+            // path), and that panic is the outcome.
+            (Err(_), Err(payload)) => Err(payload),
+            (Err(_), Ok(())) => Ok(Ok(())),
+        }
+    }
 }
 
 // However a thread ends (stop, a Poll error, a handler panic), it stops the whole runtime. The runtime never
@@ -187,35 +216,45 @@ impl<M: Send + 'static> Runtime<M> {
             let pin = cpus.map(|cpus| cpus[thread]);
             let report = report.clone();
             let (go, gone) = mpsc::channel::<bool>();
+            let (done, outcome) = mpsc::channel();
             let spawned = thread::Builder::new()
                 .name(format!("corgio-{thread}"))
                 .spawn(move || {
-                    let _stop = stop;
-                    // Pins before creating the handler, so the memory the handler uses is first touched on the
-                    // pinned CPU.
-                    let pinned = pin.map(|cpu| (cpu, affinity::pin_current_thread(cpu)));
-                    let cpu = pinned
-                        .as_ref()
-                        .and_then(|(cpu, result)| result.is_ok().then_some(*cpu));
-                    let (prepared, ready) = match setup(body) {
-                        Ok(prepared) => (Some(prepared), Ok(())),
-                        Err(error) => (None, Err(error)),
-                    };
-                    // The receiver lives until spawn returns, and if it fails before then the result is not
-                    // needed. The sender is dropped right after sending, so the receiver finishes after it has
-                    // received every thread's report.
-                    let _ = report.send(Ready {
-                        thread,
-                        pinned,
-                        ready,
-                    });
-                    drop(report);
-                    match (gone.recv(), prepared) {
-                        (Ok(true), Some(prepared)) => run(prepared, cpu),
-                        _ => Ok(()),
-                    }
+                    // The body's panic is caught and sent as the outcome, after `_stop` has stopped the runtime
+                    // (it is dropped as the body returns or unwinds). The panic hook has written it already.
+                    let ended = panic::catch_unwind(AssertUnwindSafe(move || {
+                        let _stop = stop;
+                        // Pins before creating the handler, so the memory the handler uses is first touched on the
+                        // pinned CPU.
+                        let pinned = pin.map(|cpu| (cpu, affinity::pin_current_thread(cpu)));
+                        let cpu = pinned
+                            .as_ref()
+                            .and_then(|(cpu, result)| result.is_ok().then_some(*cpu));
+                        let (prepared, ready) = match setup(body) {
+                            Ok(prepared) => (Some(prepared), Ok(())),
+                            Err(error) => (None, Err(error)),
+                        };
+                        // The receiver lives until spawn returns, and if it fails before then the result is not
+                        // needed. The sender is dropped right after sending, so the receiver finishes after it has
+                        // received every thread's report.
+                        let _ = report.send(Ready {
+                            thread,
+                            pinned,
+                            ready,
+                        });
+                        drop(report);
+                        match (gone.recv(), prepared) {
+                            (Ok(true), Some(prepared)) => run(prepared, cpu),
+                            _ => Ok(()),
+                        }
+                    }));
+                    // Nobody may be waiting any more (the runtime was let go); the outcome is then not needed.
+                    let _ = done.send(ended);
                 })?;
-            self.threads.push(spawned);
+            self.threads.push(Loop {
+                handle: spawned,
+                outcome,
+            });
             gos.push(go);
         }
         // Each thread drops its sender after sending, so once this one is dropped too, receiving ends after
@@ -331,8 +370,9 @@ impl<M> Runtime<M> {
         self.handle.stop_listening();
     }
 
-    /// Waits until every thread finishes. It returns only after someone calls [`stop`](Runtime::stop), a thread
-    /// ends with an error or a panic, or it is called from one of the runtime's own threads (below).
+    /// Waits until every thread finishes, each thread's file thread included. It returns only after someone calls
+    /// [`stop`](Runtime::stop), a thread ends with an error or a panic, or it is called from one of the runtime's
+    /// own threads (below).
     ///
     /// A thread cannot wait for itself. If `join` is called from one of the runtime's threads (for example a
     /// handler that owns the runtime), it stops the runtime, waits for the other threads, and returns an error
@@ -353,11 +393,40 @@ impl<M> Runtime<M> {
     /// If a handler (or the function that creates handlers) panicked, it resumes that panic after every thread
     /// finishes.
     pub fn join(mut self) -> io::Result<()> {
+        self.join_until(None)
+    }
+
+    /// Waits as [`join`](Runtime::join) does, but returns an error of kind `TimedOut` if not every thread has
+    /// finished within `timeout`. The threads that did not finish are let go: they end on their own, and each
+    /// thread's file thread still finishes the file call it is in before it ends. A file call that does not
+    /// return (the open of a FIFO with no writer, a hung network file system) is what this is for.
+    ///
+    /// A thread counts as finished when its loop, its handler, and its file thread have ended. The thread-local
+    /// destructors it runs after that (those of values the handler put in `thread_local!` statics) are not
+    /// waited for, since they can take any time: the thread is let go to run them.
+    ///
+    /// While it waits, this does not stop the runtime, so call [`stop`](Runtime::stop) first to let the threads
+    /// finish at all. On return the value is dropped, which stops it; a thread that did not finish ends on its own
+    /// after seeing the stop. If a thread that did finish panicked, its panic is resumed as with `join`.
+    ///
+    /// # Errors
+    ///
+    /// `TimedOut` if a thread has not finished within `timeout`. Otherwise the errors are those of `join`, which
+    /// also describes the error of a call from one of the runtime's own threads.
+    pub fn join_timeout(mut self, timeout: Duration) -> io::Result<()> {
+        // A timeout too large to add to the current time means no deadline, as with join.
+        self.join_until(Instant::now().checked_add(timeout))
+    }
+
+    // The body of join and join_timeout. A thread still unfinished at `deadline` is let go: its handle is
+    // dropped, which detaches it. With a deadline, a finished thread is let go too, to run its thread-local
+    // destructors on its own.
+    fn join_until(&mut self, deadline: Option<Instant>) -> io::Result<()> {
         let current = thread::current().id();
         let own = self
             .threads
             .iter()
-            .any(|thread| thread.thread().id() == current);
+            .any(|thread| thread.handle.thread().id() == current);
         let mut result = if own {
             // The caller is one of the threads this call would wait for. It is stopped like the others, but
             // it cannot be waited for, so the error says what this call left out.
@@ -369,13 +438,29 @@ impl<M> Runtime<M> {
             Ok(())
         };
         let mut panicked = None;
+        let mut timed_out = false;
         for thread in std::mem::take(&mut self.threads) {
             // Dropping this thread's handle detaches it. It is the thread running this call, which ends when it
             // returns from the handler into its loop.
-            if thread.thread().id() == current {
+            if thread.handle.thread().id() == current {
                 continue;
             }
-            match thread.join() {
+            let outcome = match deadline {
+                None => thread.join(),
+                Some(deadline) => {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    match thread.outcome.recv_timeout(wait) {
+                        Ok(outcome) => outcome,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            timed_out = true;
+                            continue;
+                        }
+                        // The thread ended without sending: waiting for it returns at once.
+                        Err(mpsc::RecvTimeoutError::Disconnected) => thread.join(),
+                    }
+                }
+            };
+            match outcome {
                 Ok(Ok(())) => {}
                 Ok(Err(error)) => result = result.and(Err(error)),
                 Err(payload) => panicked = panicked.or(Some(payload)),
@@ -383,6 +468,12 @@ impl<M> Runtime<M> {
         }
         if let Some(payload) = panicked {
             panic::resume_unwind(payload);
+        }
+        if timed_out {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "a runtime thread did not finish within the timeout",
+            ));
         }
         result
     }
@@ -395,7 +486,7 @@ impl<M> Drop for Runtime<M> {
         for (number, thread) in self.threads.drain(..).enumerate() {
             // A handler that owns the runtime drops it on a runtime thread. Waiting for that thread would never
             // return, so its handle is dropped instead, which detaches it: it ends when it returns into its loop.
-            if thread.thread().id() == current {
+            if thread.handle.thread().id() == current {
                 continue;
             }
             // Nobody called join, so an error a thread's loop ended with is written here. A panic was already

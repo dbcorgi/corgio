@@ -43,6 +43,8 @@
 //!   refused with `Err(`[`FileBusy`]`)`.
 //!   A thread starts a file thread at its first [`Context::open_file`] or [`Context::sync_dir`], and that
 //!   thread does the blocking file calls, so the loop never waits on a file.
+//!   Open and directory sync requests made before their completions arrive queue on that thread without bound,
+//!   like messages to a thread; a handler that must not let a slow file system pile them up waits for completions.
 //! - The work in one round has a limit. Each socket is read once per round of the loop (one buffer, or several
 //!   buffers worth [`Builder::read_size`] if the previous read filled its buffers), and a round delivers at
 //!   most 256 completions and fires at most 256 timers.

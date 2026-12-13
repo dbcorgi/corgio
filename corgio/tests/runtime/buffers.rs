@@ -5,7 +5,7 @@
 
 use crate::common::*;
 use corgio::{Buf, Context, Sock, MAX_SEND_BUFS};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::thread;
 
 // Waits for the runtime to end with the handler's panic and fetches its message ([`runtime_panic`]). The
@@ -482,4 +482,41 @@ fn the_bytes_being_sent_are_not_empty_space() {
     let mut got = [0; 5];
     peer.read_exact(&mut got).unwrap();
     assert_eq!(&got, b"hello");
+}
+
+/// Catches a send that starts while the empty space of its buffer is borrowed (`Buffers::spare`): bytes written
+/// through that borrow after the send was made went out in place of those it was given (on a socket that cannot
+/// be written yet, as here), or the write panicked on the borrow (on one that can).
+#[test]
+fn a_send_of_a_buffer_whose_space_is_borrowed_ends_with_resource_busy() {
+    let server = Server::start(1);
+    let addr = server.addr();
+    server.call(0, move |t, cx| {
+        // Not connected yet, so not writable: the send would wait for the write event.
+        let sock = cx.connect(addr, 7);
+        let buffers = cx.buffers();
+        let mut buf = buffers.alloc().expect("a free buffer");
+        let mut out = buffers.spare(&mut buf);
+        out[..3].copy_from_slice(b"abc");
+        buf.fill(3);
+        cx.send(sock, &buf, 8);
+        out[..3].copy_from_slice(b"xyz");
+        drop(out);
+        t.sending.push((8, buf));
+    });
+    loop {
+        match server.next() {
+            Seen::Sent(8, result) => {
+                assert_eq!(
+                    result.map_err(|error| error.kind()),
+                    Err(io::ErrorKind::ResourceBusy)
+                );
+                break;
+            }
+            Seen::Accepted(_) | Seen::Done(7, _) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    server.runtime.stop();
+    server.runtime.join().unwrap();
 }

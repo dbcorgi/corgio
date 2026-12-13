@@ -369,34 +369,39 @@ impl Handler for Refuser {
 fn closing_a_flood_of_connections_does_not_hold_up_a_socket_read() {
     use std::io::Write;
 
-    const LISTENERS: usize = 5;
+    const LISTENERS: usize = 3;
     // Fewer than the shortest listen backlog the tests meet (128 on macOS), so every connect completes.
     const PER_LISTENER: usize = 100;
-    let mut builder = Builder::new().threads(1).listen_backlog(1024);
-    for _ in 0..LISTENERS {
-        builder = builder.listen("127.0.0.1:0".parse().unwrap());
-    }
     let (seen, events) = mpsc::channel();
-    let runtime = builder
+    let runtime = Builder::new()
+        .threads(1)
+        .listen("127.0.0.1:0".parse().unwrap())
         .start(move |_cx| Refuser {
             seen: seen.clone(),
             kept: None,
         })
         .unwrap();
-    let addrs: Vec<SocketAddr> = runtime.local_addrs().to_vec();
+    let handle = runtime.handle().clone();
 
-    let mut kept = TcpStream::connect(addrs[0]).unwrap();
+    let mut kept = TcpStream::connect(runtime.local_addrs()[0]).unwrap();
     assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), Flood::Kept);
 
-    // The thread is held while the byte and every connection arrive, so the next round finds them all at once.
+    // The thread is held while the flood's listening sockets open and every connection and the byte arrive. The
+    // sockets opened with `Handle::listen` accept in the first round after the release without waiting for Poll
+    // to report them, and the byte's readiness was reported before the release, so that round finds them all
+    // whatever Poll batches.
     let (release, held) = mpsc::channel();
-    assert!(runtime.handle().send(0, held).is_ok());
+    assert!(handle.send(0, held).is_ok());
     assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), Flood::Blocked);
-    kept.write_all(b"x").unwrap();
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let addrs: Vec<SocketAddr> = (0..LISTENERS)
+        .map(|_| handle.listen(any, Balance::RoundRobin).unwrap().1)
+        .collect();
     let clients: Vec<TcpStream> = addrs
         .iter()
         .flat_map(|&addr| (0..PER_LISTENER).map(move |_| TcpStream::connect(addr).unwrap()))
         .collect();
+    kept.write_all(b"x").unwrap();
     release.send(()).unwrap();
 
     let mut closed_before = 0;
@@ -407,12 +412,120 @@ fn closing_a_flood_of_connections_does_not_hold_up_a_socket_read() {
             other => panic!("unexpected: {other:?}"),
         }
     }
-    // Before the fix all 500 came first: 320 accepted in the first round closed the round to reads.
+    // The first round after the release accepts until accepting has made 128 completions and reads the byte
+    // behind them. Before the fix that round accepted 64 on every socket (192 here), and with more sockets
+    // closed the round to reads.
     assert!(
-        closed_before < 256,
+        closed_before <= 128,
         "{closed_before} closed connections were delivered before the byte"
     );
 
+    drop(clients);
+    runtime.stop();
+    runtime.join().unwrap();
+}
+
+// What `Rotation` saw.
+#[derive(Debug, PartialEq, Eq)]
+enum Turn {
+    // The thread is held by a message.
+    Held,
+    // A connection was accepted on this listening socket (and closed at once).
+    Accepted(usize),
+    // A round that delivered something ended.
+    Round,
+}
+
+// A handler that closes every connection it accepts at once and reports the listening socket it came from. A
+// message holds the thread until the sender lets it go.
+struct Rotation {
+    seen: Sender<Turn>,
+}
+
+impl Handler for Rotation {
+    type Message = Receiver<()>;
+
+    fn accepted(&mut self, cx: &mut Context<'_, Receiver<()>>, listener: usize, sock: Sock) {
+        self.seen.send(Turn::Accepted(listener)).unwrap();
+        cx.close(sock, 1);
+    }
+
+    fn completed(
+        &mut self,
+        _cx: &mut Context<'_, Receiver<()>>,
+        _token: u64,
+        _completion: Completion,
+    ) {
+    }
+
+    fn message(&mut self, _cx: &mut Context<'_, Receiver<()>>, release: Receiver<()>) {
+        self.seen.send(Turn::Held).unwrap();
+        let _ = release.recv_timeout(TIMEOUT);
+    }
+
+    fn after_completions(&mut self, _cx: &mut Context<'_, Receiver<()>>) {
+        self.seen.send(Turn::Round).unwrap();
+    }
+}
+
+/// Catches a round's room for accepting used up by the sockets in front: two sockets that fill it every round
+/// (64 connections each, closed at once) kept the third from accepting until they ran dry. The socket left out of
+/// a round must accept first in the next.
+///
+/// The sockets are opened with `Handle::listen` while the thread is held, so they are registered together and
+/// accept in the next round without waiting for Poll to report them: the test does not depend on how Poll batches
+/// their events.
+#[test]
+fn the_listening_socket_left_out_of_a_round_accepts_first_in_the_next() {
+    let (seen, turns) = mpsc::channel();
+    let runtime = Builder::new()
+        .threads(1)
+        .start(move |_cx| Rotation { seen: seen.clone() })
+        .unwrap();
+    let handle = runtime.handle().clone();
+    let (release, held) = mpsc::channel();
+    assert!(handle.send(0, held).is_ok());
+    assert_eq!(turns.recv_timeout(TIMEOUT).unwrap(), Turn::Held);
+    // The round that took the message ends after the release.
+    let any: SocketAddr = "127.0.0.1:0".parse().unwrap();
+    let mut sockets = Vec::new();
+    for _ in 0..3 {
+        sockets.push(handle.listen(any, Balance::RoundRobin).unwrap());
+    }
+    // Fewer than the shortest listen backlog the tests meet (128 on macOS), so every connect completes.
+    let mut clients = Vec::new();
+    for (&(_, addr), count) in sockets.iter().zip([100, 100, 1]) {
+        for _ in 0..count {
+            clients.push(TcpStream::connect(addr).unwrap());
+        }
+    }
+    release.send(()).unwrap();
+
+    // Every accept and every end of a round, until all 201 connections are accepted. Rounds that deliver
+    // nothing are not reported.
+    let mut turns_seen = Vec::new();
+    let mut accepted = 0;
+    while accepted < 201 {
+        let turn = turns.recv_timeout(TIMEOUT).unwrap();
+        accepted += usize::from(matches!(turn, Turn::Accepted(_)));
+        turns_seen.push(turn);
+    }
+    // The round of the message, then a round that accepts 64 on each of the first two sockets, 128 in all, which
+    // is the room accepting has in a round; the third socket goes first in the round after.
+    let third = sockets[2].0;
+    let first_round: Vec<&Turn> = turns_seen
+        .iter()
+        .skip_while(|turn| **turn == Turn::Round)
+        .take(130)
+        .collect();
+    assert!(
+        first_round[..128]
+            .iter()
+            .all(|turn| matches!(turn, Turn::Accepted(listener) if *listener != third)),
+        "{turns_seen:?}"
+    );
+    assert_eq!(first_round[128], &Turn::Round, "{turns_seen:?}");
+    assert_eq!(first_round[129], &Turn::Accepted(third), "{turns_seen:?}");
     drop(clients);
     runtime.stop();
     runtime.join().unwrap();

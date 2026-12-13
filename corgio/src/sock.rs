@@ -108,6 +108,14 @@ pub(crate) fn not_found() -> io::Error {
     io::Error::new(io::ErrorKind::NotFound, "socket is closed or detached")
 }
 
+/// The error of a send of a buffer whose empty space is still borrowed (`Buffers::spare`).
+pub(crate) fn buffer_borrowed() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ResourceBusy,
+        "a buffer of the send is borrowed (Buffers::spare)",
+    )
+}
+
 /// OS error numbers carried in completions. The numbers differ by OS, so they are written per target OS, and
 /// tests check that they match the platform's values.
 mod errno {

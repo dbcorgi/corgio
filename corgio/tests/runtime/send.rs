@@ -1,4 +1,4 @@
-//! Sending: a send stops at a round's byte budget even while the socket stays writable.
+//! Sending: a send request writes at most a round's byte budget in a round even while the socket stays writable.
 
 use crate::common::*;
 use corgio::Builder;
@@ -20,9 +20,11 @@ fn server() -> Server {
     )
 }
 
-/// Catches a send that writes a whole large request in one round while the peer keeps reading. One request must
-/// end with a partial `Sent` after a round's bytes (one read's worth), as after a blocked write, and the rest must
-/// arrive when the handler sends it in a new request.
+/// Catches a send that writes a whole large request in one round while the peer keeps reading. No request may
+/// write more than a round's bytes (one read's worth); it ends with a partial `Sent` as after a blocked write, and
+/// the rest must arrive whole and in order when the handler sends it in new requests. How much the OS takes in
+/// one write is up to the OS, so only the upper bound is checked per request, and that some request stopped
+/// exactly at it.
 #[test]
 fn a_send_ends_after_a_rounds_bytes_while_the_socket_stays_writable() {
     static DATA: [u8; 4 << 20] = [0x5a; 4 << 20];
@@ -52,7 +54,7 @@ fn a_send_ends_after_a_rounds_bytes_while_the_socket_stays_writable() {
     });
 
     let mut sent = 0;
-    let mut first = true;
+    let mut at_budget = 0;
     while sent < DATA.len() {
         let offset = sent;
         server.post(0, move |_t, cx| cx.send_static(sock, &DATA[offset..], 1));
@@ -60,16 +62,14 @@ fn a_send_ends_after_a_rounds_bytes_while_the_socket_stays_writable() {
             Seen::Sent(1, Ok(n)) => {
                 assert!(n > 0, "a send wrote nothing while the socket was writable");
                 assert!(n <= ROUND, "a send wrote {n} bytes in one round");
-                if first {
-                    assert_eq!(n, ROUND, "the first send did not stop at a round's budget");
-                    first = false;
-                }
+                at_budget += usize::from(n == ROUND);
                 sent += n;
             }
             other => panic!("after {sent} bytes: {other:?}"),
         }
     }
     assert_eq!(reader.join().unwrap(), DATA.len());
+    assert!(at_budget > 0, "no send stopped at a round's budget");
     server.runtime.stop();
     server.runtime.join().unwrap();
 }
