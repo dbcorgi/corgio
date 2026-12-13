@@ -153,7 +153,10 @@
 //! - **Accept errors.** The errors treated as affecting only one connection and skipped without pausing (errors
 //!   for which [`Handler::accept_error`] is not called) differ by OS. On Linux and macOS they are ECONNABORTED,
 //!   ECONNRESET, ECONNREFUSED, EPERM, and the network errors of that connection that Linux returns from accept;
-//!   on Windows they are WSAECONNRESET, WSAECONNABORTED, and WSAECONNREFUSED.
+//!   on Windows they are WSAECONNRESET, WSAECONNABORTED, and WSAECONNREFUSED. A connection the peer reset before
+//!   it was accepted also shows differently: Linux accepts it and its first receive fails, macOS accepts it in a
+//!   state the runtime recognises and drops without calling the handler (with any bytes sent before the reset),
+//!   and Windows fails the accept with WSAECONNRESET.
 //! - **Error numbers.** The values of `std::io::Error::raw_os_error` differ by OS. Compare with `ErrorKind`. The
 //!   numbers for cancellation and buffer shortage are given above.
 //! - **CPU pinning.** Pinning threads to CPUs with [`Placement::Cpus`] and [`Placement::Auto`] works only on

@@ -91,7 +91,8 @@ pub trait Handler {
     ///
     /// [`accepted`](Handler::accepted) does not always follow: if the thread that takes the connection cannot
     /// put it in its socket table, it gets [`accept_error`](Handler::accept_error) instead, and a runtime that is
-    /// stopping may deliver nothing.
+    /// stopping may deliver nothing. Nothing follows either for a connection the peer reset before it was
+    /// accepted, where the OS shows that only after the accept (macOS).
     ///
     /// The default implementation returns `None`.
     ///
@@ -133,7 +134,13 @@ pub trait Handler {
     ///
     /// It is not called for accept errors that affect only the one connection being accepted (such as a
     /// connection the peer dropped before it was accepted). The runtime skips that connection and accepts the
-    /// next one without pausing.
+    /// next one without pausing. What a connection the peer reset before it was accepted looks like depends on
+    /// the OS, but it is never an accept error:
+    ///
+    /// - Linux accepts it: [`accepted`](Handler::accepted) is called and its first receive fails.
+    /// - macOS accepts it and then refuses its socket options (IPv4), or returns no peer address for it (IPv6).
+    ///   The runtime drops it, with any bytes the client sent before the reset, and calls nothing.
+    /// - Windows reports it from the accept, and the runtime skips it.
     ///
     /// The default implementation does nothing.
     fn accept_error(
@@ -251,11 +258,11 @@ impl<M> Context<'_, M> {
     ///
     /// This thread's socket count already includes the connection: the accepting thread counts it when it
     /// chooses the thread to take it. So the count is not touched here unless the connection cannot be put in,
-    /// in which case it is subtracted. The count is never taken back in between, so a choice made after the
-    /// connection was counted does not miss it.
-    pub(crate) fn adopt(&mut self, stream: mio::net::TcpStream) -> io::Result<Sock> {
+    /// or is dropped because it is dead already (`Ok(None)`), in which case it is subtracted. The count is never
+    /// taken back in between, so a choice made after the connection was counted does not miss it.
+    pub(crate) fn adopt(&mut self, stream: mio::net::TcpStream) -> io::Result<Option<Sock>> {
         let adopted = self.socks.adopt(stream);
-        if adopted.is_err() {
+        if !matches!(adopted, Ok(Some(_))) {
             self.remove_source();
         }
         adopted

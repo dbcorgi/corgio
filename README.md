@@ -202,7 +202,7 @@ flowchart TB
 
 ### Event loop cycle
 
-A thread repeats the order below forever. Each round reads each socket once and delivers at most 256 completions, so timers, messages, and the run state are not delayed even when some connections have a lot to receive.
+A thread repeats the order below forever. Each round reads each socket once and delivers at most 256 completions, so timers, messages, and the run state are not delayed even when some connections have a lot to receive. After a read that filled its buffers (bulk data), the completions waiting are delivered before the next socket is read, so a handler that forwards what it received sends it right after the read; small reads are delivered together after every socket was read.
 
 ```mermaid
 flowchart LR
@@ -212,9 +212,8 @@ flowchart LR
   E --> A["Accept"]
   A --> M["Received<br/>messages"]
   M --> FR["File<br/>results"]
-  FR --> R["Read<br/>(each socket once)"]
-  R --> C["Deliver<br/>completions"]
-  C --> F["after_completions"]
+  FR --> R["Read each socket once;<br/>deliver completions<br/>(after a full read,<br/>and at the end)"]
+  R --> F["after_completions"]
   F --> P
 ```
 
