@@ -189,7 +189,8 @@ impl<M> Handle<M> {
     ///
     /// Panics if a thread cannot be woken (which happens only when the OS resource the waker uses is broken).
     /// A wake is tried for every thread before the panic is raised with the first error, so a broken waker of one
-    /// thread does not keep the others from ending.
+    /// thread does not keep the others from ending. Calling it again afterwards does not wake again: the runtime
+    /// is stopped already.
     pub fn stop(&self) {
         if self.shared.state.swap(STOPPED, Ordering::Release) != STOPPED {
             // A wake is tried for every thread even if one fails: a thread left asleep would keep the runtime
@@ -233,7 +234,8 @@ impl<M> Handle<M> {
     ///
     /// Panics if a thread cannot be woken (which happens only when the OS resource the waker uses is broken).
     /// A wake is tried for every thread before the panic is raised with the first error, so a broken waker of one
-    /// thread does not keep the others from being woken.
+    /// thread does not keep the others from being woken. Calling it again afterwards does not wake again: the
+    /// request to stop listening is made already.
     pub fn stop_listening(&self) {
         if self
             .shared

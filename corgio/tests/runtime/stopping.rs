@@ -250,14 +250,16 @@ fn join_timeout_does_not_wait_for_thread_local_destructors() {
         .unwrap();
     runtime.stop();
     let start = std::time::Instant::now();
-    let joined = runtime.join_timeout(Duration::from_millis(200));
+    // Long enough for a slow machine to end the thread; the destructor keeps it past that until it is let go
+    // below, so an implementation that waits for it times out.
+    let joined = runtime.join_timeout(Duration::from_secs(5));
     let elapsed = start.elapsed();
     // The destructor ran (or runs) on the runtime thread; let it end.
     dropping.recv_timeout(TIMEOUT).unwrap();
     release.send(()).unwrap();
     joined.unwrap();
     assert!(
-        elapsed < Duration::from_secs(2),
-        "join_timeout(200 ms) took {elapsed:?}"
+        elapsed < Duration::from_secs(8),
+        "join_timeout(5 s) took {elapsed:?}"
     );
 }

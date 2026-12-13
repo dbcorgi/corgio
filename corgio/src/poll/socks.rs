@@ -31,8 +31,10 @@
 //! constant time.
 //! At the start of each round's reading, the sockets at the front of the wait queue are read, in order, while
 //! more than `RESERVED_BUFS` buffers are free. So buffers returned before the reading step (timers, messages,
-//! accepts) are read into in the same round, and those returned after it (completions, `after_completions`) in
-//! the next round, which runs without waiting ([`Socks::busy`]). A thread whose receives all wait sleeps in Poll.
+//! accepts) are read into in the same round. So are those returned in the completions the round delivers between
+//! reads (after a read that filled its buffers), by the sockets read after that. Those returned after the reading
+//! (the completions delivered at its end, `after_completions`) are read into in the next round, which runs without
+//! waiting ([`Socks::busy`]). A thread whose receives all wait sleeps in Poll.
 //!
 //! One read is one buffer, read with `read`. But if the socket's previous read filled the buffer it took, the
 //! next read fills up to `Sizes::read_bufs` buffers (`read_size / buffer_size`, fewer if fewer are free above
@@ -301,11 +303,13 @@ fn send_budget(sizes: &Sizes) -> usize {
 pub(crate) struct Reads {
     // The sockets of the read queue left to read in this round.
     queued: usize,
-    // Reading stops while this many completions wait to be delivered.
-    limit: usize,
+    // The round before was cut: this round reads whatever waits, up to a round's worth of completions of its own.
+    allowed: bool,
+    // The completions this round's reads have made.
+    made: usize,
     // The sockets of the wait queue have been read (or no buffer is free for them).
     waiting_done: bool,
-    // Reading stopped at `limit` with sockets left to read.
+    // Reading stopped at the round's limit with sockets left to read.
     cut: bool,
     // A socket was read.
     read: bool,
@@ -668,9 +672,11 @@ impl Socks {
     /// A round that stopped so is followed by one that reads up to a round's worth of new completions whatever
     /// waits already: completions the handler makes on the spot, file results, or accepted connections could
     /// otherwise keep a round's worth waiting round after round and shut reading out for good. That round counts
-    /// only what it reads, so it is bounded like any other, and the buffers stay bounded too, since a read takes
-    /// buffers only while more than the reserve is free. If that round reads nothing because no buffer is free,
-    /// the next round keeps the same allowance.
+    /// only the completions its own reads make, whatever is delivered between them, so it is bounded like any
+    /// other. It does not hand the allowance on: the round after it reads only while less than a round's worth
+    /// waits, so what the allowance added is delivered before more is read. (Handing it on let the completions
+    /// waiting grow by a round's worth every round until they held the whole pool, with many sockets in bulk.)
+    /// If that round reads nothing because no buffer is free, the next round keeps the same allowance.
     ///
     /// The reading is done one socket at a time ([`read_next`](Socks::read_next)). After a read that filled its
     /// buffers the loop delivers the completions that wait, while the round has deliveries left: a handler that
@@ -679,15 +685,11 @@ impl Socks {
     /// that did not fill its buffer the loop reads on, and what was read is delivered together: with small
     /// requests that keeps the peers' answers together and was 2–3 % faster in a closed-loop echo.
     pub(crate) fn begin_reads(&mut self) -> Reads {
-        let before = self.finished.len();
         Reads {
             // Only these are this round's; the ones queued during the round go behind them.
             queued: self.reads.len(),
-            limit: if self.reads_cut {
-                before + COMPLETION_BATCH
-            } else {
-                COMPLETION_BATCH
-            },
+            allowed: self.reads_cut,
+            made: 0,
             waiting_done: false,
             cut: false,
             read: false,
@@ -706,7 +708,7 @@ impl Socks {
                     reads.waiting_done = true;
                     continue;
                 }
-                if self.finished.len() >= reads.limit {
+                if self.reads_full(reads) {
                     reads.cut = self.waiting.len > 0;
                     reads.waiting_done = true;
                     continue;
@@ -721,7 +723,9 @@ impl Socks {
                     .expect("a waiting socket is live");
                 // A socket waits only with a receive armed and worth trying to read, and only a read clears
                 // either.
+                let before = self.finished.len();
                 Self::read_one(entry, &self.pool, &mut self.finished);
+                reads.made += self.finished.len() - before;
                 reads.full = entry.full;
                 entry.queue_read(sock, &mut self.reads);
                 reads.read = true;
@@ -730,7 +734,7 @@ impl Socks {
             if reads.queued == 0 {
                 return false;
             }
-            if self.finished.len() >= reads.limit {
+            if self.reads_full(reads) {
                 // The rest keep their `queued` flag and stay in front of the sockets read in this round.
                 reads.cut = true;
                 return false;
@@ -753,11 +757,23 @@ impl Socks {
                 self.pool.recv_bufs().defer();
                 continue;
             }
+            let before = self.finished.len();
             Self::read_one(entry, &self.pool, &mut self.finished);
+            reads.made += self.finished.len() - before;
             reads.full = entry.full;
             entry.queue_read(sock, &mut self.reads);
             reads.read = true;
             return true;
+        }
+    }
+
+    // Whether the round's reading must stop: with the allowance once its own reads have made a round's worth of
+    // completions, whatever was delivered meanwhile; otherwise while a round's worth waits.
+    fn reads_full(&self, reads: &Reads) -> bool {
+        if reads.allowed {
+            reads.made >= COMPLETION_BATCH
+        } else {
+            self.finished.len() >= COMPLETION_BATCH
         }
     }
 
@@ -766,7 +782,8 @@ impl Socks {
         // A round with the allowance that read nothing because no buffer was free keeps it: otherwise rounds that
         // alternate between too many waiting completions and no free buffer would never read.
         let starved = !reads.read && (self.waiting.len > 0 || !self.reads.is_empty());
-        self.reads_cut = reads.cut || (self.reads_cut && starved);
+        // A round that used the allowance does not hand it on ([`begin_reads`](Socks::begin_reads)).
+        self.reads_cut = (reads.cut && !reads.allowed) || (self.reads_cut && starved);
     }
 
     /// The whole of a round's reading with nothing delivered in between.
@@ -1088,7 +1105,7 @@ impl Engine for Socks {
 #[cfg(test)]
 mod tests {
     use super::{Bytes, Link, Part, Sending, Socks, WaitList, Waiter};
-    use crate::buf::{Buf, Sizes};
+    use crate::buf::{Buf, Sizes, RESERVED_BUFS};
     use crate::engine::{BufferStore, Engine};
     use crate::handler::Completion;
     use crate::poll::pool::Pool;
@@ -1275,6 +1292,48 @@ mod tests {
         );
         assert_eq!(socks.finished.len(), COMPLETION_BATCH);
         drop(peers);
+    }
+
+    /// Catches a round with the allowance that reads nothing because no buffer is free and drops the allowance:
+    /// the round after it would read only while less than a round's worth waits, so rounds that alternate between
+    /// too many waiting completions and no free buffer would never read.
+    #[test]
+    fn a_round_with_the_allowance_that_reads_nothing_keeps_it() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sizes = Sizes::default();
+        let poll = mio::Poll::new().unwrap();
+        let pool = Rc::new(Pool::new(sizes).unwrap());
+        let mut socks = Socks::new(poll.registry().try_clone().unwrap(), Rc::clone(&pool));
+        let (peer, stream) = socket_with(&listener, 1);
+        let sock = socks.insert(stream, true, true, None).unwrap();
+        socks.recv(sock, 1, false);
+        // A round's worth waits, and the round before was cut.
+        for _ in 0..COMPLETION_BATCH {
+            socks.push(0, Completion::Done(Ok(())));
+        }
+        socks.reads_cut = true;
+        // No buffer is free above the reserve.
+        let mut taken = Vec::new();
+        while pool.free() > RESERVED_BUFS {
+            taken.push(pool.take().unwrap());
+        }
+        socks.read_round();
+        assert_eq!(socks.finished.len(), COMPLETION_BATCH, "a socket was read");
+        assert!(
+            socks.reads_cut,
+            "the allowance was dropped by a round that read nothing"
+        );
+        // With buffers free again, the round reads whatever waits.
+        for bid in taken {
+            pool.give(bid);
+        }
+        socks.read_round();
+        assert_eq!(
+            socks.finished.len(),
+            COMPLETION_BATCH + 1,
+            "the socket was not read"
+        );
+        drop(peer);
     }
 
     /// Catches an empty send that waits for a write event when the socket is not writable after an earlier write

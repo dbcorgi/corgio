@@ -898,4 +898,45 @@ mod tests {
         }
         assert_eq!(result_limit(1000, true), FILE_RESULT_MIN);
     }
+
+    /// Catches a round with leftovers that turns the last of them and says the next round need not look: such a
+    /// round does not take the shared queue, and the wake flag was turned off before it, so a result put there
+    /// meanwhile would wait with no wake to come.
+    #[test]
+    fn a_round_with_leftovers_has_the_next_round_look_at_the_shared_queue() {
+        use crate::buf::Sizes;
+        use crate::poll::pool::Pool;
+        use std::rc::Rc;
+
+        let poll = mio::Poll::new().unwrap();
+        let pool = Rc::new(Pool::new(Sizes::default()).unwrap());
+        let mut socks = Socks::new(poll.registry().try_clone().unwrap(), pool);
+        let failed = || Done::Opened {
+            token: 1,
+            key: 0,
+            result: Err(io::Error::from(ErrorKind::NotFound)),
+        };
+        let shared = Arc::new(Mutex::new(VecDeque::from([failed()])));
+        let mut files = Files {
+            table: Slab::new(),
+            next_key: 0,
+            worker: Some(Worker {
+                jobs: mpsc::channel().0,
+                results: Arc::clone(&shared),
+                join: std::thread::spawn(|| {}),
+            }),
+            spawn: Box::new(|_, _| unreachable!("the worker is there")),
+            results: VecDeque::from([failed()]),
+            zero_round: false,
+        };
+        assert!(
+            files.collect(&mut socks),
+            "a round that did not look at the shared queue told the next not to"
+        );
+        assert!(files.results.is_empty());
+        assert_eq!(socks.waiting_completions(), 1);
+        // The next round looks and turns the result that waited in the shared queue.
+        assert!(!files.collect(&mut socks));
+        assert_eq!(socks.waiting_completions(), 2);
+    }
 }

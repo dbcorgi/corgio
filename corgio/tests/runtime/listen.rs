@@ -322,7 +322,8 @@ enum Flood {
 }
 
 // A handler that keeps the first connection it accepts and receives on it, and closes every later one at once,
-// as a server under load does. A message holds the thread until the sender lets it go.
+// as a server under load does. A message holds the thread until the sender lets it go and the kept connection
+// holds a byte.
 struct Refuser {
     seen: Sender<Flood>,
     kept: Option<Sock>,
@@ -357,9 +358,24 @@ impl Handler for Refuser {
         }
     }
 
-    fn message(&mut self, _cx: &mut Context<'_, Receiver<()>>, release: Receiver<()>) {
+    fn message(&mut self, cx: &mut Context<'_, Receiver<()>>, release: Receiver<()>) {
         self.seen.send(Flood::Blocked).unwrap();
         let _ = release.recv_timeout(TIMEOUT);
+        // The byte was written before the release, but under load it can reach the socket after the next Poll.
+        // Seeing it here, before Poll runs, makes that Poll report it with the connections.
+        let kept = self.kept.expect("the kept connection came first");
+        let deadline = Instant::now() + TIMEOUT;
+        let mut byte = [std::mem::MaybeUninit::<u8>::uninit()];
+        loop {
+            match socket2::SockRef::from(&cx.socket(kept).unwrap()).peek(&mut byte) {
+                Ok(1) => break,
+                Ok(_) => panic!("the kept connection ended"),
+                Err(e) if e.kind() == ErrorKind::WouldBlock => {}
+                Err(e) => panic!("peek: {e}"),
+            }
+            assert!(Instant::now() < deadline, "the byte never arrived");
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 }
 
@@ -388,8 +404,8 @@ fn closing_a_flood_of_connections_does_not_hold_up_a_socket_read() {
 
     // The thread is held while the flood's listening sockets open and every connection and the byte arrive. The
     // sockets opened with `Handle::listen` accept in the first round after the release without waiting for Poll
-    // to report them, and the byte's readiness was reported before the release, so that round finds them all
-    // whatever Poll batches.
+    // to report them, and the handler sees the byte in the socket before it lets the thread go, so the Poll of
+    // that round reports it: that round finds them all whatever Poll batches.
     let (release, held) = mpsc::channel();
     assert!(handle.send(0, held).is_ok());
     assert_eq!(events.recv_timeout(TIMEOUT).unwrap(), Flood::Blocked);
