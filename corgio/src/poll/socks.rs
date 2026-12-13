@@ -324,6 +324,11 @@ impl Socks {
         std::mem::take(&mut self.turn)
     }
 
+    /// How many completions wait to be delivered.
+    pub(crate) fn waiting_completions(&self) -> usize {
+        self.finished.len()
+    }
+
     fn push(&mut self, token: u64, completion: Completion) {
         push(&mut self.finished, token, completion);
     }

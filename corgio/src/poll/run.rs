@@ -1,12 +1,13 @@
 //! The event loop. Each thread uses its own Poll alone.
 //!
 //! One round goes like this: get a batch of events from Poll (without waiting if completions to deliver, sockets
-//! to read, receives waiting while buffers are free, a requested turn, messages, or connections to accept
-//! remain), check the run state (end on stop; close the listening sockets once on a request to stop listening),
-//! fire due timers, mark sockets from the events to move pending requests forward, accept on the listening
-//! sockets, take messages up to the limit, read the receives waiting for buffers while buffers are free and then
-//! each socket with a receive armed once, deliver completions up to the limit, and then call `after_completions`
-//! if anything was delivered to the handler in that round.
+//! to read, receives waiting while buffers are free, a requested turn, messages, file results, or connections to
+//! accept remain), check the run state (end on stop; close the listening sockets once on a request to stop
+//! listening), fire due timers, mark sockets from the events to move pending requests forward, accept on the
+//! listening sockets, take messages up to the limit, turn file results into completions while there is room for
+//! them, read the receives waiting for buffers while buffers are free and then each socket with a receive armed
+//! once, deliver completions up to the limit, and then call `after_completions` if anything was delivered to the
+//! handler in that round.
 //!
 //! Waiting and the message limit come from `wait` (`wait::wait`, `wait::poll_timeout`, `INBOX_BATCH`). The run
 //! state is loaded once per round, only right after returning from Poll.

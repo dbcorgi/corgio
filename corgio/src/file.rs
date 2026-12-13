@@ -87,9 +87,14 @@ impl<T> fmt::Display for FileBusy<T> {
 
 impl<T> std::error::Error for FileBusy<T> {}
 
-// The limit on file results turned into completions in one round: half of a round's completions. The sockets are
-// not read while a round's worth of completions waits, so the other half is left for what the sockets read.
-const FILE_RESULT_BATCH: usize = COMPLETION_BATCH / 2;
+// File results are turned into completions only up to this many completions waiting to be delivered: half of a
+// round's worth. The sockets are not read while a whole round's worth waits, so the other half is left for
+// what the sockets read.
+const FILE_RESULT_ROOM: usize = COMPLETION_BATCH / 2;
+
+// The file results turned into completions in a round even when that many completions wait already, so that
+// completions the handler keeps making on the spot cannot hold the file results up for good.
+const FILE_RESULT_MIN: usize = 16;
 
 /// One open file in the table.
 struct Entry {
@@ -339,10 +344,11 @@ impl Files {
         Ok(())
     }
 
-    /// Applies the results the file thread has finished, oldest first and at most [`FILE_RESULT_BATCH`] of them:
-    /// fills slots for opened files, and queues each completion in the socket table's completion queue. Returns
-    /// whether results are left for the next round, which must then not wait. The pending mark of a file whose
-    /// request ended is cleared when that completion is delivered ([`ended`](Files::ended)).
+    /// Applies the results the file thread has finished, oldest first: fills slots for opened files, and queues
+    /// each completion in the socket table's completion queue. It stops when [`FILE_RESULT_ROOM`] completions
+    /// wait to be delivered, but applies at least [`FILE_RESULT_MIN`] results. Returns whether results are left
+    /// for the next round, which must then not wait. The pending mark of a file whose request ended is cleared
+    /// when that completion is delivered ([`ended`](Files::ended)).
     pub(crate) fn collect(&mut self, socks: &mut Socks) -> bool {
         let Some(worker) = &self.worker else {
             return false;
@@ -359,7 +365,10 @@ impl Files {
                 self.results.append(&mut queued);
             }
         }
-        for _ in 0..FILE_RESULT_BATCH {
+        let limit = FILE_RESULT_ROOM
+            .saturating_sub(socks.waiting_completions())
+            .max(FILE_RESULT_MIN);
+        for _ in 0..limit {
             let Some(result) = self.results.pop_front() else {
                 break;
             };
