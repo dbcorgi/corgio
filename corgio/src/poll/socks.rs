@@ -22,7 +22,7 @@
 //! Even when a request finishes on the spot, its completion is only queued, and the loop delivers it after the
 //! request method returns.
 //!
-//! Each socket in the read queue is read once per round ([`Socks::read_round`]).
+//! Each socket in the read queue is read once per round ([`Socks::read_next`]).
 //!
 //! A read takes buffers only while more than [`RESERVED_BUFS`] are free; the rest are left to `alloc`. A socket
 //! about to read when no more are free goes to the back of the wait queue (`waiting`) and leaves the read queue.
@@ -48,6 +48,7 @@ use crate::buf::{Buf, BufferStats, Sizes, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE, RESE
 use crate::engine::{BufferStore, Engine};
 use crate::file::FileId;
 use crate::handler::Completion;
+use crate::poll::listen::is_per_connection;
 use crate::poll::pool::Pool;
 use crate::poll::run::COMPLETION_BATCH;
 use crate::slab::Slab;
@@ -296,6 +297,22 @@ fn send_budget(sizes: &Sizes) -> usize {
     (sizes.read_bufs * sizes.buffer).max(2 * sizes.buffer)
 }
 
+/// The state of one round's reading ([`Socks::begin_reads`]).
+pub(crate) struct Reads {
+    // The sockets of the read queue left to read in this round.
+    queued: usize,
+    // Reading stops while this many completions wait to be delivered.
+    limit: usize,
+    // The sockets of the wait queue have been read (or no buffer is free for them).
+    waiting_done: bool,
+    // Reading stopped at `limit` with sockets left to read.
+    cut: bool,
+    // A socket was read.
+    read: bool,
+    // The last read filled the buffers it took: the socket carries bulk data.
+    pub(crate) full: bool,
+}
+
 pub(crate) struct Socks {
     registry: Registry,
     table: Slab<Entry>,
@@ -425,9 +442,21 @@ impl Socks {
     /// except on Windows: in many protocols the server speaks first, so a first read would only find nothing,
     /// and registering the socket brings a read event for bytes that came before it (epoll and kqueue report a
     /// state that already holds). On Windows `mio` emulates the events, and reading counts as worth trying.
-    pub(crate) fn adopt(&mut self, stream: TcpStream) -> io::Result<Sock> {
-        stream.set_nodelay(true)?;
-        self.insert(stream, cfg!(windows), true, None)
+    ///
+    /// `Ok(None)` is a connection that is dead already and is dropped: macOS refuses socket options on a
+    /// connection the peer reset before it was accepted (`EINVAL`), and the reset waits as the socket's pending
+    /// error. Only that pending error is judged ([`is_per_connection`]). A failure of the option itself (`EPERM`
+    /// from a security policy, say) leaves no pending error, would hit every connection, and is always returned;
+    /// a pending error that is not limited to one connection is returned in place of the option's.
+    pub(crate) fn adopt(&mut self, stream: TcpStream) -> io::Result<Option<Sock>> {
+        if let Err(error) = stream.set_nodelay(true) {
+            return match stream.take_error() {
+                Ok(Some(pending)) if is_per_connection(&pending) => Ok(None),
+                Ok(Some(pending)) => Err(pending),
+                Ok(None) | Err(_) => Err(error),
+            };
+        }
+        self.insert(stream, cfg!(windows), true, None).map(Some)
     }
 
     /// Sets the flags from a readiness event on the socket, and advances the waiting requests (connect, send,
@@ -642,40 +671,73 @@ impl Socks {
     /// only what it reads, so it is bounded like any other, and the buffers stay bounded too, since a read takes
     /// buffers only while more than the reserve is free. If that round reads nothing because no buffer is free,
     /// the next round keeps the same allowance.
-    pub(crate) fn read_round(&mut self) {
-        // Only these are this round's; the ones queued below go behind them.
-        let queued = self.reads.len();
+    ///
+    /// The reading is done one socket at a time ([`read_next`](Socks::read_next)). After a read that filled its
+    /// buffers the loop delivers the completions that wait, while the round has deliveries left: a handler that
+    /// forwards bulk data then sends it right after the read, while the bytes are still in the cache. Reading
+    /// every socket first and sending afterwards cost 15–25 % more CPU per byte in bulk transfer. After a read
+    /// that did not fill its buffer the loop reads on, and what was read is delivered together: with small
+    /// requests that keeps the peers' answers together and was 2–3 % faster in a closed-loop echo.
+    pub(crate) fn begin_reads(&mut self) -> Reads {
         let before = self.finished.len();
-        let limit = if self.reads_cut {
-            before + COMPLETION_BATCH
-        } else {
-            COMPLETION_BATCH
-        };
-        let mut cut = false;
-        while self.pool.free() > RESERVED_BUFS {
-            if self.finished.len() >= limit {
-                cut = self.waiting.len > 0;
-                break;
-            }
-            let Some(sock) = self.waiting.pop_front(&mut self.table) else {
-                break;
-            };
-            let entry = self
-                .table
-                .get_mut(sock.key())
-                .expect("a waiting socket is live");
-            // A socket waits only with a receive armed and worth trying to read, and only a read clears either.
-            Self::read_one(entry, &self.pool, &mut self.finished);
-            entry.queue_read(sock, &mut self.reads);
+        Reads {
+            // Only these are this round's; the ones queued during the round go behind them.
+            queued: self.reads.len(),
+            limit: if self.reads_cut {
+                before + COMPLETION_BATCH
+            } else {
+                COMPLETION_BATCH
+            },
+            waiting_done: false,
+            cut: false,
+            read: false,
+            full: false,
         }
-        for _ in 0..queued {
-            if self.finished.len() >= limit {
-                // The rest keep their `queued` flag and stay in front of the sockets read in this round.
-                cut = true;
-                break;
+    }
+
+    /// Reads the next socket of the round `reads` and returns `true`, or returns `false` when the round's reading
+    /// is over. `reads.full` then tells whether the read filled the buffers it took. The loop may deliver
+    /// completions between the reads ([`begin_reads`](Socks::begin_reads)), so the handler may have changed any
+    /// socket since the last call: one closed or with its receive taken back is passed over.
+    pub(crate) fn read_next(&mut self, reads: &mut Reads) -> bool {
+        loop {
+            if !reads.waiting_done {
+                if self.pool.free() <= RESERVED_BUFS {
+                    reads.waiting_done = true;
+                    continue;
+                }
+                if self.finished.len() >= reads.limit {
+                    reads.cut = self.waiting.len > 0;
+                    reads.waiting_done = true;
+                    continue;
+                }
+                let Some(sock) = self.waiting.pop_front(&mut self.table) else {
+                    reads.waiting_done = true;
+                    continue;
+                };
+                let entry = self
+                    .table
+                    .get_mut(sock.key())
+                    .expect("a waiting socket is live");
+                // A socket waits only with a receive armed and worth trying to read, and only a read clears
+                // either.
+                Self::read_one(entry, &self.pool, &mut self.finished);
+                reads.full = entry.full;
+                entry.queue_read(sock, &mut self.reads);
+                reads.read = true;
+                return true;
             }
+            if reads.queued == 0 {
+                return false;
+            }
+            if self.finished.len() >= reads.limit {
+                // The rest keep their `queued` flag and stay in front of the sockets read in this round.
+                reads.cut = true;
+                return false;
+            }
+            reads.queued -= 1;
             let Some(sock) = self.reads.pop_front() else {
-                break;
+                return false;
             };
             let Some(entry) = self.table.get_mut(sock.key()) else {
                 continue;
@@ -692,13 +754,27 @@ impl Socks {
                 continue;
             }
             Self::read_one(entry, &self.pool, &mut self.finished);
+            reads.full = entry.full;
             entry.queue_read(sock, &mut self.reads);
+            reads.read = true;
+            return true;
         }
+    }
+
+    /// Ends the round's reading.
+    pub(crate) fn end_reads(&mut self, reads: Reads) {
         // A round with the allowance that read nothing because no buffer was free keeps it: otherwise rounds that
         // alternate between too many waiting completions and no free buffer would never read.
-        let starved =
-            self.finished.len() == before && (self.waiting.len > 0 || !self.reads.is_empty());
-        self.reads_cut = cut || (self.reads_cut && starved);
+        let starved = !reads.read && (self.waiting.len > 0 || !self.reads.is_empty());
+        self.reads_cut = reads.cut || (self.reads_cut && starved);
+    }
+
+    /// The whole of a round's reading with nothing delivered in between.
+    #[cfg(test)]
+    pub(crate) fn read_round(&mut self) {
+        let mut reads = self.begin_reads();
+        while self.read_next(&mut reads) {}
+        self.end_reads(reads);
     }
 
     /// Reads the socket of `entry` once, and puts the completions in `finished`. More than [`RESERVED_BUFS`]

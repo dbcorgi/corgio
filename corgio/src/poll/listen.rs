@@ -201,6 +201,10 @@ mod errno {
 /// Whether an error from accept is limited to the one connection being accepted. If so, only that connection is
 /// skipped and the next connection is accepted right away. Otherwise (running out of file descriptors or memory,
 /// and the like), accepting pauses and then resumes.
+///
+/// The same list judges the pending error (`SO_ERROR`) of a connection whose `TCP_NODELAY` failed right after
+/// the accept (`Socks::adopt`): accept(2) documents these as network errors pending on the new socket, which is
+/// what that value is.
 pub(crate) fn is_per_connection(error: &io::Error) -> bool {
     error
         .raw_os_error()
@@ -350,6 +354,15 @@ impl Listener {
             // connection.
             Err(error) if error.kind() == ErrorKind::Interrupted => Accept::Skipped,
             Err(error) if is_per_connection(&error) => Accept::Skipped,
+            // macOS returns no peer address for an IPv6 connection the peer reset before it was accepted. `mio`
+            // reports that as `InvalidInput` without an OS error, after closing the connection, so only that
+            // connection is affected. An error of the listening socket itself always carries an OS error.
+            #[cfg(target_os = "macos")]
+            Err(error)
+                if error.raw_os_error().is_none() && error.kind() == ErrorKind::InvalidInput =>
+            {
+                Accept::Skipped
+            }
             Err(error) => Accept::Failed(error),
         }
     }

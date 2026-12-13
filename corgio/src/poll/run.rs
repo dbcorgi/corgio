@@ -6,9 +6,9 @@
 //! listening), fire due timers, mark sockets from the events to move pending requests forward, accept on the
 //! listening sockets while there is room for their completions, take messages up to the limit, turn file results
 //! into completions while there is room for them (and a few after a round that turned none), read the receives
-//! waiting for buffers while buffers are free and then each socket with a receive armed once, deliver
-//! completions up to the limit, and then call `after_completions` if anything was delivered to the handler in
-//! that round.
+//! waiting for buffers while buffers are free and then each socket with a receive armed once, delivering the
+//! completions that wait after each read that filled its buffers and at the end, up to the limit, and then call
+//! `after_completions` if anything was delivered to the handler in that round.
 //!
 //! Waiting and the message limit come from `wait` (`wait::wait`, `wait::poll_timeout`, `INBOX_BATCH`). The run
 //! state is loaded once per round, only right after returning from Poll.
@@ -411,18 +411,31 @@ impl<M> Prepared<M> {
                 }
             }
 
-            cx.socks.read_round();
-
-            for _ in 0..COMPLETION_BATCH {
-                let Some(finished) = cx.socks.pop() else {
-                    break;
-                };
-                if let Some(file) = finished.file {
-                    cx.files.ended(file);
+            // Reads the sockets one by one. After a read that filled its buffers (bulk data), delivers what waits
+            // right away, so that a handler sends what it received while the bytes are in the cache; otherwise
+            // reads on and delivers at the end. Completions are delivered oldest first whatever made them, up to
+            // the round's limit; reading goes on after that only until a round's worth waits (`Socks::read_next`).
+            let mut reads = cx.socks.begin_reads();
+            let mut left = COMPLETION_BATCH;
+            let mut more = true;
+            while more {
+                more = cx.socks.read_next(&mut reads);
+                if more && !reads.full {
+                    continue;
                 }
-                handler.completed(&mut cx, finished.token, finished.completion);
-                delivered = true;
+                while left > 0 {
+                    let Some(finished) = cx.socks.pop() else {
+                        break;
+                    };
+                    if let Some(file) = finished.file {
+                        cx.files.ended(file);
+                    }
+                    handler.completed(&mut cx, finished.token, finished.completion);
+                    delivered = true;
+                    left -= 1;
+                }
             }
+            cx.socks.end_reads(reads);
 
             if delivered {
                 handler.after_completions(&mut cx);
@@ -483,8 +496,7 @@ fn accept<H: Handler>(
             .accept_one(handle, thread, count_sources, place)
         {
             Accept::Local(stream) => {
-                deliver(handler, cx, index, stream);
-                delivered = true;
+                delivered |= deliver(handler, cx, index, stream);
             }
             Accept::Remote { thread, stream } => {
                 listen::hand_over(cx.handle, cx.count_sources, thread, index, stream)
@@ -503,17 +515,20 @@ fn accept<H: Handler>(
     delivered
 }
 
-/// Puts a connection this thread takes into the socket table and gives it to the handler.
+/// Puts a connection this thread takes into the socket table and gives it to the handler. Returns whether the
+/// handler was called: it is not for a connection that is dead already, which is dropped.
 fn deliver<H: Handler>(
     handler: &mut H,
     cx: &mut Context<'_, H::Message>,
     listener: usize,
     stream: TcpStream,
-) {
+) -> bool {
     match cx.adopt(stream) {
-        Ok(sock) => handler.accepted(cx, listener, sock),
+        Ok(Some(sock)) => handler.accepted(cx, listener, sock),
+        Ok(None) => return false,
         Err(error) => handler.accept_error(cx, listener, error),
     }
+    true
 }
 
 /// Takes messages from the message queue up to the limit and gives them to the handler. A listening socket
@@ -549,8 +564,7 @@ pub(crate) fn open_mail<H: Handler>(
         }
         match inbox.try_recv() {
             Ok(Mail::Accepted { listener, stream }) => {
-                deliver(handler, cx, listener, stream);
-                opened = true;
+                opened |= deliver(handler, cx, listener, stream);
             }
             Ok(Mail::Listen(mut listener)) => {
                 // After a request to stop listening, or a stop, the socket is dropped, which closes it.
@@ -1179,6 +1193,57 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
 
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+
+    /// Defect caught: a connection dropped because the peer reset it before it was accepted keeps its place in
+    /// the socket count, on the thread that accepted it or on a thread it was handed to. Only macOS drops such a
+    /// connection after the accept; Linux hands it to the handler.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_connection_dropped_as_reset_gives_its_count_back() {
+        let (runtime, seen) = start(
+            Builder::new()
+                .threads(2)
+                .balance(Balance::FewestSources)
+                .listen("127.0.0.1:0".parse().unwrap()),
+        );
+        let addr = runtime.local_addrs()[0];
+        // Both threads are held, so every client below waits in the accept queue until they are let go.
+        let mut releases = Vec::new();
+        for thread in 0..2 {
+            let (started, holding) = mpsc::channel();
+            let (release, held) = mpsc::channel::<()>();
+            let job = Job(Box::new(move |_probe, _cx| {
+                started.send(()).unwrap();
+                let _ = held.recv_timeout(TIMEOUT);
+            }));
+            assert!(runtime.handle().send(thread, job).is_ok());
+            holding.recv_timeout(TIMEOUT).unwrap();
+            releases.push(release);
+        }
+        for _ in 0..4 {
+            let client = TcpStream::connect(addr).unwrap();
+            socket2::SockRef::from(&client)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(client);
+        }
+        let mut live = TcpStream::connect(addr).unwrap();
+        live.write_all(b"live").unwrap();
+        for release in releases {
+            release.send(()).unwrap();
+        }
+
+        // The live connection is the last in the accept queue: once its bytes arrive, the four before it were
+        // accepted, and those handed to the other thread are in its mail, ahead of the calls below.
+        assert_eq!(seen.recv_timeout(TIMEOUT).unwrap(), b"live");
+        call(&runtime, 0, |_probe, _cx| ());
+        call(&runtime, 1, |_probe, _cx| ());
+        assert_eq!(counts(&runtime).iter().sum::<usize>(), 1);
+
+        drop(live);
         runtime.stop();
         runtime.join().unwrap();
     }
