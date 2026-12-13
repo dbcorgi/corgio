@@ -93,9 +93,23 @@ impl<T> std::error::Error for FileBusy<T> {}
 const FILE_RESULT_ROOM: usize = COMPLETION_BATCH / 2;
 
 // The file results turned into completions in a round even when that many completions wait already, so that
-// completions the handler keeps making on the spot do not hold the file results up. They still stop one short of
-// a whole round's worth: file results never close a round to the sockets' reads.
+// the completions a handler makes on the spot (a send that ends at once, a request on a dead number) do not
+// take all of the file results' share. It gives way to the sockets' reads: file results stop one short of a
+// whole round's worth of waiting completions, so with 240 or more waiting fewer than 16 are turned, and with
+// 255 or more none are. A handler that keeps that many waiting round after round holds the file results up
+// for as long as it does.
+//
+// A handler that answers each file completion with one completion made on the spot sees the share swing between
+// rounds (128, then 16, then 112, ...), because what it made in one round is what waits in the next.
 const FILE_RESULT_MIN: usize = 16;
+
+/// How many file results a round turns into completions when `waiting` completions wait to be delivered.
+fn result_limit(waiting: usize) -> usize {
+    FILE_RESULT_ROOM
+        .saturating_sub(waiting)
+        .max(FILE_RESULT_MIN)
+        .min((COMPLETION_BATCH - 1).saturating_sub(waiting))
+}
 
 /// One open file in the table.
 struct Entry {
@@ -346,9 +360,8 @@ impl Files {
     }
 
     /// Applies the results the file thread has finished, oldest first: fills slots for opened files, and queues
-    /// each completion in the socket table's completion queue. It stops when [`FILE_RESULT_ROOM`] completions
-    /// wait to be delivered, but applies at least [`FILE_RESULT_MIN`] results while fewer than a round's worth
-    /// of completions wait after each. Returns whether results are left for the next round, which must then not
+    /// each completion in the socket table's completion queue, as many as [`result_limit`] allows for the
+    /// completions that wait already. Returns whether results are left for the next round, which must then not
     /// wait. The pending mark of a file whose request ended is cleared when that completion is delivered
     /// ([`ended`](Files::ended)).
     pub(crate) fn collect(&mut self, socks: &mut Socks) -> bool {
@@ -367,12 +380,7 @@ impl Files {
                 self.results.append(&mut queued);
             }
         }
-        let waiting = socks.waiting_completions();
-        let limit = FILE_RESULT_ROOM
-            .saturating_sub(waiting)
-            .max(FILE_RESULT_MIN)
-            .min((COMPLETION_BATCH - 1).saturating_sub(waiting));
-        for _ in 0..limit {
+        for _ in 0..result_limit(socks.waiting_completions()) {
             let Some(result) = self.results.pop_front() else {
                 break;
             };
@@ -810,4 +818,36 @@ fn past_the_limit(offset: u64, len: usize) -> bool {
 /// The error of a write or a read that would end past the largest file offset.
 fn too_far() -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, "offset is too large")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Catches a limit that does not shrink with the completions that wait, that drops below the minimum while
+    /// there is room for it, or that lets file results bring the waiting completions to a whole round's worth.
+    #[test]
+    fn the_result_limit_follows_the_waiting_completions() {
+        for (waiting, limit) in [
+            (0, 128),
+            (1, 127),
+            (112, 16),
+            (127, 16),
+            (128, 16),
+            (239, 16),
+            (240, 15),
+            (254, 1),
+            (255, 0),
+            (256, 0),
+            (1000, 0),
+        ] {
+            assert_eq!(result_limit(waiting), limit, "{waiting} waiting");
+        }
+        for waiting in 0..COMPLETION_BATCH {
+            assert!(
+                waiting + result_limit(waiting) < COMPLETION_BATCH,
+                "{waiting} waiting"
+            );
+        }
+    }
 }

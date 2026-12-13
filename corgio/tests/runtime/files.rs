@@ -1159,6 +1159,75 @@ fn a_pile_of_file_results_does_not_hold_up_a_socket_read() {
     server.runtime.join().unwrap();
 }
 
+/// Catches file results that take a fixed share of the round whatever waits already: with completions made on
+/// the spot waiting, a fixed half would fill the round, and the sockets would not be read until the rounds after.
+#[test]
+fn file_results_leave_room_when_other_completions_wait() {
+    use std::io::Write;
+
+    let _guard = files_test();
+    const PILE: usize = 1000;
+    // Completions made on the spot: more than half a round's worth, less than a whole one.
+    const ON_THE_SPOT: usize = 200;
+    let dir = TempDir::new("room");
+    let missing = dir.path().join("missing");
+    let marker = dir.path().join("marker");
+    let server = Server::start(1);
+    // A dead number: a request on it ends on the spot with `NotFound`.
+    let dead = open(&server, &dir.path().join("dead"), 8);
+    server.call(0, move |_, cx| cx.close_file(dead, 9).unwrap());
+    assert!(matches!(server.next(), Seen::Done(9, Ok(()))));
+    let (mut client, sock) = server.accept();
+    client.write_all(b"x").unwrap();
+    // One more trip through the loop, so that it has seen the byte arrive before the call below.
+    server.call(0, |_, _| ());
+
+    server.call(0, move |_, cx| {
+        cx.recv(sock, 7);
+        for _ in 0..ON_THE_SPOT {
+            cx.sync_file(dead, 3).unwrap();
+        }
+        for _ in 0..PILE {
+            cx.open_file(missing.clone(), read_only(), 1);
+        }
+        cx.open_file(marker.clone(), create(), 2);
+        let start = std::time::Instant::now();
+        while !marker.exists() {
+            assert!(
+                start.elapsed() < TIMEOUT,
+                "the file thread did not reach the marker"
+            );
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
+
+    // The failed opens seen before and after the byte.
+    let (mut before, mut after) = (0, 0);
+    let (mut on_the_spot, mut received, mut marked) = (0, false, false);
+    while before + after < PILE || on_the_spot < ON_THE_SPOT || !received || !marked {
+        match server.next() {
+            Seen::Synced(3, Err(_)) => on_the_spot += 1,
+            Seen::Opened(1, Err(_)) if received => after += 1,
+            Seen::Opened(1, Err(_)) => before += 1,
+            Seen::Opened(2, Ok(_)) => marked = true,
+            Seen::Recv(7, Ok(Some(bytes)), _) => {
+                assert_eq!(bytes, b"x");
+                received = true;
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    // A fixed half fills the first round (200 + 128), so the byte would come behind 256 file results or more.
+    // With the room left, 16 file results go before it, or 144 if the byte is read a round later.
+    assert!(
+        before < ON_THE_SPOT,
+        "{before} file results were delivered before the byte"
+    );
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
 /// Catches a runtime that waits forever at stop because the file thread does not end while a write is pending.
 #[test]
 fn stopping_with_a_write_pending_joins() {
