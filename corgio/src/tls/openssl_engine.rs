@@ -16,16 +16,20 @@ use std::io::{self, ErrorKind, Read, Write};
 const PLAINTEXT_LIMIT: usize = 16 * 1024;
 // The most ciphertext taken at a time. It bounds what decrypting one piece adds over `PLAINTEXT_LIMIT`.
 const TAKE_LIMIT: usize = 16 * 1024;
-// The room made for one `ssl_read`: the largest plaintext of one record.
+// The room kept for one `ssl_read`: the largest plaintext of one record. It is made once and reused, so it is
+// the extra the session holds, not the zeroing cost of every read.
 const RECORD_PLAINTEXT: usize = 16 * 1024;
 
 /// The session of a stream that ran on OpenSSL, taken out by
 /// [`TlsStream::into_parts`](super::TlsStream::into_parts) inside [`Session`](super::Session).
 pub struct OpensslSession {
     stream: SslStream<Memory>,
-    // Decrypted plaintext; the bytes before `read_at` were already read.
+    // Plaintext room: the bytes between `read_at` and `plaintext_len` were decrypted and not read. The bytes from
+    // `plaintext_len` on are the room for the next `ssl_read`, which an earlier read initialized once; keeping it
+    // means a read that only finds `WANT_READ` does not zero-fill and throw away 16 KiB first.
     plaintext: Vec<u8>,
     read_at: usize,
+    plaintext_len: usize,
     // The handshake finished.
     established: bool,
     // The peer's close_notify was received.
@@ -54,6 +58,7 @@ impl OpensslSession {
             stream,
             plaintext: Vec::new(),
             read_at: 0,
+            plaintext_len: 0,
             established: false,
             peer_closed: false,
             limit: DEFAULT_BUFFER_LIMIT,
@@ -69,7 +74,7 @@ impl OpensslSession {
 
     /// Plaintext the session decrypted and the handler did not read.
     pub fn plaintext(&self) -> &[u8] {
-        &self.plaintext[self.read_at..]
+        &self.plaintext[self.read_at..self.plaintext_len]
     }
 
     /// Ciphertext the session produced and the stream did not send.
@@ -101,18 +106,26 @@ impl OpensslSession {
                 Err(error) => return Err(tls_error(error)),
             }
         }
+        // The plaintext room is kept and reused, so the bytes still unread are moved to its front.
         if self.read_at > 0 {
-            self.plaintext.drain(..self.read_at);
+            self.plaintext
+                .copy_within(self.read_at..self.plaintext_len, 0);
+            self.plaintext_len -= self.read_at;
             self.read_at = 0;
         }
         while !self.peer_closed {
-            let len = self.plaintext.len();
-            self.plaintext.resize(len + RECORD_PLAINTEXT, 0);
-            let read = self.stream.ssl_read(&mut self.plaintext[len..]);
-            self.plaintext
-                .truncate(len + read.as_ref().map_or(0, |n| *n));
+            // Grow only for room that was never filled. `resize` zero-fills the new tail alone, not the room an
+            // earlier read already filled.
+            if self.plaintext.len() - self.plaintext_len < RECORD_PLAINTEXT {
+                self.plaintext
+                    .resize(self.plaintext_len + RECORD_PLAINTEXT, 0);
+            }
+            let room = self.plaintext.len();
+            let read = self
+                .stream
+                .ssl_read(&mut self.plaintext[self.plaintext_len..room]);
             match read {
-                Ok(_) => {}
+                Ok(n) => self.plaintext_len += n,
                 Err(error) if error.code() == ErrorCode::ZERO_RETURN => self.peer_closed = true,
                 Err(error) if wants_more(&error) => break,
                 Err(error) => return Err(tls_error(error)),
@@ -160,9 +173,9 @@ impl OpensslSession {
             let n = plaintext.len().min(buf.len());
             buf[..n].copy_from_slice(&plaintext[..n]);
             self.read_at += n;
-            if self.read_at == self.plaintext.len() {
-                self.plaintext.clear();
+            if self.read_at == self.plaintext_len {
                 self.read_at = 0;
+                self.plaintext_len = 0;
             }
             return Ok(n);
         }
@@ -434,5 +447,65 @@ mod tests {
             kept <= 64 * 1024,
             "{kept} bytes of received ciphertext kept"
         );
+    }
+
+    // Defect this test catches: every `ssl_read` grew the plaintext vector to `len + 16 KiB` and shrank it back,
+    // so each call zero-filled 16 KiB, including the call that only found `WANT_READ`. Now the room is
+    // initialized once and the valid plaintext is tracked apart from it. A call that only needs more ciphertext
+    // must leave the room's bytes as they were; reading part of each record before the next arrives makes the
+    // session move the unread tail to the front of that room, so a wrong valid length loses or duplicates bytes.
+    #[test]
+    fn a_read_that_only_needs_more_keeps_the_plaintext_room() {
+        let (mut server, mut client) = pair();
+        let mut got = Vec::new();
+        let mut buf = [0; 64];
+        // Reads every record out, so no tail is left and a `WANT_READ` read may touch only the room.
+        for round in 0..64u8 {
+            let message = vec![round; 1000];
+            assert_eq!(server.write(&message).unwrap(), message.len());
+            carry(&mut server, &mut client);
+            while !client.plaintext().is_empty() {
+                let n = client.plaintext().len().min(buf.len());
+                assert_eq!(client.read(&mut buf[..n]).unwrap(), n);
+                got.extend_from_slice(&buf[..n]);
+            }
+            // No zero-fill produces this byte, so it shows whether the read below filled the room again.
+            // Every plaintext byte was read, so what follows `read_at` is room alone, in both versions.
+            let room = client.plaintext.len() - client.read_at;
+            assert!(
+                room >= RECORD_PLAINTEXT,
+                "only {room} bytes of plaintext room left"
+            );
+            client.plaintext[client.read_at..].fill(0xAA);
+            // Nothing new arrived: this read ends with `WANT_READ`.
+            client.process().unwrap();
+            assert!(
+                client.plaintext[client.read_at..]
+                    .iter()
+                    .all(|&byte| byte == 0xAA),
+                "a read that only needed more ciphertext zero-filled the plaintext room"
+            );
+        }
+        // Leaves a three-byte tail unread each round, so the next `process` moves it to the front of the room.
+        for round in 0..64u8 {
+            let message = vec![100 + round; 1000];
+            assert_eq!(server.write(&message).unwrap(), message.len());
+            carry(&mut server, &mut client);
+            while client.plaintext().len() > 3 {
+                let n = (client.plaintext().len() - 3).min(buf.len());
+                assert_eq!(client.read(&mut buf[..n]).unwrap(), n);
+                got.extend_from_slice(&buf[..n]);
+            }
+        }
+        while !client.plaintext().is_empty() {
+            let n = client.plaintext().len().min(buf.len());
+            assert_eq!(client.read(&mut buf[..n]).unwrap(), n);
+            got.extend_from_slice(&buf[..n]);
+        }
+        let expected: Vec<u8> = (0..64u8)
+            .flat_map(|round| std::iter::repeat_n(round, 1000))
+            .chain((0..64u8).flat_map(|round| std::iter::repeat_n(100 + round, 1000)))
+            .collect();
+        assert_eq!(got, expected);
     }
 }

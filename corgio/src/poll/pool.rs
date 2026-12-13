@@ -88,8 +88,8 @@ impl Pool {
         Ref::map(self.inner.borrow(), |inner| &inner.free)
     }
 
-    pub(crate) fn start_send(&self, bid: u16) {
-        self.inner.borrow_mut().state.start_send(bid);
+    pub(crate) fn start_send(&self, bid: u16, end: u32) {
+        self.inner.borrow_mut().state.start_send(bid, end);
     }
 
     pub(crate) fn end_send(&self, bid: u16) {
@@ -133,8 +133,14 @@ impl BufferStore for Pool {
     }
 
     fn spare(&self, buf: &mut Buf) -> RefMut<'_, [u8]> {
-        self.inner.borrow().state.check(buf.bid);
-        let (end, cap) = (buf.end as usize, buf.cap());
+        let overlaps = {
+            let inner = self.inner.borrow();
+            inner.state.check(buf.bid);
+            inner.state.overlaps_send(buf.bid, buf.end)
+        };
+        let end = buf.end as usize;
+        // The bytes being sent are not empty space: the space is empty until the send ends.
+        let cap = if overlaps { end } else { buf.cap() };
         RefMut::map(self.whole_mut(buf.bid), |bytes| &mut bytes[end..cap])
     }
 }

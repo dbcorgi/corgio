@@ -59,11 +59,12 @@ pub enum Completion {
 /// - Every request gets exactly one final completion: a [`Completion::Recv`] with `more` false, or a
 ///   [`Completion::Sent`], [`Completion::Opened`], [`Completion::Written`], [`Completion::Read`],
 ///   [`Completion::Synced`], or [`Completion::Done`]. A file request refused with [`FileBusy`] was not made
-///   and gets none.
+///   and gets none. A receive taken back with [`Context::disarm_recv`] gets none either, and neither does a
+///   request still open when the runtime stops: a thread delivers nothing once it has seen the stop.
 /// - Completions are delivered after the request method returns. The handler is never called again from inside
 ///   a request method.
-/// - One round of the loop delivers at most 256 completions; the rest are delivered in the next round without
-///   waiting. Due timers, messages, and stop are not held back however many completions pile up.
+/// - One round of the loop delivers at most 256 completions; the rest are delivered in order from the next round
+///   on, without waiting. Due timers, messages, and stop are not held back however many completions pile up.
 pub trait Handler {
     /// The type of message sent to this thread with [`Handle::send`](crate::Handle::send).
     type Message: Send + 'static;
@@ -356,7 +357,10 @@ impl<M> Context<'_, M> {
     /// Sends the used range of `buf`. The number sent arrives as [`Completion::Sent`] (it can send less; the rest
     /// starts `n` bytes into the buffer, [`Buf::advance`]). Until that completion arrives the buffer is "sending"
     /// and cannot be returned. If the socket has room to write, it writes on the spot; otherwise it writes when
-    /// room opens up. For a dead number it is `Sent(Err(NotFound))` and the buffer does not become sending.
+    /// room opens up. One request writes at most as many bytes in a round of the loop as one receive may read, so a
+    /// large send can end with fewer bytes even while the socket has room to write; the handler sends the rest in
+    /// a new request ([`Context::send_vectored`] shows how to find it). For a dead number it is
+    /// `Sent(Err(NotFound))` and the buffer does not become sending.
     /// On Linux, macOS and Windows, a write the OS refuses for lack of buffer memory (`ENOBUFS`, `WSAENOBUFS`)
     /// ends the send with that error even after part of it was written, and is not retried: the connection's byte
     /// stream is then unknown, and the handler closes the socket.
@@ -456,20 +460,22 @@ impl<M> Context<'_, M> {
     ///
     /// The file requests of this thread are carried out by a file thread that this thread starts at its first
     /// `open_file` or [`Context::sync_dir`]. It is pinned to this thread's CPU when this thread is pinned
-    /// ([`Context::cpu`]).
+    /// ([`Context::cpu`]). If it cannot be started, this request ends with `Opened(Err(_))` and a later request
+    /// tries again.
     ///
-    /// When the runtime stops, the file thread ends after the call it is in and drops its open files. Requests
-    /// not finished by then are dropped (a write among them may be partly written), and a request made after
-    /// the stop is not started. A thread delivers no completion once it has seen the stop. The cycle in which a
-    /// handler makes the stop still finishes, as [`Handle::stop`](crate::Handle::stop) says, and may deliver
-    /// completions.
+    /// A thread allows 64 opens and directory syncs unfinished at once: a request past that ends at once with
+    /// `Opened(Err(WouldBlock))` and starts nothing. Make it again after a completion arrives; the same holds for
+    /// [`Context::sync_dir`], which shares the count.
     ///
-    /// # Panics
-    ///
-    /// If the file thread cannot be started.
+    /// When the runtime stops, the file thread ends after the call it is in and drops its open files. The
+    /// runtime does not wait for that call: if it does not return (the open of a FIFO with no writer, a hung
+    /// network file system), stop and join return anyway. Requests not finished by then are dropped (a write
+    /// among them may be partly written), and a request made after the stop is not started. A thread delivers
+    /// no completion once it has seen the stop. The cycle in which a handler makes the stop still finishes, as
+    /// [`Handle::stop`](crate::Handle::stop) says, and may deliver completions.
     pub fn open_file(&mut self, path: PathBuf, options: FileOptions, token: u64) {
         check_token(token);
-        self.files.open(path, options, token);
+        self.files.open(self.socks, path, options, token);
     }
 
     /// Writes `bytes` at `offset` in the file. A short write is continued until every byte is written or an
@@ -540,12 +546,12 @@ impl<M> Context<'_, M> {
     /// Makes the entries of the directory at `path` durable, so that a file created in it survives a crash of
     /// the machine. On Windows it does nothing and succeeds. The result arrives as [`Completion::Synced`].
     ///
-    /// # Panics
-    ///
-    /// If the file thread cannot be started.
+    /// It shares [`Context::open_file`]'s file thread and its bound: a thread allows 64 opens and directory
+    /// syncs unfinished at once, and one past that ends at once with `Synced(Err(WouldBlock))`. A start of the
+    /// file thread that fails ends this request with `Synced(Err(_))`, and a later request tries again.
     pub fn sync_dir(&mut self, path: PathBuf, token: u64) {
         check_token(token);
-        self.files.sync_dir(path, token);
+        self.files.sync_dir(self.socks, path, token);
     }
 
     /// Closes the file. The number is dead at once. The result arrives as [`Completion::Done`].

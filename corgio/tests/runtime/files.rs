@@ -1,6 +1,8 @@
 //! Files: opening (create, create_new, a missing file), writing at offsets, reading at offsets, the offset limit,
-//! syncing a file and a directory, closing, dead numbers, one request per file, fairness between files, stopping
-//! with a write or a read pending, a request made after the stop, and a panic while the file thread is in a call.
+//! syncing a file and a directory, closing, dead numbers, one request per file, fairness between files, the bound
+//! on opens and directory syncs in flight, stopping with a write or a read pending, stopping with a call that does
+//! not return, a request made after the stop, results while completions wait round after round, and a panic while
+//! the file thread is in a call.
 //! On Linux the file thread is found by its name in `/proc` to check its CPU pinning.
 //!
 //! The tests take turns: the Linux test finds the file thread by the name `corgio-0-file`, and another test's
@@ -964,8 +966,9 @@ fn a_request_before_the_previous_completion_is_delivered_is_refused() {
 const LARGE: usize = 16 * 1024 * 1024;
 
 /// A FIFO in a test's directory. Opening it for reading keeps the file thread in that call until something opens
-/// it for writing. `release` does that, and so does the drop when the test fails first: a file thread left in
-/// the open would keep the runtime from ending. Declare it after the runtime, so that it is dropped before it.
+/// it for writing. `release` does that, and so does the drop when the test fails first: a file thread left in the
+/// open would outlive the test and could be taken for the next test's file thread. The runtime does not wait for
+/// the call, so a held FIFO no longer keeps it from ending.
 #[cfg(unix)]
 struct Fifo {
     path: PathBuf,
@@ -1003,6 +1006,33 @@ impl Drop for Fifo {
         self.release();
     }
 }
+
+// Waits until the file thread that a test let go has ended, so that the Linux pinning test, which finds the
+// thread by its name, does not find it. Elsewhere no test looks for the thread and the wait is a no-op.
+#[cfg(all(unix, target_os = "linux"))]
+fn wait_for_no_file_thread() {
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let mut alive = false;
+        for entry in fs::read_dir("/proc/self/task").unwrap() {
+            let tid = entry.unwrap().file_name();
+            let path = format!("/proc/self/task/{}/comm", tid.to_str().unwrap());
+            let comm = fs::read_to_string(path).unwrap_or_default();
+            alive |= comm.trim() == "corgio-0-file";
+        }
+        if !alive {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the file thread let go by the test did not end"
+        );
+        thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn wait_for_no_file_thread() {}
 
 /// Catches a file thread that runs a large write to the end before any other file's request, instead of giving
 /// each file a turn. The file thread is held in the open of a FIFO until both requests are queued, so the order
@@ -1098,6 +1128,30 @@ fn sync_dir_succeeds_on_a_directory() {
     server.runtime.join().unwrap();
 }
 
+// Raises the soft limit of open files to 4096 or the hard limit, whichever is lower. The pile below holds one
+// descriptor per file, and the other modules of this test binary hold sockets at the same time; the limit is
+// process-wide, but raising it cannot hurt them. macOS refuses values above OPEN_MAX (10240).
+#[cfg(unix)]
+fn raise_fd_limit() {
+    // SAFETY: getrlimit and setrlimit only read and write a `rlimit` of this process, and the pointers point to
+    // live local variables.
+    unsafe {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit), 0);
+        let want = limit.rlim_max.min(4096);
+        if limit.rlim_cur < want {
+            limit.rlim_cur = want;
+            assert_eq!(libc::setrlimit(libc::RLIMIT_NOFILE, &limit), 0);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn raise_fd_limit() {}
+
 /// Catches file results that all become completions in the round that finds them: while a round's worth of
 /// completions waits to be delivered the sockets are not read, so a pile of file results would hold up the bytes
 /// of every connection until the whole pile was delivered.
@@ -1106,22 +1160,32 @@ fn a_pile_of_file_results_does_not_hold_up_a_socket_read() {
     use std::io::Write;
 
     let _guard = files_test();
-    // Several rounds' worth of completions.
+    raise_fd_limit();
+    // Several rounds' worth of completions. Writes, not opens: a thread bounds its unfinished opens, and the pile
+    // is on purpose bigger than that bound. Each open file takes one descriptor, hence the raised limit.
     const PILE: usize = 1000;
     let dir = TempDir::new("pile");
-    let missing = dir.path().join("missing");
     let marker = dir.path().join("marker");
     let server = Server::start(1);
     let (mut client, sock) = server.accept();
     client.write_all(b"x").unwrap();
+    // One open file per write, because a file takes one request at a time.
+    let mut files = Vec::new();
+    for at in 0..PILE {
+        files.push(open(
+            &server,
+            &dir.path().join(format!("file-{at}")),
+            100 + at as u64,
+        ));
+    }
 
-    // The opens of a missing file fail one after another on the file thread. The thread waits here until the
-    // file thread has gone through all of them (the marker is opened last), so the next round finds the whole
-    // pile at once, with the receive armed and the client's byte there.
+    // The writes run one after another on the file thread. The thread waits here until the file thread has gone
+    // through all of them (the marker is opened last), so the next round finds the whole pile at once, with the
+    // receive armed and the client's byte there.
     server.call(0, move |_, cx| {
         cx.recv(sock, 7);
-        for _ in 0..PILE {
-            cx.open_file(missing.clone(), read_only(), 1);
+        for file in &files {
+            cx.write_file(*file, 0, vec![1], 1).unwrap();
         }
         cx.open_file(marker.clone(), create(), 2);
         let start = std::time::Instant::now();
@@ -1134,14 +1198,17 @@ fn a_pile_of_file_results_does_not_hold_up_a_socket_read() {
         }
     });
 
-    // The failed opens seen before and after the byte. The marker's open is not counted: it ends last, and its
+    // The finished writes seen before and after the byte. The marker's open is not counted: it ends last, and its
     // result may come well after the file exists.
     let (mut before, mut after) = (0, 0);
     let (mut received, mut marked) = (false, false);
     while before + after < PILE || !received || !marked {
         match server.next() {
-            Seen::Opened(1, Err(_)) if received => after += 1,
-            Seen::Opened(1, Err(_)) => before += 1,
+            Seen::Written(1, Ok(1), _) if received => after += 1,
+            Seen::Written(1, Ok(1), bytes) => {
+                assert_eq!(bytes, vec![1]);
+                before += 1;
+            }
             Seen::Opened(2, Ok(_)) => marked = true,
             Seen::Recv(7, Ok(Some(bytes)), _) => {
                 assert_eq!(bytes, b"x");
@@ -1166,11 +1233,11 @@ fn file_results_leave_room_when_other_completions_wait() {
     use std::io::Write;
 
     let _guard = files_test();
+    raise_fd_limit();
     const PILE: usize = 1000;
     // Completions made on the spot: more than half a round's worth, less than a whole one.
     const ON_THE_SPOT: usize = 200;
     let dir = TempDir::new("room");
-    let missing = dir.path().join("missing");
     let marker = dir.path().join("marker");
     let server = Server::start(1);
     // A dead number: a request on it ends on the spot with `NotFound`.
@@ -1182,14 +1249,23 @@ fn file_results_leave_room_when_other_completions_wait() {
     // The byte is in the socket and the thread has seen it through Poll, so the receive armed below reads it in
     // the first round that has the pile.
     crate::common::wait_in_socket(&server, sock, 1);
+    // One open file per write, because a file takes one request at a time.
+    let mut files = Vec::new();
+    for at in 0..PILE {
+        files.push(open(
+            &server,
+            &dir.path().join(format!("file-{at}")),
+            100 + at as u64,
+        ));
+    }
 
     server.call(0, move |_, cx| {
         cx.recv(sock, 7);
         for _ in 0..ON_THE_SPOT {
             cx.sync_file(dead, 3).unwrap();
         }
-        for _ in 0..PILE {
-            cx.open_file(missing.clone(), read_only(), 1);
+        for file in &files {
+            cx.write_file(*file, 0, vec![1], 1).unwrap();
         }
         cx.open_file(marker.clone(), create(), 2);
         let start = std::time::Instant::now();
@@ -1202,14 +1278,14 @@ fn file_results_leave_room_when_other_completions_wait() {
         }
     });
 
-    // The failed opens seen before and after the byte.
+    // The finished writes seen before and after the byte.
     let (mut before, mut after) = (0, 0);
     let (mut on_the_spot, mut received, mut marked) = (0, false, false);
     while before + after < PILE || on_the_spot < ON_THE_SPOT || !received || !marked {
         match server.next() {
             Seen::Synced(3, Err(_)) => on_the_spot += 1,
-            Seen::Opened(1, Err(_)) if received => after += 1,
-            Seen::Opened(1, Err(_)) => before += 1,
+            Seen::Written(1, Ok(1), _) if received => after += 1,
+            Seen::Written(1, Ok(1), _) => before += 1,
             Seen::Opened(2, Ok(_)) => marked = true,
             Seen::Recv(7, Ok(Some(bytes)), _) => {
                 assert_eq!(bytes, b"x");
@@ -1218,12 +1294,154 @@ fn file_results_leave_room_when_other_completions_wait() {
             other => panic!("unexpected: {other:?}"),
         }
     }
-    // A fixed half fills the first round (200 + 128), so the byte would come behind 256 file results or more.
-    // With the room left, 16 file results go before it, or 144 if the byte is read a round later.
+    // A fixed half fills the first round (200 + 128), so the read waits a round and the byte comes behind 256 file
+    // results. With the room left, 16 file results go before it.
     assert!(
         before < ON_THE_SPOT,
         "{before} file results were delivered before the byte"
     );
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+// The tokens of `Drowned`: the on-the-spot sync of a dead number that keeps the completions waiting, and the open
+// whose result must come through the wait.
+const KEEP: u64 = 3;
+const WANTED: u64 = 4;
+
+// A handler that keeps more completions waiting than a round delivers, round after round: each completion of its
+// on-the-spot sync (a dead file number) makes another one. It reports the open of `wanted`, which the file thread
+// finishes at once, when it finally arrives.
+struct Drowned {
+    dead: Option<corgio::FileId>,
+    wanted: PathBuf,
+    opened: mpsc::Sender<()>,
+}
+
+impl Handler for Drowned {
+    type Message = ();
+
+    fn accepted(&mut self, _cx: &mut Context<'_, ()>, _listener: usize, _sock: Sock) {}
+
+    fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, completion: Completion) {
+        match completion {
+            Completion::Opened(Ok(file)) if token == 1 => {
+                self.dead = Some(file);
+                cx.close_file(file, 2).unwrap();
+            }
+            // The close ended: seed the queue with more completions than a round delivers, then ask for the file
+            // whose result must come through. Each sync of the dead number ends on the spot with `NotFound`.
+            Completion::Done(Ok(())) if token == 2 => {
+                for _ in 0..300 {
+                    cx.sync_file(self.dead.unwrap(), KEEP).unwrap();
+                }
+                cx.open_file(self.wanted.clone(), read_only(), WANTED);
+            }
+            Completion::Synced(Err(_)) if token == KEEP => {
+                cx.sync_file(self.dead.unwrap(), KEEP).unwrap();
+            }
+            Completion::Opened(result) if token == WANTED => {
+                result.unwrap();
+                self.opened.send(()).unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Catches file results that are held up for good while 255 or more completions wait round after round: the
+/// limit gives those rounds none, and the open would never arrive.
+#[test]
+fn file_results_come_through_when_completions_wait_round_after_round() {
+    let _guard = files_test();
+    let dir = TempDir::new("starved");
+    let dead = dir.path().join("dead");
+    let wanted = dir.path().join("wanted");
+    fs::write(&wanted, b"x").unwrap();
+    let (opened, opens) = mpsc::channel();
+    let runtime = Builder::new()
+        .threads(1)
+        .start(move |cx| {
+            cx.open_file(dead.clone(), create(), 1);
+            Drowned {
+                dead: None,
+                wanted: wanted.clone(),
+                opened: opened.clone(),
+            }
+        })
+        .unwrap();
+    opens.recv_timeout(TIMEOUT).expect(
+        "the open result never came: the completions waiting round after round held the file results up",
+    );
+    runtime.stop();
+    runtime.join().unwrap();
+}
+
+/// Catches opens and directory syncs past the thread's bound that are queued instead of ending on the spot with
+/// `WouldBlock`, and a bound that is not freed again when the completions arrive.
+#[test]
+fn opens_and_directory_syncs_past_the_bound_end_at_once() {
+    // The bound of a thread, as "Files" in the README says.
+    const BOUND: usize = 64;
+    let _guard = files_test();
+    let dir = TempDir::new("bound");
+    let missing = dir.path().join("missing");
+    let server = Server::with(Builder::new().threads(1));
+
+    let path = missing.clone();
+    server.call(0, move |_, cx| {
+        for token in 1..=BOUND as u64 {
+            cx.open_file(path.clone(), read_only(), token);
+        }
+        cx.open_file(path, read_only(), 1000);
+    });
+    let (mut opened, mut refused) = (0, false);
+    for _ in 0..=BOUND {
+        match server.next() {
+            Seen::Opened(1000, Err(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                refused = true;
+            }
+            Seen::Opened(token, Err(error)) if token <= BOUND as u64 => {
+                assert_eq!(error.kind(), io::ErrorKind::NotFound);
+                opened += 1;
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert_eq!(opened, BOUND);
+    assert!(refused, "the open past the bound was not refused");
+    // The completions freed the bound: a later open is taken.
+    open(&server, &dir.path().join("later"), 2001);
+
+    let base = 3001;
+    let path = dir.path().to_path_buf();
+    server.call(0, move |_, cx| {
+        for token in base..base + BOUND as u64 {
+            cx.sync_dir(path.clone(), token);
+        }
+        cx.sync_dir(path, 4000);
+    });
+    let (mut synced, mut refused) = (0, false);
+    for _ in 0..=BOUND {
+        match server.next() {
+            Seen::Synced(4000, Err(error)) => {
+                assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+                refused = true;
+            }
+            Seen::Synced(token, Ok(())) if (base..base + BOUND as u64).contains(&token) => {
+                synced += 1
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    assert_eq!(synced, BOUND);
+    assert!(refused, "the directory sync past the bound was not refused");
+    // The bound is free again: one more directory sync succeeds.
+    let path = dir.path().to_path_buf();
+    server.call(0, move |_, cx| cx.sync_dir(path, 5000));
+    assert!(matches!(server.next(), Seen::Synced(5000, Ok(()))));
 
     server.runtime.stop();
     server.runtime.join().unwrap();
@@ -1274,6 +1492,34 @@ fn stopping_with_a_read_pending_joins() {
         .unwrap();
 }
 
+/// Catches a runtime whose stop and join wait for the file thread's call to return: the open of a FIFO with no
+/// writer lasts until the test lets it return, and the join must come back while it is still held.
+#[cfg(unix)]
+#[test]
+fn stopping_with_the_file_thread_in_a_call_that_does_not_return_joins() {
+    let _guard = files_test();
+    let dir = TempDir::new("stuck");
+    let mut fifo = Fifo::new(dir.path());
+    let server = Server::with(Builder::new().threads(1));
+    let held = fifo.path.clone();
+    server.call(0, move |_, cx| cx.open_file(held, read_only(), 1));
+    // Gives the file thread time to enter the open. If it has not, the stop skips the job and the test passes
+    // without having checked anything; it never fails for that.
+    thread::sleep(std::time::Duration::from_millis(200));
+    server.runtime.stop();
+    let (joined, join) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = joined.send(server.runtime.join());
+    });
+    join.recv_timeout(TIMEOUT)
+        .expect("join did not return while the file thread was in the open")
+        .unwrap();
+    // The call is still in progress and ends when the FIFO gets a writer. The drop of `Fifo` does that too, but
+    // the thread is waited for here, so that the Linux pinning test does not find it.
+    fifo.release();
+    wait_for_no_file_thread();
+}
+
 // A handler that opens the file at the path it is sent, panics when it is sent no path, and reports its thread's
 // number when it is dropped, which is when its thread's loop has ended.
 #[cfg(unix)]
@@ -1311,12 +1557,12 @@ impl Drop for Bystander {
     }
 }
 
-/// Catches a thread that ends by a panic and waits for its file thread before it tells the other threads to
-/// stop: they would keep running for as long as the file thread's call lasts. Here that call is the open of a
-/// FIFO, which lasts until the test lets it return.
+/// Catches a thread that ends by a panic and keeps the other threads running while its file thread is in a call:
+/// here that call is the open of a FIFO, which lasts until the test lets it return, and thread 1 must be dropped
+/// while it is still held. So the panic does not stall on the file thread.
 #[cfg(unix)]
 #[test]
-fn a_panic_stops_the_other_threads_before_waiting_for_the_file_thread() {
+fn a_panic_stops_the_other_threads_while_the_file_thread_is_in_a_call() {
     use crate::common::runtime_panic;
 
     let _guard = files_test();
@@ -1445,6 +1691,9 @@ mod linux {
     #[test]
     fn the_file_thread_is_pinned_to_the_threads_cpu() {
         let _guard = files_test();
+        // A file thread that an earlier test let go may still be ending. Wait for it, so that the name below
+        // belongs to this test's thread and not to that one.
+        wait_for_no_file_thread();
         let cpu = process_cpus()[0];
         let dir = TempDir::new("pin");
         let path = dir.path().join("file");

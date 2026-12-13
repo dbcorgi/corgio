@@ -5,6 +5,10 @@
 //! results in a queue; the loop thread turns them into completions and delivers them like socket completions. So
 //! the loop never waits on a file.
 //!
+//! When the runtime stops, the loop thread joins the file thread only when it is not in a call. A call that does
+//! not return (the open of a FIFO with no writer, a hung network file system) does not hold up
+//! [`Runtime::join`](crate::Runtime::join): the thread is let go and ends when the call returns.
+//!
 //! The file thread transfers at most [`FILE_SLICE`] bytes of a write or a read in one turn and then goes behind
 //! the other jobs, so a large write or read on one file does not hold up a small request on another.
 
@@ -19,6 +23,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -30,6 +35,13 @@ use std::os::windows::fs::FileExt;
 
 /// The most a write or a read job transfers in one turn of the file thread.
 const FILE_SLICE: usize = 64 * 1024;
+
+/// The most opens and directory syncs one thread leaves unfinished at once: sent, and not yet turned into a
+/// completion. Each holds a path and a turn of the file thread, and a file system that is slow (a network mount,
+/// a spinning disk) would otherwise let requests pile up without bound while the loop keeps accepting them. 64
+/// is a handler's batch of opens in one cycle without waiting, and small enough that the paths of a stalled
+/// thread stay a few KiB. A request past the bound ends at once with `WouldBlock` ([`too_many_opens`]).
+const FILE_OPENS_IN_FLIGHT: usize = 64;
 
 /// A file owned by this thread's loop: a number like [`Sock`](crate::Sock), given by
 /// [`Context::open_file`](crate::Context::open_file). It means something only on the thread that opened it.
@@ -96,19 +108,30 @@ const FILE_RESULT_ROOM: usize = COMPLETION_BATCH / 2;
 // the completions a handler makes on the spot (a send that ends at once, a request on a dead number) do not
 // take all of the file results' share. It gives way to the sockets' reads: file results stop one short of a
 // whole round's worth of waiting completions, so with 240 or more waiting fewer than 16 are turned, and with
-// 255 or more none are. A handler that keeps that many waiting round after round holds the file results up
-// for as long as it does.
+// 255 or more none are.
+//
+// A round that the limit gives none is never followed by another: after it, the next round turns FILE_RESULT_MIN
+// when results wait, even when 240 or more completions wait already. Otherwise a handler that keeps 255 or more
+// waiting round after round (see `Drowned` in the runtime tests) would hold every file result up for as long as
+// it does. If those 16 bring the waiting completions to a whole round's worth, the sockets are not read in that
+// one round; the rounds after it are as usual.
 //
 // A handler that answers each file completion with one completion made on the spot sees the share swing between
 // rounds (128, then 16, then 112, ...), because what it made in one round is what waits in the next.
 const FILE_RESULT_MIN: usize = 16;
 
-/// How many file results a round turns into completions when `waiting` completions wait to be delivered.
-fn result_limit(waiting: usize) -> usize {
-    FILE_RESULT_ROOM
+/// How many file results a round turns into completions when `waiting` completions wait to be delivered and
+/// `after_zero` says the round before turned none.
+fn result_limit(waiting: usize, after_zero: bool) -> usize {
+    let limit = FILE_RESULT_ROOM
         .saturating_sub(waiting)
         .max(FILE_RESULT_MIN)
-        .min((COMPLETION_BATCH - 1).saturating_sub(waiting))
+        .min((COMPLETION_BATCH - 1).saturating_sub(waiting));
+    if after_zero {
+        limit.max(FILE_RESULT_MIN)
+    } else {
+        limit
+    }
 }
 
 /// One open file in the table.
@@ -125,20 +148,36 @@ pub(crate) struct Files {
     // The key given to the next open file. It only grows, so a key from a closed file never names a new file.
     next_key: u64,
     worker: Option<Worker>,
-    // Starts the file thread. It is made where the handler's message type is known to be `Send`, and used once,
-    // at the first file request. So `Files` needs no type parameter and the request methods need no bound.
-    spawn: Option<Spawn>,
+    // Starts the file thread. It is made where the handler's message type is known to be `Send`, and called at
+    // the first file request and again after a start that failed. So `Files` needs no type parameter and the
+    // request methods need no bound.
+    spawn: Spawn,
     // Results taken out of the worker's queue and not yet turned into completions, oldest first.
     results: VecDeque<Done>,
+    // The opens and directory syncs sent and not yet turned into completions (FILE_OPENS_IN_FLIGHT).
+    opens_in_flight: usize,
+    // Whether the last round turned none because the limit gave it none: the next round turns at least
+    // FILE_RESULT_MIN instead.
+    zero_round: bool,
 }
 
-/// The way to start the file thread: it owns the cloned `Handle<M>`, the thread number, and the pinned CPU.
-type Spawn = Box<dyn FnOnce(Receiver<Job>, Arc<Mutex<VecDeque<Done>>>) -> JoinHandle<()>>;
+/// The way to start the file thread: it owns the cloned `Handle<M>`, the thread number, and the pinned CPU. It is
+/// called again after a start that failed.
+type Spawn = Box<
+    dyn Fn(
+        Receiver<Job>,
+        Arc<Mutex<VecDeque<Done>>>,
+        Arc<AtomicBool>,
+    ) -> io::Result<JoinHandle<()>>,
+>;
 
-/// The file thread and the ends of the two queues it shares with the loop thread.
+/// The file thread and the ends of the two queues it shares with the loop thread, and whether it is in a job.
 struct Worker {
     jobs: Sender<Job>,
     results: Arc<Mutex<VecDeque<Done>>>,
+    // Set by the file thread around a job, so that dropping this struct joins the thread only when it is not in
+    // a call that may last forever.
+    busy: Arc<AtomicBool>,
     join: JoinHandle<()>,
 }
 
@@ -223,20 +262,24 @@ impl Files {
         thread: usize,
         cpu: Option<usize>,
     ) -> Files {
-        let spawn = Box::new(
-            move |jobs: Receiver<Job>, results: Arc<Mutex<VecDeque<Done>>>| {
+        let spawn: Spawn = Box::new(
+            move |jobs: Receiver<Job>,
+                  results: Arc<Mutex<VecDeque<Done>>>,
+                  busy: Arc<AtomicBool>| {
+                let handle = handle.clone();
                 std::thread::Builder::new()
                     .name(format!("corgio-{thread}-file"))
-                    .spawn(move || run(jobs, results, handle, thread, cpu))
-                    .expect("failed to start the file thread")
+                    .spawn(move || run(jobs, results, busy, handle, thread, cpu))
             },
         );
         Files {
             table: Slab::new(),
             next_key: 0,
             worker: None,
-            spawn: Some(spawn),
+            spawn,
             results: VecDeque::new(),
+            opens_in_flight: 0,
+            zero_round: false,
         }
     }
 
@@ -361,31 +404,42 @@ impl Files {
 
     /// Applies the results the file thread has finished, oldest first: fills slots for opened files, and queues
     /// each completion in the socket table's completion queue, as many as [`result_limit`] allows for the
-    /// completions that wait already. Returns whether results are left for the next round, which must then not
-    /// wait. The pending mark of a file whose request ended is cleared when that completion is delivered
-    /// ([`ended`](Files::ended)).
+    /// completions that wait already. Leftovers from the last round are turned first, and the file thread's queue
+    /// is taken only when they are gone, so a round with leftovers does not move the whole queue. Returns whether
+    /// results may be left for the next round, which must then not wait. The pending mark of a file whose request
+    /// ended is cleared when that completion is delivered ([`ended`](Files::ended)).
     pub(crate) fn collect(&mut self, socks: &mut Socks) -> bool {
         let Some(worker) = &self.worker else {
             return false;
         };
-        {
-            let mut queued = worker
-                .results
-                .lock()
-                .expect("the file result queue is not poisoned");
-            if self.results.is_empty() {
-                // The usual case: nothing is left over, so the two queues change places and nothing is copied.
-                std::mem::swap(&mut self.results, &mut *queued);
-            } else {
-                self.results.append(&mut queued);
-            }
-        }
-        for _ in 0..result_limit(socks.waiting_completions()) {
-            let Some(result) = self.results.pop_front() else {
+        let shared = Arc::clone(&worker.results);
+        let limit = result_limit(socks.waiting_completions(), self.zero_round);
+        let mut turned = 0;
+        while turned < limit {
+            let Some(result) = take_result(&mut self.results, &shared) else {
                 break;
             };
-            match result {
-                Done::Opened { token, key, result } => match result {
+            self.apply(socks, result);
+            turned += 1;
+        }
+        if turned == limit {
+            // The limit, not an empty queue, ended the round, so results may be left in the file thread's queue:
+            // the next round must look again instead of waiting for a wake. Zero is possible only when the limit
+            // was zero, and that round is followed by one that turns FILE_RESULT_MIN.
+            self.zero_round = turned == 0;
+            return true;
+        }
+        // The file thread's queue was looked at last and had nothing: nothing is left for the next round.
+        self.zero_round = false;
+        false
+    }
+
+    /// Turns one finished result into a completion, and clears the file's pending mark or the count of opens.
+    fn apply(&mut self, socks: &mut Socks, result: Done) {
+        match result {
+            Done::Opened { token, key, result } => {
+                self.opens_in_flight -= 1;
+                match result {
                     Ok(()) => {
                         let file = FileId::from_key(self.table.insert(Entry {
                             key,
@@ -394,33 +448,31 @@ impl Files {
                         socks.finish(token, Completion::Opened(Ok(file)), None);
                     }
                     Err(error) => socks.finish(token, Completion::Opened(Err(error)), None),
-                },
-                Done::Written {
-                    file,
-                    token,
-                    result,
-                    bytes,
-                } => socks.finish(token, Completion::Written(result, bytes), Some(file)),
-                Done::Read {
-                    file,
-                    token,
-                    result,
-                    buffer,
-                } => socks.finish(token, Completion::Read(result, buffer), Some(file)),
-                Done::Synced {
-                    file,
-                    token,
-                    result,
-                } => socks.finish(token, Completion::Synced(result), Some(file)),
-                Done::DirSynced { token, result } => {
-                    socks.finish(token, Completion::Synced(result), None)
-                }
-                Done::Closed { token, result } => {
-                    socks.finish(token, Completion::Done(result), None)
                 }
             }
+            Done::Written {
+                file,
+                token,
+                result,
+                bytes,
+            } => socks.finish(token, Completion::Written(result, bytes), Some(file)),
+            Done::Read {
+                file,
+                token,
+                result,
+                buffer,
+            } => socks.finish(token, Completion::Read(result, buffer), Some(file)),
+            Done::Synced {
+                file,
+                token,
+                result,
+            } => socks.finish(token, Completion::Synced(result), Some(file)),
+            Done::DirSynced { token, result } => {
+                self.opens_in_flight -= 1;
+                socks.finish(token, Completion::Synced(result), None)
+            }
+            Done::Closed { token, result } => socks.finish(token, Completion::Done(result), None),
         }
-        !self.results.is_empty()
     }
 
     /// The completion of the file's pending request is about to be delivered: the file takes a request again.
@@ -442,9 +494,25 @@ impl Files {
 }
 
 impl Files {
-    /// Sends an open request, starting the file thread first if it is not running.
-    pub(crate) fn open(&mut self, path: PathBuf, options: FileOptions, token: u64) {
-        self.start();
+    /// Sends an open request, starting the file thread first if it is not running. Ends the request on the spot
+    /// with `Opened(Err(_))` when the thread cannot be started, or with `Opened(Err(WouldBlock))` when
+    /// FILE_OPENS_IN_FLIGHT opens and directory syncs wait already.
+    pub(crate) fn open(
+        &mut self,
+        socks: &mut Socks,
+        path: PathBuf,
+        options: FileOptions,
+        token: u64,
+    ) {
+        if self.opens_in_flight >= FILE_OPENS_IN_FLIGHT {
+            socks.finish(token, Completion::Opened(Err(too_many_opens())), None);
+            return;
+        }
+        if let Err(error) = self.start() {
+            socks.finish(token, Completion::Opened(Err(error)), None);
+            return;
+        }
+        self.opens_in_flight += 1;
         let key = self.next_key;
         self.next_key += 1;
         self.send(Job::Open {
@@ -455,50 +523,73 @@ impl Files {
         });
     }
 
-    /// Sends a directory sync request, starting the file thread first if it is not running.
-    pub(crate) fn sync_dir(&mut self, path: PathBuf, token: u64) {
-        self.start();
+    /// Sends a directory sync request, starting the file thread first if it is not running. Refused like an open
+    /// when FILE_OPENS_IN_FLIGHT opens and directory syncs wait already, and with the start's error when the
+    /// thread cannot be started.
+    pub(crate) fn sync_dir(&mut self, socks: &mut Socks, path: PathBuf, token: u64) {
+        if self.opens_in_flight >= FILE_OPENS_IN_FLIGHT {
+            socks.finish(token, Completion::Synced(Err(too_many_opens())), None);
+            return;
+        }
+        if let Err(error) = self.start() {
+            socks.finish(token, Completion::Synced(Err(error)), None);
+            return;
+        }
+        self.opens_in_flight += 1;
         self.send(Job::SyncDir { path, token });
     }
 
-    // Starts the file thread if it is not running.
-    fn start(&mut self) {
+    // Starts the file thread if it is not running. A start that fails leaves no thread, and the next request
+    // tries again.
+    fn start(&mut self) -> io::Result<()> {
         if self.worker.is_some() {
-            return;
+            return Ok(());
         }
         let (jobs, receiver) = mpsc::channel();
         let results = Arc::new(Mutex::new(VecDeque::new()));
-        let spawn = self
-            .spawn
-            .take()
-            .expect("the file thread is started only once");
-        let join = spawn(receiver, Arc::clone(&results));
+        let busy = Arc::new(AtomicBool::new(false));
+        let join = (self.spawn)(receiver, Arc::clone(&results), Arc::clone(&busy))?;
         self.worker = Some(Worker {
             jobs,
             results,
+            busy,
             join,
         });
+        Ok(())
     }
 }
 
 impl Drop for Files {
     fn drop(&mut self) {
-        // Dropping the sending end ends the file thread after the call it is in. It is joined here, before Poll
-        // is dropped: the file thread may still wake this thread for the result of that call.
+        // Dropping the sending end ends the file thread after the call it is in, and a call can last forever:
+        // the open of a FIFO with no writer, a hung network file system. The thread sets `busy` before it starts
+        // a job and clears it after, and the stop has already happened (StopOnExit in poll::run is dropped
+        // before this), so a job it has not started yet is skipped. So join the thread only when it is not in a
+        // job; otherwise drop the JoinHandle and let it go: it reports its result through the shared queue
+        // (still alive through its Arc) and ends at the closed job channel. Its wake is safe after this thread's
+        // Poll is dropped, because the waker owns its OS handle rather than borrowing Poll.
         if let Some(worker) = self.worker.take() {
-            let Worker { jobs, join, .. } = worker;
+            let Worker {
+                jobs, busy, join, ..
+            } = worker;
             drop(jobs);
-            let _ = join.join();
+            fence(Ordering::SeqCst);
+            if !busy.load(Ordering::SeqCst) {
+                let _ = join.join();
+            }
         }
     }
 }
 
 /// The file thread: takes jobs, does one turn of each in arrival order, and reports the finished ones. A write
 /// or a read that has bytes left goes behind the jobs that arrived while it ran. It ends when the loop thread
-/// has ended, dropping the jobs not finished (a write among them may be partly written) and the open files.
+/// has ended, dropping the jobs not finished (a write among them may be partly written) and the open files. The
+/// loop thread need not wait for it: when the runtime stops in a call, [`Files::drop`] lets it go, so it can
+/// outlive the loop thread and its Poll by the length of that call.
 fn run<M>(
     jobs: Receiver<Job>,
     results: Arc<Mutex<VecDeque<Done>>>,
+    busy: Arc<AtomicBool>,
     handle: Handle<M>,
     thread: usize,
     cpu: Option<usize>,
@@ -540,12 +631,32 @@ fn run<M>(
             },
         };
         // The runtime is stopping: the job is dropped, not started. The thread goes on taking and dropping jobs
-        // until the loop thread has ended, so the loop thread can still send them.
+        // until the loop thread has ended, so the loop thread can still send them. `busy` is set around the
+        // check and the turn, so that the loop thread joins this one only when it is not in a call.
+        busy.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
         if handle.is_stopped() {
+            busy.store(false, Ordering::SeqCst);
             continue;
         }
         carry = turn(job, &mut files, &results, &handle, thread);
+        busy.store(false, Ordering::SeqCst);
     }
+}
+
+/// The next result to turn this round: leftovers first, and the file thread's finished results only when they are
+/// gone. The two queues change places, so nothing is copied and the file thread's queue is not locked while
+/// leftovers wait. `None` when both are empty.
+fn take_result(local: &mut VecDeque<Done>, shared: &Mutex<VecDeque<Done>>) -> Option<Done> {
+    if local.is_empty() {
+        std::mem::swap(
+            local,
+            &mut *shared
+                .lock()
+                .expect("the file result queue is not poisoned"),
+        );
+    }
+    local.pop_front()
 }
 
 /// Does one turn of the job: all of it for open, sync, close, and directory sync, and at most
@@ -820,12 +931,31 @@ fn too_far() -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, "offset is too large")
 }
 
+/// The error of an open or a directory sync refused because the thread holds FILE_OPENS_IN_FLIGHT already.
+/// `WouldBlock` because the request is not wrong and would succeed once an earlier one ends, like a call that
+/// would block.
+fn too_many_opens() -> io::Error {
+    io::Error::new(
+        ErrorKind::WouldBlock,
+        "too many opens and directory syncs are pending on this thread",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // A finished result of a directory sync with `token`.
+    fn done(token: u64) -> Done {
+        Done::DirSynced {
+            token,
+            result: Ok(()),
+        }
+    }
+
     /// Catches a limit that does not shrink with the completions that wait, that drops below the minimum while
-    /// there is room for it, or that lets file results bring the waiting completions to a whole round's worth.
+    /// there is room for it, that lets file results bring the waiting completions to a whole round's worth, or
+    /// that leaves the round after one that turned nothing without the minimum.
     #[test]
     fn the_result_limit_follows_the_waiting_completions() {
         for (waiting, limit) in [
@@ -841,13 +971,52 @@ mod tests {
             (256, 0),
             (1000, 0),
         ] {
-            assert_eq!(result_limit(waiting), limit, "{waiting} waiting");
+            assert_eq!(result_limit(waiting, false), limit, "{waiting} waiting");
         }
         for waiting in 0..COMPLETION_BATCH {
             assert!(
-                waiting + result_limit(waiting) < COMPLETION_BATCH,
+                waiting + result_limit(waiting, false) < COMPLETION_BATCH,
                 "{waiting} waiting"
             );
         }
+        // A round that turned nothing is followed by one that turns at least the minimum, even past a round's
+        // worth of waiting completions.
+        for waiting in 0..COMPLETION_BATCH {
+            let limit = result_limit(waiting, true);
+            assert!(limit >= FILE_RESULT_MIN, "{waiting} waiting: {limit}");
+            if result_limit(waiting, false) == 0 {
+                assert_eq!(limit, FILE_RESULT_MIN, "{waiting} waiting");
+            }
+        }
+        assert_eq!(result_limit(1000, true), FILE_RESULT_MIN);
+    }
+
+    /// Catches a collection that locks the file thread's queue and takes all of it while leftovers wait: the
+    /// leftovers must be turned first, in order, and the shared queue touched only when they are gone.
+    #[test]
+    fn leftovers_are_turned_before_the_shared_queue_is_touched() {
+        let shared = Mutex::new(VecDeque::from([done(3), done(4)]));
+        let mut local = VecDeque::from([done(1), done(2)]);
+        for token in [1, 2] {
+            assert!(
+                matches!(
+                    take_result(&mut local, &shared),
+                    Some(Done::DirSynced { token: got, .. }) if got == token
+                ),
+                "{token}"
+            );
+            assert_eq!(shared.lock().unwrap().len(), 2, "{token}");
+        }
+        for token in [3, 4] {
+            assert!(
+                matches!(
+                    take_result(&mut local, &shared),
+                    Some(Done::DirSynced { token: got, .. }) if got == token
+                ),
+                "{token}"
+            );
+        }
+        assert!(take_result(&mut local, &shared).is_none());
+        assert_eq!(shared.lock().unwrap().len(), 0);
     }
 }

@@ -123,10 +123,8 @@ fn send_vectored_writes_its_buffers_as_one_stream_in_order() {
 /// Defect caught: a partial write of a send of several buffers is counted wrongly or leaves the parts at the
 /// wrong place, so the rest the handler sends from the count loses, repeats, or reorders bytes.
 ///
-/// On Linux and macOS a non-blocking send takes what fits in the socket's send buffer, so the first send here is
-/// partial. Windows buffers a whole non-blocking send while what the socket holds is below its send buffer size,
-/// and fails the next one with `WSAEWOULDBLOCK` until it drops below again: there the first send takes everything
-/// and the rest of the test checks the stream of that one send.
+/// The first send here is partial on every system: on Linux and macOS the socket takes only what fits in its
+/// small send buffer, and everywhere a send writes at most one round's budget before it ends.
 #[test]
 fn send_vectored_reports_a_partial_write_and_the_rest_follows_from_the_count() {
     let server = Server::start(1);
@@ -164,7 +162,6 @@ fn send_vectored_reports_a_partial_write_and_the_rest_follows_from_the_count() {
         Seen::Sent(1, Ok(n)) => n,
         other => panic!("{other:?}"),
     };
-    #[cfg(not(windows))]
     assert!(n < total, "the socket took all {total} bytes at once");
 
     // The client reads everything while the handler sends what is left, found from each count.
@@ -446,4 +443,43 @@ fn truncate_past_the_used_range_panics() {
         text.contains("truncate past the end of the buffer"),
         "{text}"
     );
+}
+
+/// Catches bytes on their way out that the handler can still change: cutting a sending buffer back with
+/// `truncate` and writing into its empty space before `Sent` arrived would change what the peer receives.
+#[test]
+fn the_bytes_being_sent_are_not_empty_space() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Server::with(corgio::Builder::new().threads(1));
+    // The connection is not established yet when the send is made, so the send waits and the buffer is still
+    // sending when the handler writes into it.
+    let (room, after) = server.call(0, move |t, cx| {
+        let sock = cx.connect(addr, 1);
+        let mut buf = cx.alloc().unwrap();
+        cx.spare(&mut buf)[..5].copy_from_slice(b"hello");
+        buf.fill(5);
+        cx.send(sock, &buf, 2);
+        buf.truncate(0);
+        let room = cx.spare(&mut buf).len();
+        // Space after the bytes being sent is still empty space.
+        buf.fill(5);
+        let after = cx.spare(&mut buf).len();
+        t.sending.push((2, buf));
+        (room, after)
+    });
+    assert_eq!(room, 0, "the bytes being sent were offered as empty space");
+    assert!(after > 0);
+
+    let (mut peer, _) = listener.accept().unwrap();
+    loop {
+        match server.next() {
+            Seen::Sent(2, Ok(5)) => break,
+            Seen::Done(1, Ok(())) => {}
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+    let mut got = [0; 5];
+    peer.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"hello");
 }

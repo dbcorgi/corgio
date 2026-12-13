@@ -22,7 +22,8 @@
 //!
 //! # Model
 //!
-//! - All N threads are created at startup, and none are added or removed while running.
+//! - All N event-loop threads are created at startup, and none are added or removed while running. A thread
+//!   that makes a file request starts its one file thread then (below).
 //! - Each thread uses its own `Poll` alone and runs one event loop. Threads do not share them.
 //! - A connection is handled to the end on the thread that first took it. The runtime never moves a
 //!   connection to another thread (work stealing). To move one, user code detaches it with
@@ -71,11 +72,12 @@
 //! - Every request ends with exactly one last completion: [`Completion::Recv`] with `more` false, or
 //!   [`Completion::Sent`], [`Completion::Opened`], [`Completion::Written`], [`Completion::Read`],
 //!   [`Completion::Synced`], or [`Completion::Done`]. A file request refused with [`FileBusy`] was not made
-//!   and gets none.
+//!   and gets none. A receive taken back with [`Context::disarm_recv`] gets none either, and neither does a
+//!   request still open when the runtime stops: a thread delivers nothing once it has seen the stop.
 //! - Completions are delivered after the request method returns. The handler is never called again from inside
 //!   a request method.
-//! - A round of the loop delivers at most 256 completions, and the rest are delivered in the next round without
-//!   waiting. Due timers, messages, and stop are not delayed however many completions pile up.
+//! - A round of the loop delivers at most 256 completions, and the rest are delivered in order from the next
+//!   round on, without waiting. Due timers, messages, and stop are not delayed however many completions pile up.
 //!
 //! Work between threads is done with messages sent by [`Handle::send`]. Below is the smallest example, which
 //! only exchanges messages without sockets. An example that accepts and handles connections is in the
