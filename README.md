@@ -508,7 +508,7 @@ To stop without cutting connections:
 File requests work like socket requests: the handler puts one into `Context`, and its completion arrives in `Handler::completed` on the same thread. `Context::open_file` opens or creates a file with `FileOptions` (`read`, `write`, `create`, `create_new`, `truncate`, and the Unix mode) and gives its number, a `FileId`. `Context::write_file` writes bytes at an offset, `Context::read_file` reads bytes from an offset, `Context::sync_file` makes the writes durable, `Context::sync_dir` makes a directory's entries durable, and `Context::close_file` closes the file.
 
 - `FileOptions` must set `read`, `write`, or both; a file is read only if it was opened with `read` and written only if opened with `write`. A request the file was not opened for ends with the OS's error and hands its buffer back; an empty write or read ends with `Ok(0)` without touching the file. `create`, `create_new`, and `truncate` need `write`, and on Windows so does `sync_file`.
-- One file takes one request at a time: a write, a read, a sync, and a close each wait for the completion of the one before. So a sync started after a write's completion covers that write. A request made before the previous one's completion is delivered panics; a request on a closed `FileId` ends with `NotFound` and does not panic.
+- One file takes one request at a time: a write, a read, a sync, and a close each wait for the completion of the one before. So a sync started after a write's completion covers that write. A request made before the previous one's completion is delivered is refused: the call returns `Err(FileBusy)`, which hands the bytes or the buffer back, nothing is started, and no completion arrives for it. A request on a closed `FileId` is accepted and ends with `NotFound`.
 - A write ends with one `Written(Ok(n), bytes)` when every byte is written (or with an error, and then with `bytes` handed back), so the `Vec` can be reused. A read fills the buffer it is given up to the buffer's length and ends with one `Read(Ok(n), buffer)`; `n` is less than the length only when the file ended first, and 0 at the end of the file. `open_file` ends with `Opened(io::Result<FileId>)`, `sync_file` and `sync_dir` with `Synced`, and `close_file` with `Done`.
 - The requests of a thread are carried out by a file thread that the thread starts at its first `open_file` or `sync_dir`. It is pinned to the thread's CPU when the thread is pinned. It writes or reads at most 64 KiB of a request per turn and then lets the other files' requests run, so a large write or read on one file does not hold up a small request on another.
 - A write or a read that would end past offset `i64::MAX` ends with `InvalidInput`.
@@ -531,27 +531,28 @@ impl Handler for Journal {
     // There is no listening socket, so no connection comes.
     fn accepted(&mut self, _cx: &mut Context<'_, ()>, _listener: usize, _sock: Sock) {}
 
-    // Each step starts from the completion of the one before, because a file takes one request at a time.
+    // Each step starts from the completion of the one before, because a file takes one request at a time. A
+    // request made earlier would return `Err(FileBusy)`; here that cannot happen, so the results are unwrapped.
     fn completed(&mut self, cx: &mut Context<'_, ()>, _token: u64, completion: Completion) {
         match completion {
             Completion::Opened(file) => {
                 let file = file.unwrap();
                 self.file = Some(file);
-                cx.write_file(file, 0, b"hello\n".to_vec(), 1);
+                cx.write_file(file, 0, b"hello\n".to_vec(), 1).unwrap();
             }
             Completion::Written(written, _bytes) => {
                 assert_eq!(written.unwrap(), 6);
-                cx.sync_file(self.file.unwrap(), 2);
+                cx.sync_file(self.file.unwrap(), 2).unwrap();
             }
             Completion::Synced(synced) => {
                 synced.unwrap();
                 // The buffer's length is how much to read. The file holds less, so the read ends at its end.
-                cx.read_file(self.file.unwrap(), 0, vec![0; 64], 3);
+                cx.read_file(self.file.unwrap(), 0, vec![0; 64], 3).unwrap();
             }
             Completion::Read(read, mut buffer) => {
                 buffer.truncate(read.unwrap());
                 self.read.send(buffer).unwrap();
-                cx.close_file(self.file.take().unwrap(), 4);
+                cx.close_file(self.file.take().unwrap(), 4).unwrap();
             }
             // `Done` of the close, and variants added in later versions.
             _ => {}

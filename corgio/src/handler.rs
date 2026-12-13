@@ -2,7 +2,7 @@
 
 use crate::buf::{Buf, BufferStats, Buffers};
 use crate::engine::Engine;
-use crate::file::{FileId, FileOptions, Files};
+use crate::file::{FileBusy, FileId, FileOptions, Files};
 use crate::handle::Handle;
 use crate::loop_stats::{LoopMeter, LoopStats};
 use crate::poll::socks::Socks;
@@ -481,12 +481,20 @@ impl<M> Context<'_, M> {
     /// A file takes one request at a time: write, read, sync, and close each wait for the completion of the one
     /// before. So a sync started after a write's completion covers that write.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// If a request is already pending on the file.
-    pub fn write_file(&mut self, file: FileId, offset: u64, bytes: Vec<u8>, token: u64) {
+    /// [`FileBusy`], handing `bytes` back, if a request is already pending on the file. The write is then not
+    /// started and no completion arrives for `token`. A dead number is not this error: it ends with
+    /// `Written(Err(NotFound), bytes)`.
+    pub fn write_file(
+        &mut self,
+        file: FileId,
+        offset: u64,
+        bytes: Vec<u8>,
+        token: u64,
+    ) -> Result<(), FileBusy<Vec<u8>>> {
         check_token(token);
-        self.files.write(self.socks, file, offset, bytes, token);
+        self.files.write(self.socks, file, offset, bytes, token)
     }
 
     /// Reads from `offset` in the file into `buffer`, as many bytes as the buffer's length (`buffer.len()`, not its
@@ -498,12 +506,19 @@ impl<M> Context<'_, M> {
     /// kind differs between systems. A read that would end past offset `i64::MAX` ends with `InvalidInput`. A
     /// file takes one request at a time, as in [`Context::write_file`].
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// If a request is already pending on the file.
-    pub fn read_file(&mut self, file: FileId, offset: u64, buffer: Vec<u8>, token: u64) {
+    /// [`FileBusy`], handing `buffer` back, if a request is already pending on the file. The read is then not
+    /// started and no completion arrives for `token`.
+    pub fn read_file(
+        &mut self,
+        file: FileId,
+        offset: u64,
+        buffer: Vec<u8>,
+        token: u64,
+    ) -> Result<(), FileBusy<Vec<u8>>> {
         check_token(token);
-        self.files.read(self.socks, file, offset, buffer, token);
+        self.files.read(self.socks, file, offset, buffer, token)
     }
 
     /// Makes the bytes written to the file durable: what the standard library's `File::sync_data` does:
@@ -511,12 +526,13 @@ impl<M> Context<'_, M> {
     /// completion arrived before this call. The result arrives as [`Completion::Synced`]. On Windows the file
     /// must be opened with [`FileOptions::write`].
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// If a request is already pending on the file.
-    pub fn sync_file(&mut self, file: FileId, token: u64) {
+    /// [`FileBusy`] if a request is already pending on the file. The sync is then not started and no completion
+    /// arrives for `token`.
+    pub fn sync_file(&mut self, file: FileId, token: u64) -> Result<(), FileBusy> {
         check_token(token);
-        self.files.sync(self.socks, file, token);
+        self.files.sync(self.socks, file, token)
     }
 
     /// Makes the entries of the directory at `path` durable, so that a file created in it survives a crash of
@@ -532,12 +548,13 @@ impl<M> Context<'_, M> {
 
     /// Closes the file. The number is dead at once. The result arrives as [`Completion::Done`].
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// If a request is already pending on the file.
-    pub fn close_file(&mut self, file: FileId, token: u64) {
+    /// [`FileBusy`] if a request is already pending on the file. The file is then not closed, its number stays
+    /// alive, and no completion arrives for `token`.
+    pub fn close_file(&mut self, file: FileId, token: u64) -> Result<(), FileBusy> {
         check_token(token);
-        self.files.close(self.socks, file, token);
+        self.files.close(self.socks, file, token)
     }
 
     /// Makes the next round start without waiting and makes sure [`Handler::after_completions`] is called in the

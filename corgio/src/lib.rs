@@ -185,7 +185,7 @@ mod topology;
 
 pub use buf::{Buf, BufferStats, Buffers};
 pub use builder::{Balance, Builder, Numa, Placement};
-pub use file::{FileId, FileOptions};
+pub use file::{FileBusy, FileId, FileOptions};
 pub use handle::{Handle, SendError};
 pub use handler::{Completion, Context, Handler};
 pub use loop_stats::LoopStats;
