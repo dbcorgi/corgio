@@ -101,23 +101,25 @@ fn open_write_sync_close_lands_the_bytes_at_their_offsets() {
     let file = open(&server, &path, 1);
 
     server.call(0, move |_, cx| {
-        cx.write_file(file, 0, b"hello ".to_vec(), 2)
+        cx.write_file(file, 0, b"hello ".to_vec(), 2).unwrap()
     });
     match server.next() {
         Seen::Written(2, Ok(6), bytes) => assert_eq!(bytes, b"hello "),
         other => panic!("expected Written for token 2, got {other:?}"),
     }
 
-    server.call(0, move |_, cx| cx.write_file(file, 6, b"world".to_vec(), 3));
+    server.call(0, move |_, cx| {
+        cx.write_file(file, 6, b"world".to_vec(), 3).unwrap()
+    });
     match server.next() {
         Seen::Written(3, Ok(5), bytes) => assert_eq!(bytes, b"world"),
         other => panic!("expected Written for token 3, got {other:?}"),
     }
 
-    server.call(0, move |_, cx| cx.sync_file(file, 4));
+    server.call(0, move |_, cx| cx.sync_file(file, 4).unwrap());
     assert!(matches!(server.next(), Seen::Synced(4, Ok(()))));
 
-    server.call(0, move |_, cx| cx.close_file(file, 5));
+    server.call(0, move |_, cx| cx.close_file(file, 5).unwrap());
     assert!(matches!(server.next(), Seen::Done(5, Ok(()))));
 
     server.runtime.stop();
@@ -135,13 +137,17 @@ fn read_file_returns_the_bytes_at_the_offset() {
     let server = Server::with(Builder::new().threads(1));
     let file = open_with(&server, &path, read_only(), 1);
 
-    server.call(0, move |_, cx| cx.read_file(file, 3, vec![0; 4], 2));
+    server.call(0, move |_, cx| {
+        cx.read_file(file, 3, vec![0; 4], 2).unwrap()
+    });
     match server.next() {
         Seen::Read(2, Ok(4), buffer) => assert_eq!(buffer, b"3456"),
         other => panic!("expected Read for token 2, got {other:?}"),
     }
 
-    server.call(0, move |_, cx| cx.read_file(file, 0, vec![0; 10], 3));
+    server.call(0, move |_, cx| {
+        cx.read_file(file, 0, vec![0; 10], 3).unwrap()
+    });
     match server.next() {
         Seen::Read(3, Ok(10), buffer) => assert_eq!(buffer, b"0123456789"),
         other => panic!("expected Read for token 3, got {other:?}"),
@@ -161,7 +167,9 @@ fn a_read_that_reaches_the_end_of_the_file_reports_the_bytes_it_got() {
     let server = Server::with(Builder::new().threads(1));
     let file = open_with(&server, &path, read_only(), 1);
 
-    server.call(0, move |_, cx| cx.read_file(file, 4, vec![9; 8], 2));
+    server.call(0, move |_, cx| {
+        cx.read_file(file, 4, vec![9; 8], 2).unwrap()
+    });
     match server.next() {
         Seen::Read(2, Ok(2), buffer) => {
             assert_eq!(buffer.len(), 8);
@@ -171,19 +179,25 @@ fn a_read_that_reaches_the_end_of_the_file_reports_the_bytes_it_got() {
         other => panic!("expected Read for token 2, got {other:?}"),
     }
 
-    server.call(0, move |_, cx| cx.read_file(file, 6, vec![9; 8], 3));
+    server.call(0, move |_, cx| {
+        cx.read_file(file, 6, vec![9; 8], 3).unwrap()
+    });
     match server.next() {
         Seen::Read(3, Ok(0), buffer) => assert_eq!(buffer, vec![9; 8]),
         other => panic!("expected Read for token 3, got {other:?}"),
     }
 
-    server.call(0, move |_, cx| cx.read_file(file, 100, vec![9; 8], 4));
+    server.call(0, move |_, cx| {
+        cx.read_file(file, 100, vec![9; 8], 4).unwrap()
+    });
     match server.next() {
         Seen::Read(4, Ok(0), _) => {}
         other => panic!("expected Read for token 4, got {other:?}"),
     }
 
-    server.call(0, move |_, cx| cx.read_file(file, 0, Vec::new(), 5));
+    server.call(0, move |_, cx| {
+        cx.read_file(file, 0, Vec::new(), 5).unwrap()
+    });
     match server.next() {
         Seen::Read(5, Ok(0), buffer) => assert!(buffer.is_empty()),
         other => panic!("expected Read for token 5, got {other:?}"),
@@ -205,7 +219,9 @@ fn a_large_read_returns_every_byte_in_order() {
     let server = Server::with(Builder::new().threads(1));
     let file = open_with(&server, &path, read_only(), 1);
 
-    server.call(0, move |_, cx| cx.read_file(file, 0, vec![0; SIZE], 2));
+    server.call(0, move |_, cx| {
+        cx.read_file(file, 0, vec![0; SIZE], 2).unwrap()
+    });
     match server.next() {
         Seen::Read(2, Ok(n), buffer) => {
             assert_eq!(n, SIZE);
@@ -215,7 +231,7 @@ fn a_large_read_returns_every_byte_in_order() {
     }
 
     server.call(0, move |_, cx| {
-        cx.read_file(file, 70_000, vec![0; 100_000], 3)
+        cx.read_file(file, 70_000, vec![0; 100_000], 3).unwrap()
     });
     match server.next() {
         Seen::Read(3, Ok(100_000), buffer) => {
@@ -249,20 +265,22 @@ fn written_bytes_are_read_back_through_the_same_file() {
     );
 
     server.call(0, move |_, cx| {
-        cx.write_file(file, 0, b"hello world".to_vec(), 2)
+        cx.write_file(file, 0, b"hello world".to_vec(), 2).unwrap()
     });
     match server.next() {
         Seen::Written(2, Ok(11), _) => {}
         other => panic!("expected Written for token 2, got {other:?}"),
     }
 
-    server.call(0, move |_, cx| cx.read_file(file, 6, vec![0; 5], 3));
+    server.call(0, move |_, cx| {
+        cx.read_file(file, 6, vec![0; 5], 3).unwrap()
+    });
     match server.next() {
         Seen::Read(3, Ok(5), buffer) => assert_eq!(buffer, b"world"),
         other => panic!("expected Read for token 3, got {other:?}"),
     }
 
-    server.call(0, move |_, cx| cx.close_file(file, 4));
+    server.call(0, move |_, cx| cx.close_file(file, 4).unwrap());
     assert!(matches!(server.next(), Seen::Done(4, Ok(()))));
 
     server.runtime.stop();
@@ -288,14 +306,16 @@ fn reading_a_write_only_file_and_writing_a_read_only_file_fail() {
         1,
     );
 
-    server.call(0, move |_, cx| cx.read_file(a, 0, vec![7; 4], 2));
+    server.call(0, move |_, cx| cx.read_file(a, 0, vec![7; 4], 2).unwrap());
     match server.next() {
         Seen::Read(2, Err(_), buffer) => assert_eq!(buffer.len(), 4),
         other => panic!("expected Read(Err) for token 2, got {other:?}"),
     }
 
     let b = open_with(&server, &path, read_only(), 3);
-    server.call(0, move |_, cx| cx.write_file(b, 0, b"x".to_vec(), 4));
+    server.call(0, move |_, cx| {
+        cx.write_file(b, 0, b"x".to_vec(), 4).unwrap()
+    });
     match server.next() {
         Seen::Written(4, Err(_), bytes) => assert_eq!(bytes, b"x"),
         other => panic!("expected Written(Err) for token 4, got {other:?}"),
@@ -403,10 +423,12 @@ fn requests_on_a_closed_file_number_end_with_not_found() {
     let server = Server::with(Builder::new().threads(1));
     let file = open(&server, &path, 1);
 
-    server.call(0, move |_, cx| cx.close_file(file, 2));
+    server.call(0, move |_, cx| cx.close_file(file, 2).unwrap());
     assert!(matches!(server.next(), Seen::Done(2, Ok(()))));
 
-    server.call(0, move |_, cx| cx.write_file(file, 0, b"data".to_vec(), 3));
+    server.call(0, move |_, cx| {
+        cx.write_file(file, 0, b"data".to_vec(), 3).unwrap()
+    });
     match server.next() {
         Seen::Written(3, Err(error), bytes) => {
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
@@ -415,7 +437,9 @@ fn requests_on_a_closed_file_number_end_with_not_found() {
         other => panic!("expected Written(Err(NotFound)) for token 3, got {other:?}"),
     }
 
-    server.call(0, move |_, cx| cx.read_file(file, 0, vec![5; 3], 6));
+    server.call(0, move |_, cx| {
+        cx.read_file(file, 0, vec![5; 3], 6).unwrap()
+    });
     match server.next() {
         Seen::Read(6, Err(error), buffer) => {
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
@@ -424,13 +448,13 @@ fn requests_on_a_closed_file_number_end_with_not_found() {
         other => panic!("expected Read(Err(NotFound)) for token 6, got {other:?}"),
     }
 
-    server.call(0, move |_, cx| cx.sync_file(file, 4));
+    server.call(0, move |_, cx| cx.sync_file(file, 4).unwrap());
     match server.next() {
         Seen::Synced(4, Err(error)) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
         other => panic!("expected Synced(Err(NotFound)) for token 4, got {other:?}"),
     }
 
-    server.call(0, move |_, cx| cx.close_file(file, 5));
+    server.call(0, move |_, cx| cx.close_file(file, 5).unwrap());
     match server.next() {
         Seen::Done(5, Err(error)) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
         other => panic!("expected Done(Err(NotFound)) for token 5, got {other:?}"),
@@ -470,7 +494,7 @@ fn a_write_or_a_read_past_the_largest_offset_is_invalid_input() {
     {
         let token = 10 + 2 * at as u64;
         server.call(0, move |_, cx| {
-            cx.write_file(file, offset, b"abc".to_vec(), token)
+            cx.write_file(file, offset, b"abc".to_vec(), token).unwrap()
         });
         match server.next() {
             Seen::Written(received, Err(error), bytes) if received == token => {
@@ -486,7 +510,7 @@ fn a_write_or_a_read_past_the_largest_offset_is_invalid_input() {
 
         let token = token + 1;
         server.call(0, move |_, cx| {
-            cx.read_file(file, offset, vec![5; 3], token)
+            cx.read_file(file, offset, vec![5; 3], token).unwrap()
         });
         match server.next() {
             Seen::Read(received, Err(error), buffer) if received == token => {
@@ -502,15 +526,23 @@ fn a_write_or_a_read_past_the_largest_offset_is_invalid_input() {
     }
 
     // A request that ends exactly at the limit is not refused. It is empty, so it ends without a call to the OS.
-    server.call(0, move |_, cx| cx.read_file(file, LIMIT, Vec::new(), 2));
+    server.call(0, move |_, cx| {
+        cx.read_file(file, LIMIT, Vec::new(), 2).unwrap()
+    });
     assert!(matches!(server.next(), Seen::Read(2, Ok(0), _)));
-    server.call(0, move |_, cx| cx.write_file(file, LIMIT, Vec::new(), 3));
+    server.call(0, move |_, cx| {
+        cx.write_file(file, LIMIT, Vec::new(), 3).unwrap()
+    });
     assert!(matches!(server.next(), Seen::Written(3, Ok(0), _)));
 
     // The refused requests left no request pending: the file takes a write and a read.
-    server.call(0, move |_, cx| cx.write_file(file, 0, b"ok".to_vec(), 4));
+    server.call(0, move |_, cx| {
+        cx.write_file(file, 0, b"ok".to_vec(), 4).unwrap()
+    });
     assert!(matches!(server.next(), Seen::Written(4, Ok(2), _)));
-    server.call(0, move |_, cx| cx.read_file(file, 0, vec![0; 2], 5));
+    server.call(0, move |_, cx| {
+        cx.read_file(file, 0, vec![0; 2], 5).unwrap()
+    });
     match server.next() {
         Seen::Read(5, Ok(2), buffer) => assert_eq!(buffer, b"ok"),
         other => panic!("expected Read for token 5, got {other:?}"),
@@ -518,78 +550,6 @@ fn a_write_or_a_read_past_the_largest_offset_is_invalid_input() {
 
     server.runtime.stop();
     server.runtime.join().unwrap();
-}
-
-// What `Twice` asks of its file first.
-#[derive(Clone, Copy, Debug)]
-enum First {
-    Write,
-    Sync,
-}
-
-// What `Twice` asks of its file while the first request is pending.
-#[derive(Clone, Copy, Debug)]
-enum Second {
-    Write,
-    Read,
-    Sync,
-    Close,
-}
-
-// A handler that, as soon as its file's open completes, sends a first and then a second request on the file.
-struct Twice(First, Second);
-
-impl Handler for Twice {
-    type Message = ();
-
-    fn accepted(&mut self, _cx: &mut Context<'_, ()>, _listener: usize, _sock: Sock) {}
-
-    fn completed(&mut self, cx: &mut Context<'_, ()>, _token: u64, completion: Completion) {
-        if let Completion::Opened(Ok(file)) = completion {
-            match self.0 {
-                First::Write => cx.write_file(file, 0, vec![1], 1),
-                First::Sync => cx.sync_file(file, 1),
-            }
-            match self.1 {
-                Second::Write => cx.write_file(file, 0, vec![2], 2),
-                Second::Read => cx.read_file(file, 0, vec![0; 1], 2),
-                Second::Sync => cx.sync_file(file, 2),
-                Second::Close => cx.close_file(file, 2),
-            }
-        }
-    }
-}
-
-/// Catches a write, a read, a sync, or a close that is accepted while a write or a sync is still pending on the
-/// file instead of panicking.
-#[test]
-fn a_second_request_before_the_first_completion_panics() {
-    let _guard = files_test();
-    for first in [First::Write, First::Sync] {
-        for (second, method) in [
-            (Second::Write, "write_file"),
-            (Second::Read, "read_file"),
-            (Second::Sync, "sync_file"),
-            (Second::Close, "close_file"),
-        ] {
-            let dir = TempDir::new("pending");
-            let path = dir.path().join("file");
-            let runtime = Builder::new()
-                .threads(1)
-                .start(move |cx| {
-                    cx.open_file(path.clone(), create(), 0);
-                    Twice(first, second)
-                })
-                .unwrap();
-            let message = runtime_panic(runtime);
-            assert!(
-                message.contains(&format!(
-                    "{method}: a request is already pending on this file"
-                )),
-                "{first:?} then {second:?}: {message}"
-            );
-        }
-    }
 }
 
 /// Catches a write longer than one turn of the file thread that puts a later slice at the wrong offset.
@@ -604,7 +564,7 @@ fn a_large_write_lands_every_byte_in_order() {
     let file = open(&server, &path, 1);
 
     let bytes = content.clone();
-    server.call(0, move |_, cx| cx.write_file(file, 5, bytes, 2));
+    server.call(0, move |_, cx| cx.write_file(file, 5, bytes, 2).unwrap());
     match server.next() {
         Seen::Written(2, Ok(SIZE), _) => {}
         other => panic!("expected the whole write, got {other:?}"),
@@ -683,8 +643,8 @@ fn a_closed_number_is_dead_at_once() {
     let file = open(&server, &path, 1);
 
     server.call(0, move |_, cx| {
-        cx.close_file(file, 2);
-        cx.write_file(file, 0, b"late".to_vec(), 3);
+        cx.close_file(file, 2).unwrap();
+        cx.write_file(file, 0, b"late".to_vec(), 3).unwrap();
     });
     // The write ends on the spot, so its completion comes before the close's.
     match server.next() {
@@ -699,156 +659,6 @@ fn a_closed_number_is_dead_at_once() {
     server.runtime.stop();
     server.runtime.join().unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"");
-}
-
-// A handler that, as soon as its file's open completes, sends a write or a read that ends past the largest
-// offset and then another request on the file.
-struct AfterRefused {
-    read: bool,
-}
-
-impl Handler for AfterRefused {
-    type Message = ();
-
-    fn accepted(&mut self, _cx: &mut Context<'_, ()>, _listener: usize, _sock: Sock) {}
-
-    fn completed(&mut self, cx: &mut Context<'_, ()>, _token: u64, completion: Completion) {
-        if let Completion::Opened(Ok(file)) = completion {
-            if self.read {
-                cx.read_file(file, u64::MAX, vec![0; 1], 1);
-            } else {
-                cx.write_file(file, u64::MAX, vec![1], 1);
-            }
-            cx.sync_file(file, 2);
-        }
-    }
-}
-
-/// Catches a write or a read refused for its offset that does not hold the file until its completion is
-/// delivered: a second request would then be accepted before that completion instead of panicking.
-#[test]
-fn a_request_before_the_completion_of_a_refused_one_panics() {
-    let _guard = files_test();
-    for read in [false, true] {
-        let dir = TempDir::new("pending-refused");
-        let path = dir.path().join("file");
-        let runtime = Builder::new()
-            .threads(1)
-            .start(move |cx| {
-                cx.open_file(
-                    path.clone(),
-                    FileOptions {
-                        read: true,
-                        write: true,
-                        create: true,
-                        ..FileOptions::default()
-                    },
-                    0,
-                );
-                AfterRefused { read }
-            })
-            .unwrap();
-        let message = runtime_panic(runtime);
-        assert!(
-            message.contains("sync_file: a request is already pending on this file"),
-            "read {read}: {message}"
-        );
-    }
-}
-
-// A handler that, as soon as its file's open completes, sends a read and then a write on the file.
-struct ReadThenWrite;
-
-impl Handler for ReadThenWrite {
-    type Message = ();
-
-    fn accepted(&mut self, _cx: &mut Context<'_, ()>, _listener: usize, _sock: Sock) {}
-
-    fn completed(&mut self, cx: &mut Context<'_, ()>, _token: u64, completion: Completion) {
-        if let Completion::Opened(Ok(file)) = completion {
-            cx.read_file(file, 0, vec![0; 1], 1);
-            cx.write_file(file, 0, vec![2], 2);
-        }
-    }
-}
-
-/// Catches a read that does not mark its file as having a request pending, so that a second request is accepted
-/// while the read is still pending instead of panicking.
-#[test]
-fn a_request_while_a_read_is_pending_panics() {
-    let _guard = files_test();
-    let dir = TempDir::new("pending-read");
-    let path = dir.path().join("file");
-    let runtime = Builder::new()
-        .threads(1)
-        .start(move |cx| {
-            cx.open_file(
-                path.clone(),
-                FileOptions {
-                    read: true,
-                    write: true,
-                    create: true,
-                    ..FileOptions::default()
-                },
-                0,
-            );
-            ReadThenWrite
-        })
-        .unwrap();
-    let message = runtime_panic(runtime);
-    assert!(
-        message.contains("write_file: a request is already pending on this file"),
-        "{message}"
-    );
-}
-
-// A handler that opens two files, writes to both, and writes to the second again when the completion of the
-// first file's write arrives: before the completion of the second file's write is delivered.
-struct Early(Vec<corgio::FileId>);
-
-impl Handler for Early {
-    type Message = ();
-
-    fn accepted(&mut self, _cx: &mut Context<'_, ()>, _listener: usize, _sock: Sock) {}
-
-    fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, completion: Completion) {
-        match completion {
-            Completion::Opened(Ok(file)) => {
-                self.0.push(file);
-                if let [first, second] = self.0[..] {
-                    cx.write_file(first, 0, vec![1], 1);
-                    cx.write_file(second, 0, vec![2], 2);
-                    // Gives the file thread time to finish both, so that both results are collected in the
-                    // same round and the second completion waits behind the first.
-                    thread::sleep(std::time::Duration::from_millis(100));
-                }
-            }
-            Completion::Written(..) if token == 1 => cx.write_file(self.0[1], 1, vec![3], 3),
-            _ => {}
-        }
-    }
-}
-
-/// Catches a file that takes a request again as soon as the file thread finished the one before, instead of when
-/// that one's completion is delivered: the panic would then depend on timing.
-#[test]
-fn a_request_before_the_previous_completion_is_delivered_panics() {
-    let _guard = files_test();
-    let dir = TempDir::new("early");
-    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
-    let runtime = Builder::new()
-        .threads(1)
-        .start(move |cx| {
-            cx.open_file(a.clone(), create(), 10);
-            cx.open_file(b.clone(), create(), 11);
-            Early(Vec::new())
-        })
-        .unwrap();
-    let message = runtime_panic(runtime);
-    assert!(
-        message.contains("write_file: a request is already pending on this file"),
-        "{message}"
-    );
 }
 
 // A handler that makes the next request on its file from inside the delivery of the one before: write, sync,
@@ -867,10 +677,10 @@ impl Handler for Chain {
         match completion {
             Completion::Opened(Ok(file)) => {
                 self.file = Some(file);
-                cx.write_file(file, 0, b"chain".to_vec(), 1);
+                cx.write_file(file, 0, b"chain".to_vec(), 1).unwrap();
             }
-            Completion::Written(Ok(_), _) => cx.sync_file(self.file.unwrap(), 2),
-            Completion::Synced(Ok(())) => cx.close_file(self.file.unwrap(), 3),
+            Completion::Written(Ok(_), _) => cx.sync_file(self.file.unwrap(), 2).unwrap(),
+            Completion::Synced(Ok(())) => cx.close_file(self.file.unwrap(), 3).unwrap(),
             Completion::Done(result) => self.closed.send(result).unwrap(),
             other => panic!("unexpected completion: {other:?}"),
         }
@@ -898,6 +708,215 @@ fn the_next_request_can_be_made_from_the_completion_of_the_one_before() {
         .unwrap();
     done.recv_timeout(TIMEOUT).unwrap().unwrap();
     assert_eq!(fs::read(&path).unwrap(), b"chain");
+    runtime.stop();
+    runtime.join().unwrap();
+}
+
+// What `Overlap` asks of its file first, with token 1.
+#[derive(Clone, Copy, Debug)]
+enum First {
+    Write,
+    Read,
+    Sync,
+    // A write refused for its offset: it ends on the spot, but holds the file until its completion is delivered.
+    WritePastTheLimit,
+}
+
+// What `Overlap` asks of its file, with token 2, while the first request is pending.
+#[derive(Clone, Copy, Debug)]
+enum Second {
+    Write,
+    Read,
+    Sync,
+    Close,
+}
+
+// What `Overlap` saw.
+#[derive(Debug, PartialEq)]
+enum Overlapped {
+    // The second request was refused, with what it handed back.
+    Refused(Option<Vec<u8>>),
+    // The second request was accepted.
+    Accepted,
+    // A completion other than the close's arrived for this token.
+    Completed(u64),
+    // The close made after the first request's completion ended with this.
+    Closed(Option<io::ErrorKind>),
+}
+
+// A handler that, as soon as its file's open completes, makes a first and then a second request on the file,
+// and closes the file when the first request's completion arrives.
+struct Overlap {
+    first: First,
+    second: Second,
+    file: Option<corgio::FileId>,
+    seen: mpsc::Sender<Overlapped>,
+}
+
+impl Handler for Overlap {
+    type Message = ();
+
+    fn accepted(&mut self, _cx: &mut Context<'_, ()>, _listener: usize, _sock: Sock) {}
+
+    fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, completion: Completion) {
+        match completion {
+            Completion::Opened(Ok(file)) => {
+                self.file = Some(file);
+                match self.first {
+                    First::Write => cx.write_file(file, 0, vec![1], 1).unwrap(),
+                    First::Read => cx.read_file(file, 0, vec![0; 1], 1).unwrap(),
+                    First::Sync => cx.sync_file(file, 1).unwrap(),
+                    First::WritePastTheLimit => cx.write_file(file, u64::MAX, vec![1], 1).unwrap(),
+                }
+                let refused = match self.second {
+                    Second::Write => cx
+                        .write_file(file, 0, vec![2, 2], 2)
+                        .map_err(|busy| Some(busy.0)),
+                    Second::Read => cx
+                        .read_file(file, 0, vec![3; 3], 2)
+                        .map_err(|busy| Some(busy.0)),
+                    Second::Sync => cx.sync_file(file, 2).map_err(|_| None),
+                    Second::Close => cx.close_file(file, 2).map_err(|_| None),
+                };
+                let seen = match refused {
+                    Ok(()) => Overlapped::Accepted,
+                    Err(back) => Overlapped::Refused(back),
+                };
+                self.seen.send(seen).unwrap();
+            }
+            Completion::Done(result) => {
+                let closed = Overlapped::Closed(result.err().map(|error| error.kind()));
+                self.seen.send(closed).unwrap();
+            }
+            _ => {
+                self.seen.send(Overlapped::Completed(token)).unwrap();
+                if token == 1 {
+                    cx.close_file(self.file.unwrap(), 3).unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// Catches a write, a read, a sync, or a close accepted while a request is pending on the file (a write, a read,
+/// a sync, or a write that ended on the spot for its offset); a refusal that does not hand the buffer back,
+/// that delivers a completion for its token, that ends the pending request, or that keeps the file from taking
+/// requests afterwards; and a refused close that kills the number.
+#[test]
+fn a_second_request_before_the_first_completion_is_refused() {
+    let _guard = files_test();
+    for first in [
+        First::Write,
+        First::Read,
+        First::Sync,
+        First::WritePastTheLimit,
+    ] {
+        for second in [Second::Write, Second::Read, Second::Sync, Second::Close] {
+            let dir = TempDir::new("pending");
+            let path = dir.path().join("file");
+            let (seen, events) = mpsc::channel();
+            let runtime = Builder::new()
+                .threads(1)
+                .start(move |cx| {
+                    cx.open_file(
+                        path.clone(),
+                        FileOptions {
+                            read: true,
+                            write: true,
+                            create: true,
+                            ..FileOptions::default()
+                        },
+                        0,
+                    );
+                    Overlap {
+                        first,
+                        second,
+                        file: None,
+                        seen: seen.clone(),
+                    }
+                })
+                .unwrap();
+            let back = match second {
+                Second::Write => Some(vec![2, 2]),
+                Second::Read => Some(vec![3; 3]),
+                Second::Sync | Second::Close => None,
+            };
+            let expected = [
+                Overlapped::Refused(back),
+                Overlapped::Completed(1),
+                // `None`: the close succeeded, so the number was alive and the file took a request again.
+                Overlapped::Closed(None),
+            ];
+            for event in expected {
+                assert_eq!(
+                    events.recv_timeout(TIMEOUT).unwrap(),
+                    event,
+                    "{first:?} then {second:?}"
+                );
+            }
+            runtime.stop();
+            runtime.join().unwrap();
+            // Every handler is dropped by now, so this is everything that was left.
+            let rest: Vec<Overlapped> = events.try_iter().collect();
+            assert!(rest.is_empty(), "{first:?} then {second:?}: {rest:?}");
+        }
+    }
+}
+
+// A handler that opens two files, writes to both, and writes to the second again when the completion of the
+// first file's write arrives: before the completion of the second file's write is delivered. It reports whether
+// that write was refused.
+struct Early {
+    files: Vec<corgio::FileId>,
+    refused: mpsc::Sender<bool>,
+}
+
+impl Handler for Early {
+    type Message = ();
+
+    fn accepted(&mut self, _cx: &mut Context<'_, ()>, _listener: usize, _sock: Sock) {}
+
+    fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, completion: Completion) {
+        match completion {
+            Completion::Opened(Ok(file)) => {
+                self.files.push(file);
+                if let [first, second] = self.files[..] {
+                    cx.write_file(first, 0, vec![1], 1).unwrap();
+                    cx.write_file(second, 0, vec![2], 2).unwrap();
+                    // Gives the file thread time to finish both, so that both results are collected in the
+                    // same round and the second completion waits behind the first.
+                    thread::sleep(std::time::Duration::from_millis(100));
+                }
+            }
+            Completion::Written(..) if token == 1 => {
+                let refused = cx.write_file(self.files[1], 1, vec![3], 3).is_err();
+                self.refused.send(refused).unwrap();
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Catches a file that takes a request again as soon as the file thread finished the one before, instead of when
+/// that one's completion is delivered: the refusal would then depend on timing.
+#[test]
+fn a_request_before_the_previous_completion_is_delivered_is_refused() {
+    let _guard = files_test();
+    let dir = TempDir::new("early");
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    let (refused, answers) = mpsc::channel();
+    let runtime = Builder::new()
+        .threads(1)
+        .start(move |cx| {
+            cx.open_file(a.clone(), create(), 10);
+            cx.open_file(b.clone(), create(), 11);
+            Early {
+                files: Vec::new(),
+                refused: refused.clone(),
+            }
+        })
+        .unwrap();
+    assert!(answers.recv_timeout(TIMEOUT).unwrap());
     runtime.stop();
     runtime.join().unwrap();
 }
@@ -962,8 +981,8 @@ fn a_small_write_to_another_file_finishes_before_a_large_write() {
     let held = fifo.path.clone();
     server.call(0, move |_, cx| {
         cx.open_file(held, read_only(), 5);
-        cx.write_file(a, 0, vec![7; LARGE], 3);
-        cx.write_file(b, 0, vec![9], 4);
+        cx.write_file(a, 0, vec![7; LARGE], 3).unwrap();
+        cx.write_file(b, 0, vec![9], 4).unwrap();
     });
     fifo.release();
 
@@ -1002,8 +1021,8 @@ fn a_small_write_to_another_file_finishes_before_a_large_read() {
     let held = fifo.path.clone();
     server.call(0, move |_, cx| {
         cx.open_file(held, read_only(), 5);
-        cx.read_file(a, 0, vec![0; LARGE], 3);
-        cx.write_file(b, 0, vec![9], 4);
+        cx.read_file(a, 0, vec![0; LARGE], 3).unwrap();
+        cx.write_file(b, 0, vec![9], 4).unwrap();
     });
     fifo.release();
 
@@ -1050,7 +1069,7 @@ fn stopping_with_a_write_pending_joins() {
     let file = open(&server, &path, 1);
 
     server.call(0, move |_, cx| {
-        cx.write_file(file, 0, vec![3; 8 * 1024 * 1024], 2)
+        cx.write_file(file, 0, vec![3; 8 * 1024 * 1024], 2).unwrap()
     });
     server.runtime.stop();
     let (joined, join) = mpsc::channel();
@@ -1072,7 +1091,9 @@ fn stopping_with_a_read_pending_joins() {
     let server = Server::with(Builder::new().threads(1));
     let file = open_with(&server, &path, read_only(), 1);
 
-    server.call(0, move |_, cx| cx.read_file(file, 0, vec![0; LARGE], 2));
+    server.call(0, move |_, cx| {
+        cx.read_file(file, 0, vec![0; LARGE], 2).unwrap()
+    });
     server.runtime.stop();
     let (joined, join) = mpsc::channel();
     thread::spawn(move || {

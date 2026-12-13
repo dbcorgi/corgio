@@ -14,6 +14,7 @@ use crate::handler::Completion;
 use crate::poll::socks::Socks;
 use crate::slab::{Key, Slab};
 use std::collections::{HashMap, VecDeque};
+use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
@@ -61,6 +62,23 @@ pub struct FileOptions {
     /// The permissions of a created file on Unix (`0o644` when `None`). Ignored on Windows.
     pub mode: Option<u32>,
 }
+
+/// The error of a file request made while another request on the same file is pending: the file takes one
+/// request at a time, and the one before has not had its completion delivered.
+///
+/// The refused request was not started: no completion arrives for its token, and the file and its pending
+/// request are as they were. The field hands back what the request was given: the bytes of a write, the buffer
+/// of a read, and nothing for a sync or a close.
+#[derive(Debug)]
+pub struct FileBusy<T = ()>(pub T);
+
+impl<T> fmt::Display for FileBusy<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a request is already pending on this file")
+    }
+}
+
+impl<T: fmt::Debug> std::error::Error for FileBusy<T> {}
 
 /// One open file in the table.
 struct Entry {
@@ -192,7 +210,7 @@ impl Files {
     }
 
     /// Sends a write request, or queues `Written(Err(NotFound))` right away for a dead number, handing `bytes`
-    /// back. Panics if a request is already pending on the file.
+    /// back. Refuses it, handing `bytes` back, if a request is already pending on the file.
     pub(crate) fn write(
         &mut self,
         socks: &mut Socks,
@@ -200,22 +218,23 @@ impl Files {
         offset: u64,
         bytes: Vec<u8>,
         token: u64,
-    ) {
+    ) -> Result<(), FileBusy<Vec<u8>>> {
         let Some(entry) = self.table.get_mut(file.key()) else {
-            return socks.finish(token, Completion::Written(Err(not_found()), bytes), None);
+            socks.finish(token, Completion::Written(Err(not_found()), bytes), None);
+            return Ok(());
         };
-        assert!(
-            !entry.pending,
-            "write_file: a request is already pending on this file"
-        );
+        if entry.pending {
+            return Err(FileBusy(bytes));
+        }
         // A refused request holds the file like any other, until its completion is delivered.
         entry.pending = true;
         if past_the_limit(offset, bytes.len()) {
-            return socks.finish(
+            socks.finish(
                 token,
                 Completion::Written(Err(too_far()), bytes),
                 Some(file),
             );
+            return Ok(());
         }
         let key = entry.key;
         self.send(Job::Write {
@@ -226,10 +245,11 @@ impl Files {
             token,
             written: 0,
         });
+        Ok(())
     }
 
     /// Sends a read request, or queues `Read(Err(NotFound))` right away for a dead number, handing `buffer`
-    /// back. Panics if a request is already pending on the file.
+    /// back. Refuses it, handing `buffer` back, if a request is already pending on the file.
     pub(crate) fn read(
         &mut self,
         socks: &mut Socks,
@@ -237,18 +257,19 @@ impl Files {
         offset: u64,
         buffer: Vec<u8>,
         token: u64,
-    ) {
+    ) -> Result<(), FileBusy<Vec<u8>>> {
         let Some(entry) = self.table.get_mut(file.key()) else {
-            return socks.finish(token, Completion::Read(Err(not_found()), buffer), None);
+            socks.finish(token, Completion::Read(Err(not_found()), buffer), None);
+            return Ok(());
         };
-        assert!(
-            !entry.pending,
-            "read_file: a request is already pending on this file"
-        );
+        if entry.pending {
+            return Err(FileBusy(buffer));
+        }
         // A refused request holds the file like any other, until its completion is delivered.
         entry.pending = true;
         if past_the_limit(offset, buffer.len()) {
-            return socks.finish(token, Completion::Read(Err(too_far()), buffer), Some(file));
+            socks.finish(token, Completion::Read(Err(too_far()), buffer), Some(file));
+            return Ok(());
         }
         let key = entry.key;
         self.send(Job::Read {
@@ -259,36 +280,50 @@ impl Files {
             token,
             filled: 0,
         });
+        Ok(())
     }
 
-    /// Sends a sync request, or queues `Synced(Err(NotFound))` right away for a dead number. Panics if a request
-    /// is already pending on the file.
-    pub(crate) fn sync(&mut self, socks: &mut Socks, file: FileId, token: u64) {
+    /// Sends a sync request, or queues `Synced(Err(NotFound))` right away for a dead number. Refuses it if a
+    /// request is already pending on the file.
+    pub(crate) fn sync(
+        &mut self,
+        socks: &mut Socks,
+        file: FileId,
+        token: u64,
+    ) -> Result<(), FileBusy> {
         let Some(entry) = self.table.get_mut(file.key()) else {
-            return socks.finish(token, Completion::Synced(Err(not_found())), None);
+            socks.finish(token, Completion::Synced(Err(not_found())), None);
+            return Ok(());
         };
-        assert!(
-            !entry.pending,
-            "sync_file: a request is already pending on this file"
-        );
+        if entry.pending {
+            return Err(FileBusy(()));
+        }
         entry.pending = true;
         let key = entry.key;
         self.send(Job::Sync { file, key, token });
+        Ok(())
     }
 
     /// Closes a file. The number dies at once; the file itself is dropped on the file thread. For a dead number
-    /// queues `Done(Err(NotFound))` right away. Panics if a request is already pending on the file.
-    pub(crate) fn close(&mut self, socks: &mut Socks, file: FileId, token: u64) {
+    /// queues `Done(Err(NotFound))` right away. Refuses the close, leaving the number alive, if a request is
+    /// already pending on the file.
+    pub(crate) fn close(
+        &mut self,
+        socks: &mut Socks,
+        file: FileId,
+        token: u64,
+    ) -> Result<(), FileBusy> {
         let Some(entry) = self.table.get_mut(file.key()) else {
-            return socks.finish(token, Completion::Done(Err(not_found())), None);
+            socks.finish(token, Completion::Done(Err(not_found())), None);
+            return Ok(());
         };
-        assert!(
-            !entry.pending,
-            "close_file: a request is already pending on this file"
-        );
+        if entry.pending {
+            return Err(FileBusy(()));
+        }
         let key = entry.key;
         self.table.remove(file.key()).expect("just looked up");
         self.send(Job::Close { key, token });
+        Ok(())
     }
 
     /// Applies the results the file thread has finished: fills slots for opened files, and queues each completion
