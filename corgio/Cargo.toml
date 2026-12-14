@@ -41,16 +41,12 @@ openssl = { version = "0.10.82", optional = true }
 # `TcpListener::bind` fixes it at 128). The tests already used it, so no new crate enters the dependency graph.
 socket2 = "0.6"
 
-# The two crates below are used for the OS calls with which src/affinity.rs pins threads to CPUs and
-# src/topology.rs reads the CPU layout. Both are the same versions mio already uses, so no new crate enters the
-# dependency graph. windows-sys's Win32_Foundation is there for the HANDLE type GetCurrentThread returns and
-# for ERROR_INSUFFICIENT_BUFFER.
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
-
-# Buffer memory on macOS (src/mem.rs: mmap, madvise). The same version as on Linux and already used by mio, so
-# it is not a new crate.
-[target.'cfg(target_os = "macos")'.dependencies]
+# The two crates below are used for OS calls. Both are the same versions mio already uses, so no new crate enters
+# the dependency graph. libc: on Linux src/affinity.rs pins threads to CPUs and src/topology.rs reads the CPU
+# layout with it, on Linux and macOS src/mem.rs gets the buffer memory with it (mmap, madvise), and on every Unix
+# src/file.rs takes `O_NONBLOCK` from it. windows-sys's Win32_Foundation is there for the HANDLE type
+# GetCurrentThread returns and for ERROR_INSUFFICIENT_BUFFER.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]

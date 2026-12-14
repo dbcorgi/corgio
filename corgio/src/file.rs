@@ -68,10 +68,9 @@ pub struct FileOptions {
     pub truncate: bool,
     /// The permissions of a created file on Unix (`0o644` when `None`). Ignored on Windows.
     pub mode: Option<u32>,
-    /// Extra flags for the `open` call on Unix, given as the standard library's `OpenOptionsExt::custom_flags`
-    /// takes them (it masks the access mode bits out). 0 adds none. With `O_NONBLOCK` the open of a FIFO for
-    /// reading returns at once instead of waiting for a writer. Ignored on Windows.
-    pub custom_flags: i32,
+    /// Opens the file with `O_NONBLOCK` on Unix: the open of a FIFO for reading returns at once instead of
+    /// waiting for a writer. Ignored on Windows.
+    pub nonblocking: bool,
 }
 
 /// The error of a file request made while another request on the same file is pending: the file takes one
@@ -923,8 +922,12 @@ fn open_file(path: &Path, options: FileOptions) -> io::Result<File> {
         .create_new(options.create_new)
         .truncate(options.truncate);
     #[cfg(unix)]
-    open.mode(options.mode.unwrap_or(0o644))
-        .custom_flags(options.custom_flags);
+    {
+        open.mode(options.mode.unwrap_or(0o644));
+        if options.nonblocking {
+            open.custom_flags(libc::O_NONBLOCK);
+        }
+    }
     open.open(path)
 }
 
