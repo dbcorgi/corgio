@@ -916,13 +916,15 @@ fn a_second_request_before_the_first_completion_is_refused() {
     }
 }
 
-// A handler that opens two files (tokens 10 and 11), writes to both, and writes to the second again when the
-// completion of the first file's write arrives: before the completion of the second file's write is delivered.
-// It reports whether that write was refused.
+// A handler that opens two files (tokens 10 and 11), writes to the first, writes to the second or asks about it,
+// and writes to the second again when the completion of the first file's write arrives: before the completion
+// of the second file's request is delivered. It reports whether that write was refused.
 struct Early {
     files: Vec<corgio::FileId>,
-    // A file opened after the two writes. The file thread takes its requests in order and each write is one
-    // turn of it, so once this file exists both writes have ended.
+    // Whether the second file's request is a stat instead of a write.
+    stat: bool,
+    // A file opened after the two requests. The file thread takes its requests in order and each of them is one
+    // turn of it, so once this file exists both have ended.
     marker: PathBuf,
     refused: mpsc::Sender<bool>,
 }
@@ -938,7 +940,11 @@ impl Handler for Early {
                 self.files.push(file);
                 if let [first, second] = self.files[..] {
                     cx.write_file(first, 0, vec![1], 1).unwrap();
-                    cx.write_file(second, 0, vec![2], 2).unwrap();
+                    if self.stat {
+                        cx.stat_file(second, 2).unwrap();
+                    } else {
+                        cx.write_file(second, 0, vec![2], 2).unwrap();
+                    }
                     // Waits here until the file thread has finished both, so that both results are collected
                     // in the same round and the second completion waits behind the first.
                     cx.open_file(self.marker.clone(), create(), 12);
@@ -962,29 +968,36 @@ impl Handler for Early {
 }
 
 /// Catches a file that takes a request again as soon as the file thread finished the one before, instead of when
-/// that one's completion is delivered: the refusal would then depend on timing.
+/// that one's completion is delivered: the refusal would then depend on timing. The request before is a write
+/// in one run and a stat in the other.
 #[test]
 fn a_request_before_the_previous_completion_is_delivered_is_refused() {
     let _guard = files_test();
-    let dir = TempDir::new("early");
-    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
-    let marker = dir.path().join("marker");
-    let (refused, answers) = mpsc::channel();
-    let runtime = Builder::new()
-        .threads(1)
-        .start(move |cx| {
-            cx.open_file(a.clone(), create(), 10);
-            cx.open_file(b.clone(), create(), 11);
-            Early {
-                files: Vec::new(),
-                marker: marker.clone(),
-                refused: refused.clone(),
-            }
-        })
-        .unwrap();
-    assert!(answers.recv_timeout(TIMEOUT).unwrap());
-    runtime.stop();
-    runtime.join().unwrap();
+    for stat in [false, true] {
+        let dir = TempDir::new("early");
+        let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+        let marker = dir.path().join("marker");
+        let (refused, answers) = mpsc::channel();
+        let runtime = Builder::new()
+            .threads(1)
+            .start(move |cx| {
+                cx.open_file(a.clone(), create(), 10);
+                cx.open_file(b.clone(), create(), 11);
+                Early {
+                    files: Vec::new(),
+                    stat,
+                    marker: marker.clone(),
+                    refused: refused.clone(),
+                }
+            })
+            .unwrap();
+        assert!(
+            answers.recv_timeout(TIMEOUT).unwrap(),
+            "the request was accepted (stat: {stat})"
+        );
+        runtime.stop();
+        runtime.join().unwrap();
+    }
 }
 
 // The size of the large request of the fairness tests: 256 turns of the file thread.
@@ -1210,6 +1223,19 @@ fn stat_reports_the_length_and_the_type() {
     server.runtime.join().unwrap();
 }
 
+/// Catches a path stat that does not start the file thread when it is the thread's first file request.
+#[test]
+fn a_path_stat_starts_the_file_thread() {
+    let _guard = files_test();
+    let dir = TempDir::new("statfirst");
+    let server = Server::with(Builder::new().threads(1));
+
+    assert!(stat_path(&server, dir.path(), 1).is_dir());
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
 /// Catches a stat that cannot tell a replaced file from the one that is open: after another file is renamed over
 /// the path, the open file must keep its device and inode numbers and its length, and the path must report the
 /// new file's.
@@ -1258,8 +1284,8 @@ fn stat_tells_a_replaced_path_from_the_open_file() {
     server.runtime.join().unwrap();
 }
 
-/// Catches a stat that does not hold the file until its completion is delivered, one that goes through while
-/// another request holds the file, and a refused stat that still gets a completion.
+/// Catches a stat that does not mark its file as taken, one that goes through while another request holds the
+/// file, and a refused request that still gets a completion.
 #[test]
 fn a_stat_takes_its_turn_on_the_file() {
     let _guard = files_test();

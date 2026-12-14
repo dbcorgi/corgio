@@ -507,8 +507,8 @@ impl<M> Context<'_, M> {
     /// kind differs between systems. A write that would end past offset `i64::MAX` ends with `InvalidInput`.
     /// Empty `bytes` end with `Ok(0)` without touching the file.
     ///
-    /// A file takes one request at a time: write, read, sync, and close must each be made after the completion
-    /// of the one before is delivered. So a sync started after a write's completion covers that write.
+    /// A file takes one request at a time: write, read, sync, stat, and close must each be made after the
+    /// completion of the one before is delivered. So a sync started after a write's completion covers that write.
     ///
     /// # Errors
     ///
@@ -589,10 +589,10 @@ impl<M> Context<'_, M> {
         self.files.stat(self.socks, file, token)
     }
 
-    /// Asks the OS about the file at `path` without opening it, following symbolic links: what the standard
-    /// library's `std::fs::metadata` does. The result arrives as [`Completion::Stat`]. On Unix, device and inode
-    /// numbers equal to those [`Context::stat_file`] gives for an open file say that the path still names that
-    /// file.
+    /// Asks the OS about the file at `path`, following symbolic links: what the standard library's
+    /// `std::fs::metadata` does (on Unix a `stat` call, which does not open the file). The result arrives as
+    /// [`Completion::Stat`]. On Unix, device and inode numbers equal to those [`Context::stat_file`] gives for an
+    /// open file say that the path still names that file.
     ///
     /// It shares [`Context::open_file`]'s file thread: requests made before their completions arrive queue on it
     /// without bound. A start of the file thread that fails ends this request with `Stat(Err(_))`, and a later

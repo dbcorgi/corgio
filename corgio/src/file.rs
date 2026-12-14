@@ -69,8 +69,8 @@ pub struct FileOptions {
     /// The permissions of a created file on Unix (`0o644` when `None`). Ignored on Windows.
     pub mode: Option<u32>,
     /// Extra flags for the `open` call on Unix, given as the standard library's `OpenOptionsExt::custom_flags`
-    /// takes them (it masks the access mode bits out). 0 adds none. With `O_NONBLOCK` the open of a FIFO returns
-    /// at once instead of waiting for the other end. Ignored on Windows.
+    /// takes them (it masks the access mode bits out). 0 adds none. With `O_NONBLOCK` the open of a FIFO for
+    /// reading returns at once instead of waiting for a writer. Ignored on Windows.
     pub custom_flags: i32,
 }
 
@@ -79,7 +79,7 @@ pub struct FileOptions {
 ///
 /// The refused request was not started: no completion arrives for its token, and the file and its pending
 /// request are as they were. The field hands back what the request was given: the bytes of a write, the buffer
-/// of a read, and nothing for a sync or a close.
+/// of a read, and nothing for a sync, a stat, or a close.
 pub struct FileBusy<T = ()>(pub T);
 
 // Written by hand so that an `unwrap` does not print the whole buffer, and needs no `T: Debug`.

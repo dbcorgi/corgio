@@ -38,7 +38,8 @@
 //!   of 16 KiB (128 MiB).
 //! - Requests carry a user token (`0..=`[`MAX_TOKEN`]). The runtime does not know its meaning and returns it
 //!   unchanged with the completion.
-//! - Files are opened, written, read, synced, and closed through [`Context`] too ([`FileId`], [`FileOptions`]).
+//! - Files are opened, written, read, synced, asked about, and closed through [`Context`] too ([`FileId`],
+//!   [`FileOptions`]).
 //!   A file takes one request at a time; one made before the completion of the one before is delivered is
 //!   refused with `Err(`[`FileBusy`]`)`.
 //!   A thread starts a file thread at its first [`Context::open_file`], [`Context::sync_dir`], or
