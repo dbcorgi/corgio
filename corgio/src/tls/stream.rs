@@ -120,9 +120,9 @@ enum Sending {
 /// TLS errors come wrapped in [`InvalidData`](ErrorKind::InvalidData): a `rustls::Error` from the rustls engine,
 /// an `openssl::ssl::Error` from the OpenSSL engine. When received bytes cause a TLS error, the stream makes one
 /// attempt to send the alert the engine queued, and
-/// [`on_recv`](TlsStream::on_recv) or [`resume`](TlsStream::resume) returns the error right away. Plaintext in
-/// the same receive is not yielded. Handshake failures come here too. The socket is still alive, so the handler
-/// closes it.
+/// [`on_recv`](TlsStream::on_recv) or [`resume`](TlsStream::resume) returns the error instead of `Progress`.
+/// Earlier completions of the same read may already have delivered plaintext from valid records. Handshake
+/// failures come here too. The socket is still alive, so the handler closes it.
 ///
 /// Other errors are reported late.
 ///
@@ -149,9 +149,9 @@ enum Sending {
 /// # Shutting down
 ///
 /// 1. The handler [`close`](Context::close)s the socket with a token other than the stream token.
-/// 2. After that, it keeps passing completions that come with the stream token (cancellations of pending
-///    requests) to `on_recv`, `on_sent`, and `on_done`.
-/// 3. Once [`in_flight`](TlsStream::in_flight) reaches 0, it takes out the held ciphertext buffers with
+/// 2. It keeps passing all completions with the stream token to `on_recv`, `on_sent`, and `on_done`. These
+///    calls can put in new requests whose completions arrive after the close's `Done`.
+/// 3. Once the close's `Done` has arrived and [`in_flight`](TlsStream::in_flight) is 0, it takes out the buffers with
 ///    [`into_parts`](TlsStream::into_parts) and [`release`](Context::release)s them. A `Buf` being sent can be
 ///    returned only after its `Sent` comes, so calling `into_parts` while sending panics.
 ///
@@ -1361,8 +1361,7 @@ mod tests {
     // On `WouldBlock` from `read`, the handler sends a reply and calls `resume` after its `Sent` comes, so there
     // is a moment when `on_sent` decides whether to arm a receive while the plaintext is empty and ciphertext is
     // held.
-    // The queue fills only if one buffer of ciphertext is larger than rustls's plaintext queue (16 KiB), so the
-    // runtime starts with 64 KiB buffers.
+    // Use a single 64 KiB buffer per read to fill rustls's 16 KiB plaintext queue within that buffer.
     #[test]
     fn a_held_buffer_blocks_the_next_receive() {
         const LEN: usize = 200 * 1024;

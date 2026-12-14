@@ -28,10 +28,10 @@
 //!    the last handshake message may already be in the session.
 //! 3. **Read until `WouldBlock`, then `resume`.** On [`Progress::readable`], call `read` until
 //!    [`WouldBlock`](std::io::ErrorKind::WouldBlock) (or the end or an error), then call
-//!    [`resume`](TlsStream::resume). The stream arms the next receive only when the session's plaintext is empty
-//!    and it holds no ciphertext, so if the handler stops before that, no further receive completion comes. If it
-//!    stops before that because of a budget, call [`request_turn`](crate::Context::request_turn), finish
-//!    reading in [`after_completions`](crate::Handler::after_completions), then call `resume`.
+//!    [`resume`](TlsStream::resume). The next read waits until the session's plaintext is empty and the stream
+//!    holds no ciphertext. Keep passing on the rest of the current read's `Recv` completions even if the handler
+//!    stops reading plaintext for its own budget. In that case call [`request_turn`](crate::Context::request_turn),
+//!    finish reading in [`after_completions`](crate::Handler::after_completions), then call `resume`.
 //! 4. **`resume` after buffers come back.** Receives wait for buffers by themselves, but sends take theirs with
 //!    [`alloc`](crate::Context::alloc). On [`Progress::needs_buffers`] (a send of handshake messages, alerts, or
 //!    ciphertext was deferred) or when `write`, `flush`, or `close_write` returns `ENOBUFS`, call `resume`
@@ -39,9 +39,9 @@
 //!    [`free_buffers`](crate::Context::free_buffers)` > 0`). Retrying right away with `request_turn` only spins.
 //!
 //! To shut down, the handler `close`s the socket with a token other than the stream token, keeps passing on the
-//! completions (cancellations) that then come with the stream token, and once [`in_flight`](TlsStream::in_flight)
-//! reaches 0, takes out the held ciphertext buffers with [`into_parts`](TlsStream::into_parts) and returns them
-//! ("Shutting down" in [`TlsStream`]).
+//! completions that come with the stream token, and waits for both the close's `Done` and
+//! [`in_flight`](TlsStream::in_flight) to reach 0 before returning all the buffers from
+//! [`into_parts`](TlsStream::into_parts). A completion can cause another request even after the close.
 //!
 //! # Example
 //!
@@ -62,13 +62,14 @@
 //! // The bit added to the token of a close request. It does not overlap stream tokens (connection numbers).
 //! const CLOSE: u64 = 1 << 40;
 //!
+//! enum State { Open, Closing, Closed }
+//!
 //! struct Conn {
 //!     tls: TlsStream,
 //!     received: usize,
 //!     // A send was deferred for lack of buffers (rule 4).
 //!     starved: bool,
-//!     // The socket is closing.
-//!     closing: bool,
+//!     state: State,
 //! }
 //!
 //! impl Conn {
@@ -109,12 +110,11 @@
 //!     // Passes the progress to the connection. Closes the socket if the peer has finished or an error occurs.
 //!     fn step(&mut self, cx: &mut Context<'_, ()>, id: u64, progress: io::Result<Progress>) {
 //!         let Some(conn) = self.conns.get_mut(&id) else { return };
-//!         // Completions (cancellations) that come while closing are only passed to the stream.
-//!         if conn.closing {
+//!         if !matches!(conn.state, State::Open) {
 //!             return;
 //!         }
 //!         if !matches!(progress.and_then(|p| conn.apply(cx, p)), Ok(false)) {
-//!             conn.closing = true;
+//!             conn.state = State::Closing;
 //!             cx.close(conn.tls.sock(), id | CLOSE);
 //!         }
 //!     }
@@ -132,7 +132,7 @@
 //!             Ok(mut tls) => {
 //!                 // Rule 1: start once after creating.
 //!                 let progress = tls.start(cx);
-//!                 let conn = Conn { tls, received: 0, starved: false, closing: false };
+//!                 let conn = Conn { tls, received: 0, starved: false, state: State::Open };
 //!                 self.conns.insert(id, conn);
 //!                 self.step(cx, id, progress);
 //!             }
@@ -142,26 +142,28 @@
 //!     }
 //!
 //!     fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, completion: Completion) {
+//!         let id = token & !CLOSE;
+//!         let Some(conn) = self.conns.get_mut(&id) else { return };
 //!         if token & CLOSE != 0 {
-//!             // The close is done. Every completion of the stream's requests has already come, so take out the
-//!             // held buffers and return them.
-//!             if let Some(conn) = self.conns.remove(&(token & !CLOSE)) {
-//!                 for buf in conn.tls.into_parts().2 {
-//!                     cx.release(buf);
-//!                 }
+//!             conn.state = State::Closed;
+//!         } else {
+//!             // Keep passing on completions while closing, including any that come after the close's Done.
+//!             let progress = match completion {
+//!                 Completion::Recv(result, more) => conn.tls.on_recv(cx, result, more),
+//!                 Completion::Sent(result) => Ok(conn.tls.on_sent(cx, result)),
+//!                 Completion::Done(result) => conn.tls.on_done(cx, result).map(|()| Progress::default()),
+//!                 _ => return,
+//!             };
+//!             if matches!(conn.state, State::Open) {
+//!                 return self.step(cx, id, progress);
 //!             }
-//!             return;
 //!         }
-//!         let Some(conn) = self.conns.get_mut(&token) else { return };
-//!         // Rule 1: pass completions that came with the stream token on by kind.
-//!         let progress = match completion {
-//!             Completion::Recv(result, more) => conn.tls.on_recv(cx, result, more),
-//!             Completion::Sent(result) => Ok(conn.tls.on_sent(cx, result)),
-//!             Completion::Done(result) => conn.tls.on_done(cx, result).map(|()| Progress::default()),
-//!             // A variant this handler never requests.
-//!             _ => return,
-//!         };
-//!         self.step(cx, token, progress);
+//!         if matches!(conn.state, State::Closed) && conn.tls.in_flight() == 0 {
+//!             let conn = self.conns.remove(&id).unwrap();
+//!             for buf in conn.tls.into_parts().2 {
+//!                 cx.release(buf);
+//!             }
+//!         }
 //!     }
 //!
 //!     fn after_completions(&mut self, cx: &mut Context<'_, ()>) {
@@ -169,7 +171,7 @@
 //!         let starved: Vec<u64> = self
 //!             .conns
 //!             .iter()
-//!             .filter(|(_, conn)| conn.starved && !conn.closing)
+//!             .filter(|(_, conn)| conn.starved && matches!(conn.state, State::Open))
 //!             .map(|(id, _)| *id)
 //!             .collect();
 //!         for id in starved {
