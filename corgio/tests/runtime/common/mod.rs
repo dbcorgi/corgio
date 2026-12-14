@@ -64,6 +64,7 @@ pub enum Seen {
     Written(u64, io::Result<usize>, Vec<u8>),
     Read(u64, io::Result<usize>, Vec<u8>),
     Synced(u64, io::Result<()>),
+    Stat(u64, io::Result<Box<std::fs::Metadata>>),
     Done(u64, io::Result<()>),
     After,
     Timer(usize),
@@ -129,6 +130,7 @@ impl Handler for Tester {
             Completion::Written(result, bytes) => Seen::Written(token, result, bytes),
             Completion::Read(result, buffer) => Seen::Read(token, result, buffer),
             Completion::Synced(result) => Seen::Synced(token, result),
+            Completion::Stat(result) => Seen::Stat(token, result),
             Completion::Done(result) => Seen::Done(token, result),
             other => panic!("unexpected completion: {other:?}"),
         };

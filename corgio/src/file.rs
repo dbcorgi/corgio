@@ -1,9 +1,9 @@
 //! Files: [`FileId`], [`FileOptions`], and the file table and file thread of one loop thread.
 //!
 //! A file request made through [`Context`](crate::Context) goes to a file thread that the loop thread starts at
-//! its first file request. The file thread makes the blocking calls (open, write, read, sync, close) and puts the
-//! results in a queue; the loop thread turns them into completions and delivers them like socket completions. So
-//! the loop never waits on a file.
+//! its first file request. The file thread makes the blocking calls (open, write, read, sync, stat, close) and
+//! puts the results in a queue; the loop thread turns them into completions and delivers them like socket
+//! completions. So the loop never waits on a file.
 //!
 //! When the runtime stops, the loop thread stops sending jobs and joins its file thread before it drops its Poll.
 //! Dropping the sending end lets the file thread finish the call it is in and end. So a call that does not return
@@ -22,7 +22,7 @@ use crate::poll::socks::Socks;
 use crate::slab::{Key, Slab};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -68,6 +68,10 @@ pub struct FileOptions {
     pub truncate: bool,
     /// The permissions of a created file on Unix (`0o644` when `None`). Ignored on Windows.
     pub mode: Option<u32>,
+    /// Extra flags for the `open` call on Unix, given as the standard library's `OpenOptionsExt::custom_flags`
+    /// takes them (it masks the access mode bits out). 0 adds none. With `O_NONBLOCK` the open of a FIFO returns
+    /// at once instead of waiting for the other end. Ignored on Windows.
+    pub custom_flags: i32,
 }
 
 /// The error of a file request made while another request on the same file is pending: the file takes one
@@ -181,6 +185,15 @@ enum Job {
         key: u64,
         token: u64,
     },
+    Stat {
+        file: FileId,
+        key: u64,
+        token: u64,
+    },
+    StatPath {
+        path: PathBuf,
+        token: u64,
+    },
     Close {
         key: u64,
         token: u64,
@@ -218,6 +231,12 @@ enum Done {
     DirSynced {
         token: u64,
         result: io::Result<()>,
+    },
+    Stat {
+        // The open file the request was made on. `None` for a path.
+        file: Option<FileId>,
+        token: u64,
+        result: io::Result<Box<Metadata>>,
     },
     Closed {
         token: u64,
@@ -346,6 +365,27 @@ impl Files {
         Ok(())
     }
 
+    /// Sends a stat request, or queues `Stat(Err(NotFound))` right away for a dead number. Refuses it if a
+    /// request is already pending on the file.
+    pub(crate) fn stat(
+        &mut self,
+        socks: &mut Socks,
+        file: FileId,
+        token: u64,
+    ) -> Result<(), FileBusy> {
+        let Some(entry) = self.table.get_mut(file.key()) else {
+            socks.finish(token, Completion::Stat(Err(not_found())), None);
+            return Ok(());
+        };
+        if entry.pending {
+            return Err(FileBusy(()));
+        }
+        entry.pending = true;
+        let key = entry.key;
+        self.send(Job::Stat { file, key, token });
+        Ok(())
+    }
+
     /// Closes a file. The number dies at once; the file itself is dropped on the file thread. For a dead number
     /// queues `Done(Err(NotFound))` right away. Refuses the close, leaving the number alive, if a request is
     /// already pending on the file.
@@ -438,6 +478,11 @@ impl Files {
             Done::DirSynced { token, result } => {
                 socks.finish(token, Completion::Synced(result), None)
             }
+            Done::Stat {
+                file,
+                token,
+                result,
+            } => socks.finish(token, Completion::Stat(result), file),
             Done::Closed { token, result } => socks.finish(token, Completion::Done(result), None),
         }
     }
@@ -492,6 +537,16 @@ impl Files {
             return;
         }
         self.send(Job::SyncDir { path, token });
+    }
+
+    /// Sends a stat request for a path, starting the file thread first if it is not running. Ends the request on
+    /// the spot with `Stat(Err(_))` when the thread cannot be started.
+    pub(crate) fn stat_path(&mut self, socks: &mut Socks, path: PathBuf, token: u64) {
+        if let Err(error) = self.start() {
+            socks.finish(token, Completion::Stat(Err(error)), None);
+            return;
+        }
+        self.send(Job::StatPath { path, token });
     }
 
     // Starts the file thread if it is not running. A start that fails leaves no thread, and the next request
@@ -584,7 +639,7 @@ fn run<M>(
     }
 }
 
-/// Does one turn of the job: all of it for open, sync, close, and directory sync, and at most
+/// Does one turn of the job: all of it for open, sync, stat, close, and directory sync, and at most
 /// [`FILE_SLICE`] bytes for a write or a read. Reports the job if it ended, and returns the write or read job
 /// that has bytes left.
 fn turn<M>(
@@ -789,6 +844,39 @@ fn turn<M>(
             );
             None
         }
+        Job::Stat { file, key, token } => {
+            let result = match files.get(&key) {
+                Some(opened) => opened.metadata().map(Box::new),
+                None => Err(not_found()),
+            };
+            let file = Some(file);
+            report(
+                results,
+                handle,
+                thread,
+                Done::Stat {
+                    file,
+                    token,
+                    result,
+                },
+            );
+            None
+        }
+        Job::StatPath { path, token } => {
+            let result = std::fs::metadata(&path).map(Box::new);
+            let file = None;
+            report(
+                results,
+                handle,
+                thread,
+                Done::Stat {
+                    file,
+                    token,
+                    result,
+                },
+            );
+            None
+        }
         Job::Close { key, token } => {
             let result = match files.remove(&key) {
                 Some(file) => {
@@ -835,7 +923,8 @@ fn open_file(path: &Path, options: FileOptions) -> io::Result<File> {
         .create_new(options.create_new)
         .truncate(options.truncate);
     #[cfg(unix)]
-    open.mode(options.mode.unwrap_or(0o644));
+    open.mode(options.mode.unwrap_or(0o644))
+        .custom_flags(options.custom_flags);
     open.open(path)
 }
 
