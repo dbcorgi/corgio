@@ -9,9 +9,12 @@
 //! behind it, until the handler reads.
 
 use crate::common::*;
-use corgio::tls::rustls::ClientConnection;
+use corgio::tls::rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use corgio::tls::rustls::server::WebPkiClientVerifier;
+use corgio::tls::rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig};
 use corgio::tls::DetachError;
 use corgio::Builder;
+use rcgen::{BasicConstraints, CertificateParams, CustomExtension, DnType, IsCa, Issuer, KeyPair};
 use socket2::SockRef;
 use std::io::{ErrorKind, Write};
 use std::mem::MaybeUninit;
@@ -26,7 +29,7 @@ const BUFFER: usize = 16 * 1024;
 const READ: usize = 4 * BUFFER;
 /// The plaintext of one record; the fourth record has twice as much.
 const RECORD: usize = 4000;
-/// The most a test stages. A Linux loopback socket with default settings takes 65495 bytes unread.
+/// The most a test stages before the runtime reads it.
 const MOST: usize = 60 * 1000;
 
 fn start(accept: Accept) -> Server {
@@ -67,6 +70,19 @@ fn stage(server: &Server, id: u64, client: &BlockingClient, wire: &[u8]) {
         wire.len()
     );
     server.wait("the handshake", move |host| host.conn(id).established);
+    put(server, id, client, wire);
+    settled(server, id);
+    let held = server.call(move |host, cx| {
+        let conn = host.conn(id);
+        assert!(conn.failed.is_none(), "{:?}", conn.failed);
+        cx.buffer_stats().held
+    });
+    assert_eq!(held, 0, "the first read was fed in whole");
+}
+
+/// Writes `wire` to the socket of connection `id` while the runtime thread waits in a job until the socket holds
+/// all of it, so that the runtime reads none of it before it is all there.
+fn put(server: &Server, id: u64, client: &BlockingClient, wire: &[u8]) {
     let len = wire.len();
     let mut sock = &client.sock;
     let (go, started) = mpsc::channel();
@@ -77,6 +93,9 @@ fn stage(server: &Server, id: u64, client: &BlockingClient, wire: &[u8]) {
         });
         server.call(move |host, cx| {
             let sock = host.conn(id).sock;
+            SockRef::from(&cx.socket(sock).unwrap())
+                .set_recv_buffer_size(4 * MOST)
+                .unwrap();
             go.send(()).unwrap();
             let mut seen = vec![MaybeUninit::<u8>::uninit(); len + 1];
             let deadline = Instant::now() + TIMEOUT;
@@ -97,13 +116,6 @@ fn stage(server: &Server, id: u64, client: &BlockingClient, wire: &[u8]) {
             }
         });
     });
-    settled(server, id);
-    let held = server.call(move |host, cx| {
-        let conn = host.conn(id);
-        assert!(conn.failed.is_none(), "{:?}", conn.failed);
-        cx.buffer_stats().held
-    });
-    assert_eq!(held, 0, "the first read was fed in whole");
 }
 
 /// Waits until nothing of the stream is in flight: every buffer of its read was passed to it, and it armed no
@@ -156,7 +168,9 @@ fn the_buffers_of_one_read_reach_the_session_in_order() {
                 let mut some = [0; 2 * RECORD];
                 let mut read = 0;
                 while read < some.len() {
-                    read += conn.tls().read(&mut some[read..]).unwrap();
+                    let n = conn.tls().read(&mut some[read..]).unwrap();
+                    assert_ne!(n, 0, "unexpected end before the third buffer");
+                    read += n;
                 }
                 conn.got.extend_from_slice(&some);
                 false
@@ -371,4 +385,117 @@ fn what_is_held_behind_close_notify_is_dropped_with_it() {
         drop(client);
         server.stop();
     }
+}
+
+/// A rustls server that asks for a client certificate, and a client whose certificate is larger than one buffer.
+fn mutual(pki: &Pki, versions: Versions) -> (Arc<ServerConfig>, Arc<ClientConfig>) {
+    let ca_key = KeyPair::generate().unwrap();
+    let mut ca = CertificateParams::new(Vec::new()).unwrap();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca.distinguished_name
+        .push(DnType::CommonName, "corgio reads test client ca");
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(ca.self_signed(&ca_key).unwrap().der().clone())
+        .unwrap();
+    let issuer = Issuer::new(ca, ca_key);
+    let mut leaf = CertificateParams::new(vec![NAME.to_owned()]).unwrap();
+    // A private OID nobody uses. The verifier skips unknown extensions.
+    let oid = [1, 3, 6, 1, 4, 1, 55555, 1];
+    leaf.custom_extensions
+        .push(CustomExtension::from_oid_content(&oid, vec![0; 20000]));
+    let key = KeyPair::generate().unwrap();
+    let chain = vec![leaf.signed_by(&key, &issuer).unwrap().der().clone()];
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+    let with_cert = ClientConfig::builder_with_protocol_versions(versions)
+        .with_root_certificates(RootCertStore::empty())
+        .with_client_auth_cert(chain, key)
+        .unwrap();
+    let mut client = (*pki.client_config(versions)).clone();
+    client.client_auth_cert_resolver = with_cert.client_auth_cert_resolver;
+    let verifier = WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()
+        .unwrap();
+    let server = ServerConfig::builder_with_protocol_versions(versions)
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(pki.server_config(versions).cert_resolver.clone());
+    (Arc::new(server), Arc::new(client))
+}
+
+// Defect caught: a handler that frees the stream at the close's `Done`, as the module example did, while a send
+// the stream put in from a completion before the close is still pending: `into_parts` panics and stops the
+// runtime. The client's last handshake flight (its certificate, larger than one buffer), 16000 bytes of data, and
+// then bytes that are not TLS come in two reads; the second fills three buffers. The second buffer ends the
+// handshake, so the server sends its session tickets; the third fails, and the handler closes the socket right
+// there. The close's `Done` comes while that send is still in flight, and its `Sent` comes after.
+#[test]
+fn a_send_from_before_the_close_can_end_after_its_done() {
+    let pki = Pki::new();
+    let tls13 = versions()[0];
+    let (server_config, client_config) = mutual(&pki, tls13);
+    let server = start(Accept::Rustls(server_config));
+    let free = server.call(|_host, cx| cx.free_buffers());
+    let mut client = client(server.addr(), client_config);
+    let conn = &mut client.conn;
+    while conn.wants_write() {
+        conn.write_tls(&mut client.sock).unwrap();
+    }
+    while conn.is_handshaking() {
+        assert!(conn.read_tls(&mut client.sock).unwrap() > 0);
+        conn.process_new_packets().unwrap();
+    }
+    let mut wire = Vec::new();
+    while conn.wants_write() {
+        conn.write_tls(&mut wire).unwrap();
+    }
+    assert!(
+        wire.len() > BUFFER && wire.len() < 2 * BUFFER,
+        "the last flight is {} bytes",
+        wire.len()
+    );
+    conn.writer().write_all(&[1; 16000]).unwrap();
+    while conn.wants_write() {
+        conn.write_tls(&mut wire).unwrap();
+    }
+    assert!(wire.len() > 2 * BUFFER && wire.len() < 45000);
+    wire.resize(45000, 0xab);
+    let id = server.first_conn();
+    let at_done = Arc::new(AtomicUsize::new(usize::MAX));
+    let seen = Arc::clone(&at_done);
+    server.call(move |host, _cx| {
+        let mut closing = false;
+        host.react = Some(Box::new(move |host, cx, token| {
+            if token == id | CLOSE {
+                seen.store(host.conn(id).tls().in_flight(), Relaxed);
+                return false;
+            }
+            if !closing && host.conn(id).failed.is_some() {
+                closing = true;
+                host.close(cx, id);
+            }
+            true
+        }));
+    });
+    put(&server, id, &client, &wire);
+    server.wait("the close and the stream's last completion", move |host| {
+        host.closed.contains_key(&id) && host.conn(id).tls().in_flight() == 0
+    });
+    let pending = at_done.load(Relaxed);
+    assert!(
+        pending > 0 && pending != usize::MAX,
+        "the stream had {pending} requests in flight at the close's Done"
+    );
+    let (failures, tls_error, now_free) = server.call(move |host, cx| {
+        let mut conn = host.conns.remove(&id).unwrap();
+        let tls_error = conn.failed.as_ref().is_some_and(is_tls_error);
+        for buf in conn.tls.take().unwrap().into_parts().2 {
+            cx.release(buf);
+        }
+        (conn.recv_failures, tls_error, cx.free_buffers())
+    });
+    assert_eq!(failures, 1);
+    assert!(tls_error);
+    assert_eq!(now_free, free);
+    drop(client);
+    server.stop();
 }
