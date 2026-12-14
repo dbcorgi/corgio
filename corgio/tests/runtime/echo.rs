@@ -36,7 +36,7 @@ impl Handler for Echo {
             sock,
             sending: None,
         }));
-        cx.recv_once(sock, key * 2);
+        cx.recv(sock, key * 2);
     }
 
     fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, completion: Completion) {
@@ -55,7 +55,7 @@ impl Handler for Echo {
                 buf.advance(n);
                 if buf.is_empty() {
                     cx.release(buf);
-                    cx.recv_once(conn.sock, key as u64 * 2);
+                    cx.recv(conn.sock, key as u64 * 2);
                 } else {
                     cx.send(conn.sock, &buf, token);
                     conn.sending = Some(buf);

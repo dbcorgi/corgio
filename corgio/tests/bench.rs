@@ -110,10 +110,10 @@ impl Handler for Bench {
 
     fn accepted(&mut self, cx: &mut Context<'_, Query>, listener: usize, sock: Sock) {
         if listener == 0 {
-            cx.recv(sock, self.pouring as u64);
+            cx.recv_vectored(sock, self.pouring as u64);
             self.pouring += 1;
         } else {
-            cx.recv(sock, ECHO + self.echoes.len() as u64);
+            cx.recv_vectored(sock, ECHO + self.echoes.len() as u64);
             self.echoes.push(Echo {
                 sock,
                 output: SendQueue::new(),
@@ -535,11 +535,11 @@ fn bench_mixed() {
 enum Rearm {
     // `detach` and `attach_nonblocking`.
     Move,
-    // `recv_once` and `disarm_recv`.
+    // `recv` and `disarm_recv`.
     Disarm,
-    // `recv_once`, `disarm_recv`, `detach`, and `attach_nonblocking`.
+    // `recv`, `disarm_recv`, `detach`, and `attach_nonblocking`.
     DisarmMove,
-    // `recv_once` and `cancel_recv`; once the cancel's `Done` comes, `detach` and `attach_nonblocking`.
+    // `recv` and `cancel_recv`; once the cancel's `Done` comes, `detach` and `attach_nonblocking`.
     CancelMove,
 }
 
@@ -547,9 +547,9 @@ impl Rearm {
     fn name(self) -> &'static str {
         match self {
             Rearm::Move => "detach_attach",
-            Rearm::Disarm => "recv_once_disarm",
-            Rearm::DisarmMove => "recv_once_disarm_detach_attach",
-            Rearm::CancelMove => "recv_once_cancel_done_detach_attach",
+            Rearm::Disarm => "recv_disarm",
+            Rearm::DisarmMove => "recv_disarm_detach_attach",
+            Rearm::CancelMove => "recv_cancel_done_detach_attach",
         }
     }
 }
@@ -600,16 +600,16 @@ impl Rearmer {
             match self.case {
                 Rearm::Move => self.move_one(cx, at),
                 Rearm::Disarm => {
-                    cx.recv_once(sock, at as u64);
+                    cx.recv(sock, at as u64);
                     cx.disarm_recv(sock).unwrap();
                 }
                 Rearm::DisarmMove => {
-                    cx.recv_once(sock, at as u64);
+                    cx.recv(sock, at as u64);
                     cx.disarm_recv(sock).unwrap();
                     self.move_one(cx, at);
                 }
                 Rearm::CancelMove => {
-                    cx.recv_once(sock, at as u64);
+                    cx.recv(sock, at as u64);
                     cx.cancel_recv(sock, at as u64 | CANCEL);
                 }
             }

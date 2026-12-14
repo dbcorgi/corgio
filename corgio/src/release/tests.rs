@@ -193,7 +193,7 @@ impl Handler for Probe {
     type Message = Job;
 
     fn accepted(&mut self, cx: &mut Context<'_, Job>, _listener: usize, sock: Sock) {
-        cx.recv(sock, RECV + self.sides.len() as u64);
+        cx.recv_vectored(sock, RECV + self.sides.len() as u64);
         self.sides.push(Side {
             sock,
             sending: None,
@@ -204,7 +204,7 @@ impl Handler for Probe {
     fn completed(&mut self, cx: &mut Context<'_, Job>, token: u64, completion: Completion) {
         match completion {
             Completion::Done(Ok(())) if token == CONNECT => {
-                cx.recv(self.sides[0].sock, RECV);
+                cx.recv_vectored(self.sides[0].sock, RECV);
                 self.sides[0].queued = vec![7; MESSAGE];
                 self.flush(cx, 0);
             }

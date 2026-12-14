@@ -49,7 +49,7 @@ fn close_cancels_pending_requests_and_a_closed_sock_answers_not_found() {
     let server = Server::start(1);
     // The client does not read. Send until the write blocks.
     let (_client, sock) = server.accept();
-    server.post(0, move |_t, cx| cx.recv(sock, 10));
+    server.post(0, move |_t, cx| cx.recv_vectored(sock, 10));
     let mut sent = 0;
     loop {
         // Fill one buffer to the end of its free space and send it. One buffer is full regardless of the buffer
@@ -107,8 +107,8 @@ fn every_request_on_a_dead_sock_ends_with_not_found() {
     expect_done(server.next(), 1).unwrap();
 
     let sync = server.call(0, move |_t, cx| {
-        cx.recv(sock, 2);
-        cx.recv_once(sock, 3);
+        cx.recv_vectored(sock, 2);
+        cx.recv(sock, 3);
         cx.cancel_recv(sock, 4);
         cx.shutdown_write(sock, 5);
         // A send on a dead number does not mark the buffer as sending. It can be released right away.
@@ -187,7 +187,7 @@ impl Handler for CloseOnAccept {
         match self.victim.take() {
             Some(victim) => cx.close(victim, VICTIM_CLOSED),
             None => {
-                cx.recv(sock, self.socks.len() as u64);
+                cx.recv_vectored(sock, self.socks.len() as u64);
                 self.socks.push(sock);
             }
         }

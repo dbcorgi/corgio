@@ -64,7 +64,7 @@ fn a_detached_socket_is_attached_on_another_thread() {
 
     // A socket with a receive armed cannot be detached.
     let busy = server.call(owner, move |_t, cx| {
-        cx.recv(sock, 1);
+        cx.recv_vectored(sock, 1);
         cx.detach(sock).unwrap_err().kind()
     });
     assert_eq!(busy, ErrorKind::ResourceBusy);
@@ -79,7 +79,7 @@ fn a_detached_socket_is_attached_on_another_thread() {
 
     let attached: Sock = server.call(other, move |_t, cx| {
         let attached = cx.attach(stream).unwrap();
-        cx.recv(attached, 3);
+        cx.recv_vectored(attached, 3);
         attached
     });
     client.write_all(b"moved").unwrap();
@@ -113,7 +113,7 @@ fn a_detached_socket_is_attached_without_the_mode_call_on_another_thread() {
     let stream = server.call(owner, move |_t, cx| cx.detach(sock).unwrap());
     let attached: Sock = server.call(1 - owner, move |t, cx| {
         let attached = cx.attach_nonblocking(stream).unwrap();
-        cx.recv(attached, 3);
+        cx.recv_vectored(attached, 3);
         send_bytes(t, cx, attached, b"there", 4);
         attached
     });

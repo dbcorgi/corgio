@@ -119,7 +119,7 @@ fn tls_bytes_received_with_the_plaintext_start_the_session() {
             echoed
         });
         let sock = server.accepted();
-        server.call(move |_host, cx| cx.recv_once(sock, PLAIN));
+        server.call(move |_host, cx| cx.recv(sock, PLAIN));
         server.wait("the plaintext", |host| host.plain.is_some());
         let accept = pki.accept(engine, versions);
         let prefix_len = server.call(move |host, cx| {

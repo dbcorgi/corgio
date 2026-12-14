@@ -25,7 +25,7 @@ fn a_receive_without_buffers_waits_and_reads_once_buffers_come_back() {
     // A receive armed while every buffer is held waits.
     server.call(0, move |t, cx| {
         hold_all(t, cx);
-        cx.recv(sock, 1);
+        cx.recv_vectored(sock, 1);
     });
     let stats = wait_for_waiting(&server, 1);
     assert_eq!(stats.deferred, 1);
@@ -81,7 +81,7 @@ fn waiting_receives_read_in_order_and_a_new_receive_does_not_overtake_them() {
     server.call(0, move |t, cx| {
         hold_all(t, cx);
         for (at, &sock) in armed[..3].iter().enumerate() {
-            cx.recv(sock, at as u64 + 1);
+            cx.recv_vectored(sock, at as u64 + 1);
         }
     });
     let stats = wait_for_waiting(&server, 3);
@@ -93,7 +93,7 @@ fn waiting_receives_read_in_order_and_a_new_receive_does_not_overtake_them() {
         for buf in t.held.drain(..=RESERVED) {
             cx.release(buf);
         }
-        cx.recv(last, 4);
+        cx.recv_vectored(last, 4);
     });
     let mut order = Vec::new();
     while order.len() < 4 {
@@ -121,7 +121,7 @@ fn data_followed_by_a_shutdown_ends_with_eof() {
     let (mut client, sock) = server.accept();
     client.write_all(b"hello").unwrap();
     client.shutdown(Shutdown::Write).unwrap();
-    server.post(0, move |_t, cx| cx.recv(sock, 1));
+    server.post(0, move |_t, cx| cx.recv_vectored(sock, 1));
     let (bytes, last) = server.drain_recv(1);
     assert_eq!(bytes, b"hello");
     assert!(matches!(last, Ok(None)), "{last:?}");
@@ -138,7 +138,7 @@ fn data_followed_by_a_reset_ends_with_an_error() {
         .unwrap();
     drop(client);
     thread::sleep(Duration::from_millis(50));
-    server.post(0, move |_t, cx| cx.recv(sock, 1));
+    server.post(0, move |_t, cx| cx.recv_vectored(sock, 1));
     let (_bytes, last) = server.drain_recv(1);
     assert!(last.is_err(), "{last:?}");
 }
@@ -147,7 +147,7 @@ fn data_followed_by_a_reset_ends_with_an_error() {
 fn a_single_receive_ends_with_its_buffer_and_a_receive_can_be_canceled() {
     let server = Server::start(1);
     let (mut client, sock) = server.accept();
-    server.post(0, move |_t, cx| cx.recv_once(sock, 1));
+    server.post(0, move |_t, cx| cx.recv(sock, 1));
     client.write_all(b"a").unwrap();
     match server.next() {
         Seen::Recv(1, Ok(Some(bytes)), false) => assert_eq!(bytes, b"a"),
@@ -161,7 +161,7 @@ fn a_single_receive_ends_with_its_buffer_and_a_receive_can_be_canceled() {
 
     // The armed receive ends as cancelled, and after that the cancel request ends.
     server.post(0, move |_t, cx| {
-        cx.recv(sock, 3);
+        cx.recv_vectored(sock, 3);
         cx.cancel_recv(sock, 4);
     });
     match server.next() {
@@ -172,7 +172,7 @@ fn a_single_receive_ends_with_its_buffer_and_a_receive_can_be_canceled() {
 
     // Re-arming after the cancel receives the data that arrived meanwhile.
     client.write_all(b"b").unwrap();
-    server.post(0, move |_t, cx| cx.recv(sock, 5));
+    server.post(0, move |_t, cx| cx.recv_vectored(sock, 5));
     match server.next() {
         Seen::Recv(5, Ok(Some(bytes)), true) => assert_eq!(bytes, b"b"),
         other => panic!("{other:?}"),
@@ -190,11 +190,11 @@ fn a_receive_rearmed_right_after_cancel_recv_keeps_every_byte() {
     let (mut client, sock) = server.accept();
     // Once before data arrives: arm a receive, let the round pass, cancel, and re-arm right away. There is no data
     // to receive, so the old receive ends only with `ECANCELED`.
-    server.post(0, move |_t, cx| cx.recv(sock, 1));
+    server.post(0, move |_t, cx| cx.recv_vectored(sock, 1));
     thread::sleep(Duration::from_millis(50));
     server.post(0, move |_t, cx| {
         cx.cancel_recv(sock, 2);
-        cx.recv(sock, 3);
+        cx.recv_vectored(sock, 3);
     });
     match server.next() {
         Seen::Recv(1, Err(error), false) => assert!(is_canceled(&error), "{error}"),
@@ -245,7 +245,7 @@ fn a_receive_rearmed_right_after_cancel_recv_keeps_every_byte() {
                     let (canceled, next, done) = (current, current + 2, current + 1);
                     server.post(0, move |_t, cx| {
                         cx.cancel_recv(sock, done);
-                        cx.recv(sock, next);
+                        cx.recv_vectored(sock, next);
                     });
                     (old, cancel, current) = (Some(canceled), Some(done), next);
                 }
@@ -279,10 +279,10 @@ fn a_receive_canceled_inside_its_own_completion_keeps_every_byte() {
             if seen % 8 == 0 {
                 cx.cancel_recv(sock, current + 1);
                 current += 2;
-                cx.recv(sock, current);
+                cx.recv_vectored(sock, current);
             }
         }));
-        cx.recv(sock, 1);
+        cx.recv_vectored(sock, 1);
     });
     let data: Vec<u8> = (0..LEN).map(|at| (at % 251) as u8).collect();
     let sent = data.clone();
@@ -333,14 +333,14 @@ fn a_reset_racing_a_cancel_ends_the_old_receive_with_the_reset() {
     let (mut client_x, x) = server.accept();
     let (client_y, y) = server.accept();
     server.post(0, move |t, cx| {
-        cx.recv(x, 1);
-        cx.recv(y, 2);
+        cx.recv_vectored(x, 1);
+        cx.recv_vectored(y, 2);
         let mut fired = false;
         t.react = Some(Box::new(move |cx, token, data| {
             if token == 1 && data && !fired {
                 fired = true;
                 cx.cancel_recv(y, 10);
-                cx.recv(y, 3);
+                cx.recv_vectored(y, 3);
             }
         }));
     });
@@ -389,7 +389,7 @@ fn receives_stop_at_the_reserve_and_alloc_still_gets_it() {
     let (mut client, sock) = server.accept();
     server.call(0, move |t, cx| {
         t.keep = Some(1);
-        cx.recv(sock, 1);
+        cx.recv_vectored(sock, 1);
     });
     let writer = thread::spawn(move || {
         let _ = client.write_all(&vec![7; 4 << 20]);
@@ -444,7 +444,7 @@ fn a_receive_that_waited_reads_everything_left_without_new_data() {
     thread::sleep(Duration::from_millis(50));
     server.call(0, move |t, cx| {
         hold_all(t, cx);
-        cx.recv(sock, 1);
+        cx.recv_vectored(sock, 1);
     });
     wait_for_waiting(&server, 1);
     server.call(0, |t, cx| {
@@ -488,7 +488,7 @@ fn a_read_of_several_buffers_leaves_the_reserve() {
             cx.release(buf);
         }
         t.keep = Some(1);
-        cx.recv(sock, 1);
+        cx.recv_vectored(sock, 1);
     });
     let deadline = Instant::now() + TIMEOUT;
     let (stats, free) = loop {
@@ -524,7 +524,7 @@ fn end_a_receive(hold: bool) -> Vec<Seen> {
         if hold {
             hold_all(t, cx);
         }
-        cx.recv(sock, 1);
+        cx.recv_vectored(sock, 1);
     });
     let waiting = usize::from(hold);
     wait_for_waiting(&server, waiting);
@@ -536,7 +536,7 @@ fn end_a_receive(hold: bool) -> Vec<Seen> {
     server.call(0, move |_t, cx| cx.cancel_recv(sock, 2));
     seen.extend([server.next(), server.next()]);
     assert_eq!(server.call(0, |_t, cx| cx.buffer_stats().waiting), 0);
-    server.call(0, move |_t, cx| cx.recv(sock, 3));
+    server.call(0, move |_t, cx| cx.recv_vectored(sock, 3));
     wait_for_waiting(&server, waiting);
     server.call(0, move |_t, cx| {
         cx.close(sock, 4);

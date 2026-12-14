@@ -75,7 +75,7 @@ impl Handler for Node {
     // Counts the connection and waits for the client to reset it.
     fn accepted(&mut self, cx: &mut Context<'_, Message>, _listener: usize, sock: Sock) {
         self.socks.insert(self.next, sock);
-        cx.recv_once(sock, self.next);
+        cx.recv(sock, self.next);
         self.next += 1;
         self.handled.fetch_add(1, Relaxed);
     }

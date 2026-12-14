@@ -335,7 +335,7 @@ Implement `Handler` and start it with `Builder`. There is one handler per thread
 - `Option<Sock>`, `Option<TimerId>` and `Option<Buf>` take no more space than the type itself.
 - A request on a closed or detached `Sock` does not panic; it ends with `NotFound`.
 - `Context::detach` takes a socket with no request armed out of the thread's table as a non-blocking `std::net::TcpStream`; send it to another thread in a message and put it in that thread's table with `Context::attach_nonblocking`. `Context::attach` does the same for any `TcpStream` and first switches it to non-blocking; `attach_nonblocking` skips that system call, so a blocking stream given to it would stop the thread's loop while the runtime reads or writes it.
-- `Context::disarm_recv` disarms a one-shot receive (`recv_once`) on the spot, with no completion, no system call, and no allocation. `Ok(())` means the runtime read nothing for it, so the socket can be detached right after with nothing left to arrive for it. It refuses with `NotFound` when no receive is armed (none was, or the runtime already read its buffer, EOF, or error and the completion is queued or delivered) and with `InvalidInput` for a continuing receive (`recv`); then nothing is changed. `cancel_recv` also disarms on the spot, but what the runtime already read for the receive still arrives after a detach, for the dead number; a handler that moves a connection uses `disarm_recv` or waits for the cancel's `Done`.
+- `Context::disarm_recv` disarms a one-shot receive (`recv`) on the spot, with no completion, no system call, and no allocation. `Ok(())` means the runtime read nothing for it, so the socket can be detached right after with nothing left to arrive for it. It refuses with `NotFound` when no receive is armed (none was, or the runtime already read its buffer, EOF, or error and the completion is queued or delivered) and with `InvalidInput` for a continuing receive (`recv_vectored`); then nothing is changed. `cancel_recv` also disarms on the spot, but what the runtime already read for the receive still arrives after a detach, for the dead number; a handler that moves a connection uses `disarm_recv` or waits for the cancel's `Done`.
 - `Context::socket(sock)` lends the OS socket of a live connection (accepted, connected, or attached) for socket options. Use it for options only: reading, writing, closing, or changing the blocking mode through it breaks the runtime's handling of the socket. TCP keepalive with `socket2`:
 
 ```rust
@@ -372,7 +372,7 @@ impl Handler for Discard {
         let token = self.socks.len() as u64;
         self.socks.push(Some(sock));
         // A continuous receive: one completion per buffer received, until EOF or an error.
-        cx.recv(sock, token);
+        cx.recv_vectored(sock, token);
     }
 
     fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, completion: Completion) {
@@ -679,7 +679,7 @@ fn main() -> std::io::Result<()> {
 
 ## Receiving
 
-The runtime reads each socket with a receive pending once per round. With the default `ReadPolicy::AfterFull`, a continuous receive starts with one buffer and uses up to `read_size` after a full read. A short read returns it to one buffer. `recv_once` always takes one buffer under either policy.
+The runtime reads each socket with a receive pending once per round. With the default `ReadPolicy::AfterFull`, a continuous receive (`recv_vectored`) starts with one buffer and uses up to `read_size` after a full read. A short read returns it to one buffer. `recv` is a one-shot receive that always takes one buffer under either policy.
 
 Use `Builder::read_policy(ReadPolicy::Adaptive)` for sockets that repeatedly receive large replies. For example, with 16 KiB buffers and a 256 KiB `read_size`, a full 16 KiB read allows up to 256 KiB next. If that read returns 48 KiB, the socket has delivered 64 KiB in total. It can now resume at 64 KiB after a short read or `WouldBlock`. It never waits to fill a buffer. A read limited by the pool cannot raise the target just by filling its available buffers.
 
@@ -721,7 +721,7 @@ What a thread does in each round of its event loop (one pass of waiting for even
 
 ### Limiting a class on each thread
 
-Arm the receives of a class with `cx.recv_once` instead of `cx.recv`. A one-shot receive reads one buffer (`buffer_size`, 16 KiB by default) and ends, so the handler decides when the connection reads again. Arm them in `Handler::after_completions`, which runs once at the end of a round.
+Arm the receives of a class with `cx.recv` instead of `cx.recv_vectored`. A one-shot receive reads one buffer (`buffer_size`, 16 KiB by default) and ends, so the handler decides when the connection reads again. Arm them in `Handler::after_completions`, which runs once at the end of a round.
 
 - **Byte budget per round.** Refill each class's budget there, and arm receives only while it lasts, one buffer's worth each. Connections left over are armed in a later round; `cx.request_turn()` starts that round at once.
 - **Cap on buffers held.** Count the buffers a class holds (received and not yet released). Stop arming the class at its cap, and arm again once the count drops. This keeps one class from emptying the pool, which would make the receives of every class wait. A class can go over its cap by the receives it already armed, one buffer each.
@@ -821,7 +821,7 @@ impl Handler for Echo {
             while class.budget >= BUFFER_SIZE && class.held < class.max_held {
                 let Some(at) = class.ready.pop_front() else { break };
                 class.budget -= BUFFER_SIZE;
-                cx.recv_once(self.conns[at].sock, at as u64);
+                cx.recv(self.conns[at].sock, at as u64);
             }
             // Out of budget: arm the rest in the next round, started at once.
             // At the cap: the `Sent` that releases a buffer brings this call back.

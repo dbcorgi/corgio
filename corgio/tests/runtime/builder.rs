@@ -166,7 +166,7 @@ impl Handler for Echo {
             Completion::Done(result) => {
                 assert_eq!(token, DIALED);
                 result.unwrap();
-                cx.recv(self.socks[0], DIALED);
+                cx.recv_vectored(self.socks[0], DIALED);
             }
             Completion::Recv(Ok(Some(buf)), _) => {
                 let at = token as usize;
@@ -200,7 +200,7 @@ fn factory_can_connect_and_attach() {
             let dialed = cx.connect(dial_to, DIALED);
             let stream = to_attach.lock().unwrap().take().unwrap();
             let attached = cx.attach(stream).unwrap();
-            cx.recv(attached, ATTACHED);
+            cx.recv_vectored(attached, ATTACHED);
             Echo {
                 socks: [dialed, attached],
                 sending: [None, None],

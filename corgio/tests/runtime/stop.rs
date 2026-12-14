@@ -165,7 +165,7 @@ fn a_connection_accepted_before_stop_listening_keeps_working() {
     server.runtime.stop_listening();
     wait_refused(server.addr());
 
-    server.post(0, move |_t, cx| cx.recv_once(sock, 1));
+    server.post(0, move |_t, cx| cx.recv(sock, 1));
     client.write_all(b"ping").unwrap();
     match next_skipping_accepts(&server) {
         Seen::Recv(1, Ok(Some(bytes)), false) => assert_eq!(bytes, b"ping"),

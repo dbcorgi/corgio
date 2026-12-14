@@ -47,8 +47,8 @@ fn disarm_behind(server: &Server, x: Sock, y: Sock, first: &[u8]) -> Result<(), 
                 answer.send(kind(cx.disarm_recv(y))).unwrap();
             }
         }));
-        cx.recv_once(x, 1);
-        cx.recv_once(y, 2);
+        cx.recv(x, 1);
+        cx.recv(y, 2);
     });
     match server.next() {
         Seen::Recv(1, Ok(Some(bytes)), false) => {
@@ -81,12 +81,12 @@ fn two_connections(server: &Server) -> ((TcpStream, Sock), (TcpStream, Sock)) {
 fn an_armed_receive_is_disarmed_and_the_socket_moves_with_every_byte() {
     let server = Server::start(1);
     let (mut client, sock) = server.accept();
-    server.call(0, move |_t, cx| cx.recv_once(sock, 1));
+    server.call(0, move |_t, cx| cx.recv(sock, 1));
     let disarmed = server.call(0, move |_t, cx| {
         let disarmed = kind(cx.disarm_recv(sock));
         let stream = cx.detach(sock).unwrap();
         let sock = cx.attach_nonblocking(stream).unwrap();
-        cx.recv(sock, 2);
+        cx.recv_vectored(sock, 2);
         disarmed
     });
     assert_eq!(disarmed, Ok(()));
@@ -130,7 +130,7 @@ fn a_full_read_is_delivered_before_the_next_socket_is_read() {
     wait_in_socket(&server, x, BUFFER);
     wait_in_socket(&server, y, 1);
     assert_eq!(disarm_behind(&server, x, y, &data), Ok(()));
-    server.call(0, move |_t, cx| cx.recv_once(y, 3));
+    server.call(0, move |_t, cx| cx.recv(y, 3));
     match server.next() {
         Seen::Recv(3, Ok(Some(bytes)), false) => assert_eq!(bytes, b"y"),
         other => panic!("{other:?}"),
@@ -160,7 +160,7 @@ fn a_continuing_receive_is_not_disarmed_and_keeps_receiving() {
     let server = Server::start(1);
     let (mut client, sock) = server.accept();
     let disarmed = server.call(0, move |_t, cx| {
-        cx.recv(sock, 1);
+        cx.recv_vectored(sock, 1);
         kind(cx.disarm_recv(sock))
     });
     assert_eq!(disarmed, Err(ErrorKind::InvalidInput));
@@ -187,7 +187,7 @@ fn a_dead_number_or_a_socket_without_a_receive_gives_not_found() {
         answers,
         (Err(ErrorKind::NotFound), Err(ErrorKind::NotFound))
     );
-    server.post(0, move |_t, cx| cx.recv_once(sock, 1));
+    server.post(0, move |_t, cx| cx.recv(sock, 1));
     client.write_all(b"a").unwrap();
     match server.next() {
         Seen::Recv(1, Ok(Some(bytes)), false) => assert_eq!(bytes, b"a"),
@@ -209,11 +209,11 @@ fn a_receive_disarmed_where_it_was_armed_reads_nothing() {
     client.write_all(&data).unwrap();
     wait_in_socket(&server, sock, LEN);
     let disarmed = server.call(0, move |_t, cx| {
-        cx.recv_once(sock, 1);
+        cx.recv(sock, 1);
         let disarmed = kind(cx.disarm_recv(sock));
         let stream = cx.detach(sock).unwrap();
         let sock = cx.attach_nonblocking(stream).unwrap();
-        cx.recv(sock, 2);
+        cx.recv_vectored(sock, 2);
         disarmed
     });
     assert_eq!(disarmed, Ok(()));
@@ -232,7 +232,7 @@ fn a_receive_waiting_for_buffers_is_disarmed() {
     wait_in_socket(&server, sock, 4);
     server.call(0, move |t, cx| {
         hold_all(t, cx);
-        cx.recv_once(sock, 1);
+        cx.recv(sock, 1);
     });
     wait_for_waiting(&server, 1);
     let (disarmed, waiting) = server.call(0, move |_t, cx| {
@@ -244,7 +244,7 @@ fn a_receive_waiting_for_buffers_is_disarmed() {
             cx.release(buf);
         }
     });
-    server.post(0, move |_t, cx| cx.recv_once(sock, 2));
+    server.post(0, move |_t, cx| cx.recv(sock, 2));
     match server.next() {
         Seen::Recv(2, Ok(Some(bytes)), false) => assert_eq!(bytes, b"data"),
         other => panic!("{other:?}"),
@@ -261,9 +261,9 @@ fn a_receive_can_be_armed_again_after_it_was_disarmed() {
     client.write_all(b"first").unwrap();
     wait_in_socket(&server, sock, 5);
     let disarmed = server.call(0, move |_t, cx| {
-        cx.recv_once(sock, 1);
+        cx.recv(sock, 1);
         let disarmed = kind(cx.disarm_recv(sock));
-        cx.recv_once(sock, 2);
+        cx.recv(sock, 2);
         disarmed
     });
     assert_eq!(disarmed, Ok(()));
@@ -271,10 +271,10 @@ fn a_receive_can_be_armed_again_after_it_was_disarmed() {
         Seen::Recv(2, Ok(Some(bytes)), false) => assert_eq!(bytes, b"first"),
         other => panic!("{other:?}"),
     }
-    server.call(0, move |_t, cx| cx.recv_once(sock, 3));
+    server.call(0, move |_t, cx| cx.recv(sock, 3));
     let disarmed = server.call(0, move |_t, cx| {
         let disarmed = kind(cx.disarm_recv(sock));
-        cx.recv_once(sock, 4);
+        cx.recv(sock, 4);
         disarmed
     });
     assert_eq!(disarmed, Ok(()));

@@ -1376,7 +1376,7 @@ fn a_pile_of_file_results_does_not_hold_up_a_socket_read() {
     // file thread has gone through all of them (the marker is opened last), so the next round finds the whole
     // pile at once, with the receive armed and the client's byte there.
     server.call(0, move |_, cx| {
-        cx.recv(sock, 7);
+        cx.recv_vectored(sock, 7);
         for _ in 0..PILE {
             cx.open_file(missing.clone(), read_only(), 1);
         }
@@ -1442,7 +1442,7 @@ fn file_results_leave_room_when_other_completions_wait() {
     crate::common::wait_in_socket(&server, sock, 1);
 
     server.call(0, move |_, cx| {
-        cx.recv(sock, 7);
+        cx.recv_vectored(sock, 7);
         for _ in 0..ON_THE_SPOT {
             cx.sync_file(dead, 3).unwrap();
         }

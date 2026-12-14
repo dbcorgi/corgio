@@ -45,7 +45,7 @@ fn resets_before_accept(addr: SocketAddr) {
         match server.next() {
             Seen::Accepted(sock) => {
                 accepted += 1;
-                server.call(0, move |_, cx| cx.recv(sock, 1));
+                server.call(0, move |_, cx| cx.recv_vectored(sock, 1));
             }
             Seen::Recv(1, Ok(Some(bytes)), _) => {
                 assert_eq!(bytes, b"live");

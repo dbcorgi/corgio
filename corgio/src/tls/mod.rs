@@ -9,7 +9,7 @@
 //! The stream does not read or write the socket directly. It feeds received [`Buf`](crate::Buf)s to the session,
 //! and puts the ciphertext the session produces into a `Buf` and sends it with
 //! [`Context::send`](crate::Context::send). The stream puts in the socket's receive
-//! ([`recv_once`](crate::Context::recv_once)), send, and write shutdown
+//! ([`recv`](crate::Context::recv)), send, and write shutdown
 //! ([`shutdown_write`](crate::Context::shutdown_write)) requests, all carrying the token given at creation. The
 //! stream puts in requests and handles buffers through the public API of [`Context`](crate::Context).
 //!

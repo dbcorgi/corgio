@@ -66,7 +66,7 @@ enum Sending {
 /// same type, and every other method behaves the same for both engines. The differences that remain are noted
 /// where they apply.
 ///
-/// The stream puts only receives ([`recv_once`](Context::recv_once)), sends ([`send`](Context::send)), and
+/// The stream puts only receives ([`recv`](Context::recv)), sends ([`send`](Context::send)), and
 /// write shutdowns ([`shutdown_write`](Context::shutdown_write)) on its socket, all carrying the token given at
 /// creation. The handler passes completions that come with that token on: `Recv` to
 /// [`on_recv`](TlsStream::on_recv), `Sent` to [`on_sent`](TlsStream::on_sent), and `Done` to
@@ -964,7 +964,7 @@ impl TlsStream {
             if self.held.is_some() {
                 count(&TLS_RECV_WHILE_HELD);
             }
-            cx.recv_once(self.sock, self.token);
+            cx.recv(self.sock, self.token);
             self.receiving = true;
         }
     }
