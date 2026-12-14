@@ -16,6 +16,7 @@ use crate::tls::rustls::{ClientConfig, ClientConnection, ServerConfig, ServerCon
 #[cfg(feature = "rustls")]
 use crate::tls::DEFAULT_BUFFER_LIMIT;
 use crate::{Buf, Context};
+use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 #[cfg(feature = "rustls")]
 use std::sync::Arc;
@@ -66,7 +67,7 @@ enum Sending {
 /// same type, and every other method behaves the same for both engines. The differences that remain are noted
 /// where they apply.
 ///
-/// The stream puts only receives ([`recv`](Context::recv)), sends ([`send`](Context::send)), and
+/// The stream puts only receives, sends ([`send`](Context::send)), and
 /// write shutdowns ([`shutdown_write`](Context::shutdown_write)) on its socket, all carrying the token given at
 /// creation. The handler passes completions that come with that token on: `Recv` to
 /// [`on_recv`](TlsStream::on_recv), `Sent` to [`on_sent`](TlsStream::on_sent), and `Done` to
@@ -75,19 +76,25 @@ enum Sending {
 ///
 /// # Receiving
 ///
-/// Receives are armed only as one-shot receives, and only when all four conditions below hold. So one stream
-/// holds at most 1 `Buf` on the receiving side (either the armed receive or the held ciphertext).
+/// Receives are armed for one read at a time, and only when all four conditions below hold. One read fills one
+/// buffer, or several up to [`read_size`](crate::Builder::read_size) as the
+/// [read policy](crate::Builder::read_policy) decides: what one read of
+/// [`recv_vectored`](Context::recv_vectored) fills. Each buffer of the read arrives as its own `Recv`, with `more`
+/// true on all but the last. So one stream holds at most one read's worth of buffers on the receiving side
+/// (`read_size / buffer_size`, 4 by default): those the armed receive fills, or the ciphertext of the last read
+/// that is not in the session yet.
 ///
 /// - No ciphertext is held.
-/// - No receive is armed.
+/// - No receive is armed, and every buffer of the last read has been passed to `on_recv`.
 /// - The session wants to receive more (`wants_read`: the plaintext is empty, `close_notify` has not been
 ///   received, and during the handshake, the ciphertext to send is empty).
 /// - The end of receiving (EOF, an error) has not been seen yet.
 ///
-/// Received ciphertext is fed to the session and processed. If the session's plaintext queue (16 KiB for both
-/// engines) is full and takes no more, the stream holds the remaining `Buf` and reports [`Progress::readable`]. The
-/// [`resume`](TlsStream::resume) the handler calls after taking out the plaintext feeds in the rest of what is
-/// held. Replies to what was received (handshake messages, alerts, replies to KeyUpdate) are sent right where
+/// Received ciphertext is fed to the session and processed, buffer by buffer in the order received. If the
+/// session's plaintext queue (16 KiB for both engines) is full and takes no more, the stream holds the rest (what
+/// is left of that buffer, then the buffers of the read that come after it) and reports [`Progress::readable`].
+/// The [`resume`](TlsStream::resume) the handler calls after taking out the plaintext feeds in the rest of what
+/// is held. Replies to what was received (handshake messages, alerts, replies to KeyUpdate) are sent right where
 /// they were received.
 ///
 /// Bytes that come after the peer's `close_notify` are silently discarded, as rustls and OpenSSL do (RFC 8446
@@ -144,9 +151,12 @@ enum Sending {
 /// 1. The handler [`close`](Context::close)s the socket with a token other than the stream token.
 /// 2. After that, it keeps passing completions that come with the stream token (cancellations of pending
 ///    requests) to `on_recv`, `on_sent`, and `on_done`.
-/// 3. Once [`in_flight`](TlsStream::in_flight) reaches 0, it takes out the held ciphertext `Buf` with
-///    [`into_parts`](TlsStream::into_parts) and [`release`](Context::release)s it. A `Buf` being sent can be
+/// 3. Once [`in_flight`](TlsStream::in_flight) reaches 0, it takes out the held ciphertext buffers with
+///    [`into_parts`](TlsStream::into_parts) and [`release`](Context::release)s them. A `Buf` being sent can be
 ///    returned only after its `Sent` comes, so calling `into_parts` while sending panics.
+///
+/// Step 2 matters after an error from `on_recv` too: the other buffers of the same read still come, each in its
+/// own `Recv`, and the stream returns them when they are passed on.
 ///
 /// Dropping the stream without following this order leaves that thread with fewer buffers (the held ones are
 /// lost).
@@ -164,8 +174,10 @@ pub struct TlsStream {
     plaintext: usize,
     // The peer's close_notify was received.
     peer_closed: bool,
-    // Received ciphertext not fully fed to the session because the plaintext queue was full.
-    held: Option<Buf>,
+    // Received ciphertext not in the session yet because the plaintext queue was full, in the order received: what
+    // is left of one buffer, then the buffers of the same read that came after it. Empty, and without an
+    // allocation, while the handler keeps up.
+    held: VecDeque<Buf>,
     // The buffer being sent.
     out: Option<Buf>,
     // The second buffer of the send, sent after `out` in the same send. `None` whenever `out` is `None`.
@@ -342,9 +354,9 @@ impl TlsStream {
     ///
     /// While the peer keeps sending, steps 1 to 3 repeat, so move a stream when its peer is quiet.
     ///
-    /// After these steps `into_parts` returns no held `Buf`. If it does, the stream was split while it held
+    /// After these steps `into_parts` returns no held buffer. If it does, the stream was split while it held
     /// ciphertext that the session had no room for: those bytes cannot go into a session again, so the stream
-    /// cannot continue on another thread; release the `Buf` and close the socket.
+    /// cannot continue on another thread; release the buffers and close the socket.
     ///
     /// Either way, on the other thread, attach the `TcpStream` with
     /// [`attach_nonblocking`](Context::attach_nonblocking) and pass its number as `sock` with the session.
@@ -396,7 +408,7 @@ impl TlsStream {
             token,
             plaintext: 0,
             peer_closed: false,
-            held: None,
+            held: VecDeque::new(),
             out: None,
             tail: None,
             receiving: false,
@@ -446,10 +458,14 @@ impl TlsStream {
         Ok(self.progress(cx, self.session.is_handshaking()))
     }
 
-    /// Passes in the result of a [`Recv`](crate::Completion::Recv) completion that came with the stream token.
+    /// Passes in a [`Recv`](crate::Completion::Recv) completion that came with the stream token: its result and
+    /// its `more`. One read of the stream's receive can fill several buffers, each of which comes in its own
+    /// completion, and `more` tells the stream that another buffer of the read is still to come.
     ///
-    /// Feeds the received ciphertext to the session, sends the replies, and arms the next receive if the
-    /// conditions hold. EOF (`Ok(None)`) tells the session that the TCP stream ended.
+    /// Feeds the received ciphertext to the session (or holds it behind ciphertext already held), sends the
+    /// replies, and arms the next receive if the conditions hold. EOF (`Ok(None)`) tells the session that the TCP
+    /// stream ended. A buffer that comes after receiving ended in the same read (bytes after the peer's
+    /// `close_notify`, a TLS error) is returned to the pool.
     ///
     /// # Errors
     ///
@@ -462,10 +478,12 @@ impl TlsStream {
         &mut self,
         cx: &mut Context<'_, M>,
         result: io::Result<Option<Buf>>,
+        more: bool,
     ) -> io::Result<Progress> {
-        self.receiving = false;
+        self.receiving = more;
         let handshaking = self.session.is_handshaking();
         match result {
+            Ok(Some(buf)) if self.recv_ended => cx.release(buf),
             Ok(Some(buf)) => self.feed(cx, buf)?,
             Ok(None) => {
                 self.recv_ended = true;
@@ -592,9 +610,7 @@ impl TlsStream {
     /// If the held ciphertext causes a TLS error, the same as [`on_recv`](TlsStream::on_recv).
     pub fn resume<M>(&mut self, cx: &mut Context<'_, M>) -> io::Result<Progress> {
         let handshaking = self.session.is_handshaking();
-        if let Some(buf) = self.held.take() {
-            self.feed(cx, buf)?;
-        }
+        self.feed_held(cx)?;
         Ok(self.progress(cx, handshaking))
     }
 
@@ -728,26 +744,27 @@ impl TlsStream {
         self.sock
     }
 
-    /// Splits the stream into the socket number, the session, and the held ciphertext `Buf`. The handler returns
-    /// the held `Buf` ("Shutting down" in [`TlsStream`]). If a receive is pending, its completion may carry a
-    /// buffer, so call this when [`in_flight`](TlsStream::in_flight) is 0.
+    /// Splits the stream into the socket number, the session, and the held ciphertext buffers (none, or up to
+    /// one read's worth, in the order received). The handler returns the held buffers ("Shutting down" in
+    /// [`TlsStream`]). If a receive is pending, its completions may carry buffers, so call this when
+    /// [`in_flight`](TlsStream::in_flight) is 0.
     ///
     /// [`from_parts`](TlsStream::from_parts) makes a stream again from the socket and the session, on this
     /// thread or another. An idle stream is carried to another thread with [`detach`](TlsStream::detach), which
     /// splits it and takes the socket out in one call. `from_parts` takes no held ciphertext: before splitting a
     /// stream that is not idle to continue it, drain it with [`read`](TlsStream::read) and
     /// [`resume`](TlsStream::resume) and cancel its receive, as `from_parts` describes, so that this returns no
-    /// held `Buf`.
+    /// held buffer.
     ///
     /// # Panics
     ///
     /// Panics while sending. A `Buf` being sent can be returned only after its `Sent` comes.
-    pub fn into_parts(self) -> (Sock, Session, Option<Buf>) {
+    pub fn into_parts(self) -> (Sock, Session, Vec<Buf>) {
         assert!(
             self.out.is_none(),
             "into_parts while a send of this TLS stream is pending"
         );
-        (self.sock, self.session.into_session(), self.held)
+        (self.sock, self.session.into_session(), self.held.into())
     }
 
     /// Takes an idle stream off this thread, in one call: disarms the stream's receive
@@ -779,8 +796,9 @@ impl TlsStream {
     ///   to [`on_sent`](TlsStream::on_sent) or [`on_done`](TlsStream::on_done);
     /// - the stream holds ciphertext the session had no room for: until [`read`](TlsStream::read) and
     ///   [`resume`](TlsStream::resume) feed it in;
-    /// - the runtime already read data, EOF, or an error for the stream's receive and its completion waits for
-    ///   delivery: until it is passed to [`on_recv`](TlsStream::on_recv).
+    /// - the runtime already read data, EOF, or an error for the stream's receive and a completion of it waits
+    ///   for delivery (a read that filled several buffers brings one for each): until the last of them is passed
+    ///   to [`on_recv`](TlsStream::on_recv).
     ///
     /// These refusals are temporary: pass on the completions with the stream token as usual, read the plaintext
     /// they bring if the handler wants it here, and call again; the next call can also give `Ended` if what was
@@ -802,7 +820,7 @@ impl TlsStream {
         if self.recv_ended || self.send_failed {
             return Err(DetachError::Ended(Box::new(self)));
         }
-        if self.out.is_some() || self.shutting || self.held.is_some() {
+        if self.out.is_some() || self.shutting || !self.held.is_empty() {
             return Err(DetachError::Busy(Box::new(self)));
         }
         if self.receiving && cx.disarm_recv(self.sock).is_err() {
@@ -839,9 +857,50 @@ impl TlsStream {
         Ok(())
     }
 
-    // Feeds received ciphertext to the session and processes it until all of it is in. If the plaintext queue
-    // fills, holds the rest.
-    fn feed<M>(&mut self, cx: &mut Context<'_, M>, mut buf: Buf) -> io::Result<()> {
+    // Feeds a received buffer to the session, or holds it: whole behind the ciphertext already held (the plaintext
+    // queue is full until the handler reads, and the order must be kept), or what is left of it once the queue
+    // fills.
+    fn feed<M>(&mut self, cx: &mut Context<'_, M>, buf: Buf) -> io::Result<()> {
+        if !self.held.is_empty() {
+            self.held.push_back(buf);
+            return Ok(());
+        }
+        if let Some(rest) = self.take_in(cx, buf)? {
+            self.held.push_back(rest);
+        }
+        Ok(())
+    }
+
+    // Feeds the held ciphertext to the session in order, until all of it is in or the plaintext queue fills again.
+    // Once receiving has ended (bytes after `close_notify`, a TLS error), what is still held is returned.
+    fn feed_held<M>(&mut self, cx: &mut Context<'_, M>) -> io::Result<()> {
+        let mut fed = Ok(());
+        while !self.recv_ended {
+            let Some(buf) = self.held.pop_front() else {
+                break;
+            };
+            match self.take_in(cx, buf) {
+                Ok(Some(rest)) => {
+                    self.held.push_front(rest);
+                    break;
+                }
+                Ok(None) => {}
+                // `take_in` ended receiving.
+                Err(error) => fed = Err(error),
+            }
+        }
+        if self.recv_ended {
+            for buf in self.held.drain(..) {
+                cx.release(buf);
+            }
+        }
+        fed
+    }
+
+    // Feeds one buffer of ciphertext to the session and processes it until all of it is in; the buffer is then
+    // returned to the pool. If the plaintext queue fills first, gives back what is left of the buffer. An error
+    // ends receiving.
+    fn take_in<M>(&mut self, cx: &mut Context<'_, M>, mut buf: Buf) -> io::Result<Option<Buf>> {
         while !buf.is_empty() {
             let taken = self.session.take(&cx.bytes(&buf));
             match taken {
@@ -864,12 +923,11 @@ impl TlsStream {
                         return Err(error);
                     }
                 }
-                // The plaintext queue is full. It is not an error. Holds the rest and arms no further receive.
+                // The plaintext queue is full. It is not an error. The rest is held; no further receive is armed.
                 Ok(Take::Full) => {
                     #[cfg(test)]
                     count(&TLS_HELD);
-                    self.held = Some(buf);
-                    return Ok(());
+                    return Ok(Some(buf));
                 }
                 Err(error) => {
                     cx.release(buf);
@@ -879,7 +937,7 @@ impl TlsStream {
             }
         }
         cx.release(buf);
-        Ok(())
+        Ok(None)
     }
 
     // Processes the ciphertext fed in, and records the amount of plaintext the session holds and the peer's
@@ -900,7 +958,7 @@ impl TlsStream {
             established_now: was_handshaking && established,
             readable: established
                 && (self.plaintext > 0
-                    || self.held.is_some()
+                    || !self.held.is_empty()
                     || self.peer_closed
                     || self.recv_ended),
             needs_buffers,
@@ -956,15 +1014,16 @@ impl TlsStream {
         }
     }
 
-    // Arms a receive if no ciphertext is held, no receive is armed, the session wants to receive more, and the
-    // end of receiving has not been seen.
+    // Arms a receive of one read if no ciphertext is held, no receive is armed and no buffer of the last read is
+    // still to come, the session wants to receive more, and the end of receiving has not been seen.
     fn arm<M>(&mut self, cx: &mut Context<'_, M>) {
-        if self.held.is_none() && !self.receiving && !self.recv_ended && self.session.wants_read() {
+        if self.held.is_empty() && !self.receiving && !self.recv_ended && self.session.wants_read()
+        {
             #[cfg(test)]
-            if self.held.is_some() {
+            if !self.held.is_empty() {
                 count(&TLS_RECV_WHILE_HELD);
             }
-            cx.recv(self.sock, self.token);
+            cx.recv_read(self.sock, self.token);
             self.receiving = true;
         }
     }
@@ -1175,7 +1234,7 @@ mod tests {
             assert_eq!(token, TOKEN);
             let tls = self.tls.as_mut().unwrap();
             match completion {
-                Completion::Recv(result, _) => match tls.on_recv(cx, result) {
+                Completion::Recv(result, more) => match tls.on_recv(cx, result, more) {
                     Ok(progress) => self.apply(cx, progress),
                     Err(e) => self.end = Some(Err(e)),
                 },
@@ -1451,7 +1510,7 @@ mod tests {
             assert_eq!(token, TOKEN);
             let tls = self.tls.as_mut().unwrap();
             let progress = match completion {
-                Completion::Recv(result, _) => tls.on_recv(cx, result).unwrap(),
+                Completion::Recv(result, more) => tls.on_recv(cx, result, more).unwrap(),
                 Completion::Sent(result) => {
                     let tail = matches!(result, Ok(n) if n < TAIL) && self.writes < WRITES;
                     self.tails += usize::from(tail);

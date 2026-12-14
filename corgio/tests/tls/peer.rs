@@ -197,8 +197,8 @@ impl Link {
             return;
         }
         match completion {
-            Completion::Recv(result, _) => {
-                let progress = self.tls().on_recv(cx, result);
+            Completion::Recv(result, more) => {
+                let progress = self.tls().on_recv(cx, result, more);
                 self.progress(cx, progress);
             }
             Completion::Sent(result) => {

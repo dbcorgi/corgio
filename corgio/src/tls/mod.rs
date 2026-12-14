@@ -8,16 +8,18 @@
 //! program can serve current clients with rustls and old ones with OpenSSL ("Engines" below).
 //! The stream does not read or write the socket directly. It feeds received [`Buf`](crate::Buf)s to the session,
 //! and puts the ciphertext the session produces into a `Buf` and sends it with
-//! [`Context::send`](crate::Context::send). The stream puts in the socket's receive
-//! ([`recv`](crate::Context::recv)), send, and write shutdown
+//! [`Context::send`](crate::Context::send). The stream puts in the socket's receive, send, and write shutdown
 //! ([`shutdown_write`](crate::Context::shutdown_write)) requests, all carrying the token given at creation. The
-//! stream puts in requests and handles buffers through the public API of [`Context`](crate::Context).
+//! stream puts in requests and handles buffers through the public API of [`Context`](crate::Context), except for
+//! its receive: that one ends after one read, which fills one buffer or as many as a read of
+//! [`recv_vectored`](crate::Context::recv_vectored) does, and only the stream arms it.
 //!
 //! # What the handler must uphold
 //!
 //! 1. **Start, and pass completions on.** After creating the stream, call [`start`](TlsStream::start) once. Pass
-//!    completions that come with the stream token on by kind: `Recv` to [`on_recv`](TlsStream::on_recv), `Sent`
-//!    to [`on_sent`](TlsStream::on_sent), `Done` to [`on_done`](TlsStream::on_done). The handshake makes progress
+//!    completions that come with the stream token on by kind: `Recv` (its result and its `more`) to
+//!    [`on_recv`](TlsStream::on_recv), `Sent` to [`on_sent`](TlsStream::on_sent), `Done` to
+//!    [`on_done`](TlsStream::on_done). The handshake makes progress
 //!    inside them. The handler sets the timeout with a timer. If `server` or
 //!    `client` fails, take the `Sock` out of the [`StartError`] and
 //!    [`close`](crate::Context::close) it (propagating it with `?` leaves the socket open).
@@ -38,7 +40,7 @@
 //!
 //! To shut down, the handler `close`s the socket with a token other than the stream token, keeps passing on the
 //! completions (cancellations) that then come with the stream token, and once [`in_flight`](TlsStream::in_flight)
-//! reaches 0, takes out the held ciphertext `Buf` with [`into_parts`](TlsStream::into_parts) and returns it
+//! reaches 0, takes out the held ciphertext buffers with [`into_parts`](TlsStream::into_parts) and returns them
 //! ("Shutting down" in [`TlsStream`]).
 //!
 //! # Example
@@ -141,10 +143,10 @@
 //!
 //!     fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, completion: Completion) {
 //!         if token & CLOSE != 0 {
-//!             // The close is done. Every cancellation of pending requests has already come, so take out the held
-//!             // buffer and return it.
+//!             // The close is done. Every completion of the stream's requests has already come, so take out the
+//!             // held buffers and return them.
 //!             if let Some(conn) = self.conns.remove(&(token & !CLOSE)) {
-//!                 if let (_, _, Some(buf)) = conn.tls.into_parts() {
+//!                 for buf in conn.tls.into_parts().2 {
 //!                     cx.release(buf);
 //!                 }
 //!             }
@@ -153,7 +155,7 @@
 //!         let Some(conn) = self.conns.get_mut(&token) else { return };
 //!         // Rule 1: pass completions that came with the stream token on by kind.
 //!         let progress = match completion {
-//!             Completion::Recv(result, _) => conn.tls.on_recv(cx, result),
+//!             Completion::Recv(result, more) => conn.tls.on_recv(cx, result, more),
 //!             Completion::Sent(result) => Ok(conn.tls.on_sent(cx, result)),
 //!             Completion::Done(result) => conn.tls.on_done(cx, result).map(|()| Progress::default()),
 //!             // A variant this handler never requests.

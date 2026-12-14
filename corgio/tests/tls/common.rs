@@ -373,6 +373,8 @@ pub struct Conn {
     pub end: Option<io::Result<()>>,
     /// An error returned by `connect`, `on_recv`, or `resume`.
     pub failed: Option<io::Error>,
+    /// How many times `on_recv` returned an error.
+    pub recv_failures: usize,
     /// Plaintext to write. Written after the connection is established, and each time `Sent` arrives.
     pub out: Vec<u8>,
     /// Calls `close_write` once everything is written.
@@ -400,6 +402,7 @@ impl Conn {
             got: Vec::new(),
             end: None,
             failed: None,
+            recv_failures: 0,
             out: Vec::new(),
             close_when_drained: false,
             closed_write: Vec::new(),
@@ -432,9 +435,10 @@ impl Conn {
         }
         let tls = self.tls();
         match completion {
-            Completion::Recv(result, _) => match tls.on_recv(cx, result) {
+            Completion::Recv(result, more) => match tls.on_recv(cx, result, more) {
                 Ok(progress) => self.apply(cx, progress),
                 Err(e) => {
+                    self.recv_failures += 1;
                     self.failed.get_or_insert(e);
                 }
             },

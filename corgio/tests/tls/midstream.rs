@@ -144,7 +144,7 @@ fn into_parts_keeps_unread(engine: Engine) {
         assert_eq!(link.tls().read(&mut first).unwrap(), 1);
         let buffered = link.tls().buffered_plaintext();
         let (_sock, session, held) = link.tls.take().unwrap().into_parts();
-        if let Some(buf) = held {
+        for buf in held {
             cx.release(buf);
         }
         (first[0], buffered, unread_plaintext(session))

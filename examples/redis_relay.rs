@@ -422,7 +422,7 @@ impl Relay {
             let conn = entry.conn.take().expect("live connection");
             for tls in conn.tls.into_iter().flatten() {
                 let (_sock, _session, held) = tls.into_parts();
-                if let Some(buf) = held {
+                for buf in held {
                     cx.release(buf);
                 }
             }
@@ -609,7 +609,7 @@ impl Relay {
         let closing = conn.closing;
         let tls = conn.tls[s].as_mut().expect("a TLS side");
         match completion {
-            Completion::Recv(result, _) => match tls.on_recv(cx, result) {
+            Completion::Recv(result, more) => match tls.on_recv(cx, result, more) {
                 _ if closing => {}
                 Ok(progress) => self.progress(cx, slot, generation, s, progress),
                 Err(e) => {
