@@ -1002,7 +1002,11 @@ mod tests {
 
         let poll = mio::Poll::new().unwrap();
         let pool = Rc::new(Pool::new(Sizes::default()).unwrap());
-        let mut socks = Socks::new(poll.registry().try_clone().unwrap(), pool);
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            pool,
+            Default::default(),
+        );
         let failed = || Done::Opened {
             token: 1,
             key: 0,

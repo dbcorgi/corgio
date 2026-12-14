@@ -211,9 +211,9 @@ pub trait Handler {
 ///
 /// # Receiving
 ///
-/// 1. **How reading works.** Each socket with a receive armed is read once per round of the loop: one buffer,
-///    or `read_size / buffer_size` buffers if the previous read filled its buffer
-///    ([`Builder::read_size`](crate::Builder::read_size)). Sockets not read this round are read first in the
+/// 1. **How reading works.** Each socket with a receive armed is read once per round of the loop.
+///    [`ReadPolicy`](crate::ReadPolicy) chooses the buffer count for continuous receives up to
+///    [`Builder::read_size`](crate::Builder::read_size). Sockets not read this round are read first in the
 ///    next round. The handler gets one completion per received buffer.
 ///
 ///    The handler gets at most 256 completions per round; the rest are delivered first in the following
@@ -296,8 +296,8 @@ impl<M> Context<'_, M> {
 
     /// Arms a continuous receive. Each receive delivers `Recv(Ok(Some(buf)), true)`, and it ends when a completion
     /// with `more` false arrives (`Recv(Ok(None), false)` for EOF, an error, a cancel). The runtime reads a socket
-    /// once per round of the loop (one buffer, or several buffers up to `read_size` if the previous read was
-    /// full, one completion per received buffer) ([`Context`], "Receiving", item 1).
+    /// once per round of the loop, with one completion per received buffer. By default only a full read
+    /// enables a multi-buffer read next time. See [`Builder::read_policy`](crate::Builder::read_policy).
     ///
     /// If no buffers are left for receives at read time, the receive stays armed and waits for buffers
     /// ([`Context`], "Receiving", item 2).
@@ -312,7 +312,7 @@ impl<M> Context<'_, M> {
     }
 
     /// Arms a one-shot receive. It ends with `Recv(Ok(Some(buf)), false)` after receiving one buffer. Otherwise it
-    /// is the same as [`recv`](Context::recv).
+    /// is the same as [`recv`](Context::recv). It does not use or train the adaptive read policy.
     ///
     /// # Panics
     ///
@@ -664,9 +664,9 @@ impl<M> Context<'_, M> {
     /// to zero. `rounds` and `asleep` only grow; take differences over an interval. Share of the time working =
     /// 1 - `asleep` difference / interval; average round = (interval - `asleep` difference) / `rounds` difference.
     ///
-    /// The loop reads the clock only while a timer is pending or the buffer pool wants the clock to release
-    /// memory; in other rounds `asleep` and `longest_round` do not advance. Keep a repeating timer so that every
-    /// round is measured; it also gives the moments to read the statistics. [`LoopStats`].
+    /// Only clock reads around Poll for timers or buffer reclamation contribute to [`LoopStats`].
+    /// In other rounds `asleep` and `longest_round` do not advance, even with adaptive receives.
+    /// Keep a repeating timer to measure every round and read the statistics periodically.
     pub fn loop_stats(&mut self) -> LoopStats {
         self.meter.take()
     }

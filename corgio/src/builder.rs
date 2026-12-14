@@ -120,6 +120,27 @@ pub enum Balance {
     Handler,
 }
 
+/// How many buffers to offer for a continuous [`recv`](crate::Context::recv).
+/// Both policies start with one buffer, respect [`Builder::read_size`] and leave the pool reserve free.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadPolicy {
+    /// Use the configured maximum after a full read and one buffer otherwise.
+    #[default]
+    AfterFull,
+    /// Remember recent bulk transfers separately for each socket.
+    ///
+    /// A full read allows the configured maximum on the next read, unless the pool limited the
+    /// number of buffers. After 64 KiB without a short read or `WouldBlock` (including the bytes
+    /// of a final short read), a short read or `WouldBlock` resumes at up to 64 KiB instead of
+    /// one buffer. Two successive reads of at most 4 KiB each or 100 ms without a successful
+    /// read clear that history. Expiry is checked at the next read, without a timer.
+    ///
+    /// This can save reads for repeated large replies, at the cost of more work per read and
+    /// potentially higher latency for other sockets on the same thread.
+    Adaptive,
+}
+
 /// Collects runtime settings and starts the runtime with [`start`](Builder::start).
 #[derive(Clone, Debug)]
 pub struct Builder {
@@ -134,6 +155,7 @@ pub struct Builder {
     buffer_size: usize,
     // If not set, it is `max(64 KiB, buffer_size)`.
     read_size: Option<usize>,
+    read_policy: ReadPolicy,
     buffer_memory: usize,
 }
 
@@ -151,6 +173,7 @@ impl Builder {
             balance: Balance::RoundRobin,
             buffer_size: DEFAULT_BUFFER_SIZE,
             read_size: None,
+            read_policy: ReadPolicy::default(),
             buffer_memory: DEFAULT_BUFFER_MEMORY,
         }
     }
@@ -243,15 +266,31 @@ impl Builder {
     /// The bytes a socket that receives a lot reads at once. If not set, it is the larger of 64 KiB and
     /// [`buffer_size`](Builder::buffer_size) (if only `buffer_size` is set to 128 KiB, this is 128 KiB too).
     ///
-    /// If a socket's previous read filled its buffer, the next read fills `read_size / buffer_size` buffers at
-    /// once (one receive completion comes for each received buffer, in order). If it fills less, the next read is
-    /// one buffer again.
+    /// By default, after a full read the next read takes up to `read_size / buffer_size` buffers.
+    /// Each received buffer produces one completion, in order. A short read returns the target to
+    /// one buffer. See [`read_policy`](Builder::read_policy) for the adaptive option.
     ///
     /// It must be at least [`buffer_size`](Builder::buffer_size), a multiple of it, and at most 512 KiB.
     /// Otherwise [`start`](Builder::start) returns [`InvalidInput`](io::ErrorKind::InvalidInput). The upper end
     /// is the same as that of `buffer_size`.
     pub fn read_size(mut self, bytes: usize) -> Builder {
         self.read_size = Some(bytes);
+        self
+    }
+
+    /// Sets the read policy for continuous receives on all threads. The default is
+    /// [`ReadPolicy::AfterFull`]. [`recv_once`](crate::Context::recv_once) always uses one buffer.
+    ///
+    /// ```
+    /// use corgio::{Builder, ReadPolicy};
+    ///
+    /// let builder = Builder::new()
+    ///     .buffer_size(16 * 1024)
+    ///     .read_size(256 * 1024)
+    ///     .read_policy(ReadPolicy::Adaptive);
+    /// ```
+    pub fn read_policy(mut self, policy: ReadPolicy) -> Builder {
+        self.read_policy = policy;
         self
     }
 
@@ -380,6 +419,7 @@ impl Builder {
             backlog,
             cpus,
             sizes,
+            read_policy: self.read_policy,
         };
         Ok((config, unread))
     }

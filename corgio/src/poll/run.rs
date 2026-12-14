@@ -15,7 +15,8 @@
 //!
 //! When the buffer pool wants the clock to release unused memory (`Pool::release_deadline`), the clock is read
 //! at the same place as when there are timers, and the wait is shortened to that time. Otherwise the clock is
-//! not read (test builds read it once more at every return from Poll, for the log of those returns).
+//! not read for the loop itself. Adaptive receives check idle time independently, and test builds
+//! log the time of every return from Poll.
 
 use crate::buf::{Buffers, Sizes};
 use crate::file::Files;
@@ -182,6 +183,7 @@ pub(crate) struct Thread<M> {
     event_capacity: usize,
     count_sources: bool,
     sizes: Sizes,
+    read_policy: crate::ReadPolicy,
     listeners: Vec<Listener>,
 }
 
@@ -199,6 +201,7 @@ impl<M> Thread<M> {
         event_capacity: usize,
         count_sources: bool,
         sizes: Sizes,
+        read_policy: crate::ReadPolicy,
     ) -> Thread<M> {
         Thread {
             seat,
@@ -207,6 +210,7 @@ impl<M> Thread<M> {
             event_capacity,
             count_sources,
             sizes,
+            read_policy,
             listeners: Vec::new(),
         }
     }
@@ -245,6 +249,7 @@ impl<M> Prepared<M> {
             event_capacity,
             count_sources,
             sizes: _,
+            read_policy,
             listeners,
         } = thread;
         // What is declared later is dropped first.
@@ -252,7 +257,7 @@ impl<M> Prepared<M> {
         let mut events = Events::with_capacity(event_capacity);
         let mut timers = Timers::default();
         let mut meter = LoopMeter::default();
-        let mut socks = Socks::new(poll.registry().try_clone()?, Rc::clone(&pool));
+        let mut socks = Socks::new(poll.registry().try_clone()?, Rc::clone(&pool), read_policy);
         // Declared after Poll and the socket table, so it is dropped before them: dropping it joins the file
         // thread, which may still wake this thread's Poll with the result of the call it is in.
         let mut files = Files::new(handle.clone(), thread, cpu);
@@ -727,6 +732,36 @@ mod tests {
             "no full multi-buffer read in {} reads",
             reads.len()
         );
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+
+    // Use a ceiling above the 64 KiB resume target so the three possible sizes are distinct.
+    #[test]
+    fn adaptive_receives_deliver_each_buffer_in_order() {
+        let (runtime, seen) = start(
+            Builder::new()
+                .threads(1)
+                .buffer_size(16 << 10)
+                .read_size(256 << 10)
+                .read_policy(crate::ReadPolicy::Adaptive)
+                .listen("127.0.0.1:0".parse().unwrap()),
+        );
+        let addr = runtime.local_addrs()[0];
+        let data: Vec<u8> = (0..(4 << 20)).map(|i| (i % 251) as u8).collect();
+        let sent = data.clone();
+        let writer =
+            thread::spawn(move || TcpStream::connect(addr).unwrap().write_all(&sent).unwrap());
+        let mut received = Vec::new();
+        while received.len() < data.len() {
+            received.extend(seen.recv_timeout(TIMEOUT).unwrap());
+        }
+        writer.join().unwrap();
+        assert!(received == data, "the bytes differ");
+        let reads = call(&runtime, 0, |_probe, _cx| super::READS.take());
+        assert_eq!(reads[0].0, 1);
+        assert!(reads.iter().all(|&(n, _)| matches!(n, 1 | 4 | 16)));
+        assert!(reads.iter().any(|&(n, _)| n == 16));
         runtime.stop();
         runtime.join().unwrap();
     }

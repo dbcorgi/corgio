@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 /// - share of the time working = 1 - `asleep` difference / `interval`
 /// - average round = (`interval` - `asleep` difference) / `rounds` difference
 ///
-/// The loop reads the clock only when a timer is pending (or the buffer pool wants the clock to release memory).
+/// Clock reads around Poll happen only for timers or buffer reclamation. Clock reads for adaptive
+/// receives are independent of these measurements.
 /// In rounds without it, `asleep` and `longest_round` do not advance. A handler that wants them keeps a repeating
 /// timer, which it needs anyway to read the statistics periodically.
 #[non_exhaustive]
@@ -22,7 +23,7 @@ pub struct LoopStats {
     pub rounds: u64,
     /// The total time the thread waited in Poll: from the clock read before a wait to the clock read after it.
     /// A wait without one of the two reads adds nothing. A thread with work left does not wait (it only checks
-    /// Poll), and a thread with no timer pending and no buffer memory to release reads no clock.
+    /// Poll). A thread without timers or buffer memory to release skips these clock reads.
     pub asleep: Duration,
     /// The longest time one round worked since the previous call of
     /// [`Context::loop_stats`](crate::Context::loop_stats), which sets it back to zero. A round's work is the time

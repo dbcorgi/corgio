@@ -17,7 +17,7 @@ impl Key {
         Key((generation as usize) << 32 | slot)
     }
 
-    fn slot(self) -> usize {
+    pub(crate) fn slot(self) -> usize {
         self.0 as u32 as usize
     }
 
