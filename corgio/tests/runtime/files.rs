@@ -656,6 +656,18 @@ fn a_created_file_has_the_mode_of_the_options() {
         0o600
     );
 
+    // The mode is kept when the open is also non-blocking.
+    let other = dir.path().join("nonblocking");
+    let options = FileOptions {
+        nonblocking: true,
+        ..options
+    };
+    open_with(&server, &other, options, 2);
+    assert_eq!(
+        fs::metadata(&other).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
     server.runtime.stop();
     server.runtime.join().unwrap();
 }
