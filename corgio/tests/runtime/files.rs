@@ -1,4 +1,4 @@
-//! Files: opening (create, create_new, a missing file, extra open flags), writing at offsets, reading at offsets,
+//! Files: opening (create, create_new, a missing file, a non-blocking open), writing at offsets, reading at offsets,
 //! the offset limit, syncing a file and a directory, asking the OS about an open file and about a path, closing,
 //! dead numbers, one request per file, fairness between files, stopping with a write or a read pending, joining
 //! while the file thread is in a call that does not return, a request made after the stop, results while
@@ -1319,11 +1319,11 @@ fn a_stat_takes_its_turn_on_the_file() {
     server.runtime.join().unwrap();
 }
 
-/// Catches an open that drops `custom_flags`: the open of a FIFO for reading waits for a writer unless
+/// Catches an open that drops `nonblocking`: the open of a FIFO for reading waits for a writer unless
 /// `O_NONBLOCK` reaches the OS, and `Opened` would not come.
 #[cfg(unix)]
 #[test]
-fn custom_flags_reach_the_open() {
+fn a_nonblocking_open_does_not_wait_for_a_writer() {
     use std::os::unix::fs::FileTypeExt;
 
     let _guard = files_test();
@@ -1333,7 +1333,7 @@ fn custom_flags_reach_the_open() {
 
     let options = FileOptions {
         read: true,
-        custom_flags: libc::O_NONBLOCK,
+        nonblocking: true,
         ..FileOptions::default()
     };
     let file = open_with(&server, &fifo.path, options, 1);

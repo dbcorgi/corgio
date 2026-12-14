@@ -145,7 +145,7 @@
 //! - **Files.** [`Context::sync_file`] calls `fdatasync` on Linux, `F_FULLFSYNC` on macOS, and
 //!   `FlushFileBuffers` on Windows, where the file must be opened with [`FileOptions::write`].
 //!   [`Context::sync_dir`] does nothing and succeeds on Windows. [`FileOptions::mode`] and
-//!   [`FileOptions::custom_flags`] are ignored on Windows. The device and inode numbers of
+//!   [`FileOptions::nonblocking`] are ignored on Windows. The device and inode numbers of
 //!   [`Completion::Stat`] are read through the standard library's Unix extension and have no stable counterpart
 //!   on Windows.
 //!   The error kind of a request the file was not opened for differs between the three.
