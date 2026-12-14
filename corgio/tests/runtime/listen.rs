@@ -335,7 +335,7 @@ impl Handler for Refuser {
     fn accepted(&mut self, cx: &mut Context<'_, Receiver<()>>, _listener: usize, sock: Sock) {
         if self.kept.is_none() {
             self.kept = Some(sock);
-            cx.recv(sock, 7);
+            cx.recv_vectored(sock, 7);
             self.seen.send(Flood::Kept).unwrap();
         } else {
             cx.close(sock, 1);

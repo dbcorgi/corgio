@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 #[non_exhaustive]
 #[derive(Debug)]
 pub enum Completion {
-    /// The result of a receive ([`Context::recv`], [`Context::recv_once`]). `Ok(Some(buf))` is a buffer holding
+    /// The result of a receive ([`Context::recv`], [`Context::recv_vectored`]). `Ok(Some(buf))` is a buffer holding
     /// the received bytes; return it with [`Context::release`] when done with it. `Ok(None)` means the peer
     /// finished sending (EOF). If the second value (`more`) is false, that receive request has ended.
     Recv(io::Result<Option<Buf>>, bool),
@@ -200,7 +200,7 @@ pub trait Handler {
 
 /// Where the handler makes requests to the runtime. Each handler method receives its thread's context.
 ///
-/// The request methods (`connect`, `recv`, `recv_once`, `cancel_recv`, `send`, `send_vectored`, `send_static`,
+/// The request methods (`connect`, `recv`, `recv_vectored`, `cancel_recv`, `send`, `send_vectored`, `send_static`,
 /// `shutdown_write`, `close`, `open_file`, `write_file`, `read_file`, `sync_file`, `sync_dir`, `stat_file`,
 /// `stat_path`, `close_file`) all take a user token and hand it back to [`Handler::completed`] with that
 /// request's completion.
@@ -294,10 +294,12 @@ impl<M> Context<'_, M> {
         sock
     }
 
-    /// Arms a continuous receive. Each receive delivers `Recv(Ok(Some(buf)), true)`, and it ends when a completion
-    /// with `more` false arrives (`Recv(Ok(None), false)` for EOF, an error, a cancel). The runtime reads a socket
-    /// once per round of the loop, with one completion per received buffer. By default only a full read
-    /// enables a multi-buffer read next time. See [`Builder::read_policy`](crate::Builder::read_policy).
+    /// Arms a continuous receive whose reads can fill several buffers at once, the receiving counterpart of
+    /// [`send_vectored`](Context::send_vectored). Each receive delivers `Recv(Ok(Some(buf)), true)`, and it ends
+    /// when a completion with `more` false arrives (`Recv(Ok(None), false)` for EOF, an error, a cancel). The
+    /// runtime reads a socket once per round of the loop, with one completion per received buffer. By default
+    /// only a full read enables a multi-buffer read next time. See
+    /// [`Builder::read_policy`](crate::Builder::read_policy).
     ///
     /// If no buffers are left for receives at read time, the receive stays armed and waits for buffers
     /// ([`Context`], "Receiving", item 2).
@@ -306,18 +308,19 @@ impl<M> Context<'_, M> {
     ///
     /// Panics if a receive is already armed on the socket (a receive cancelled with
     /// [`cancel_recv`](Context::cancel_recv) counts as not armed).
-    pub fn recv(&mut self, sock: Sock, token: u64) {
+    pub fn recv_vectored(&mut self, sock: Sock, token: u64) {
         check_token(token);
         self.socks.recv(sock, token, false);
     }
 
-    /// Arms a one-shot receive. It ends with `Recv(Ok(Some(buf)), false)` after receiving one buffer. Otherwise it
-    /// is the same as [`recv`](Context::recv). It does not use or train the adaptive read policy.
+    /// Arms a one-shot receive of one buffer. It ends with `Recv(Ok(Some(buf)), false)` after receiving one
+    /// buffer. Otherwise it is the same as [`recv_vectored`](Context::recv_vectored). It does not use or train
+    /// the adaptive read policy.
     ///
     /// # Panics
     ///
     /// Panics if a receive is already armed on the socket.
-    pub fn recv_once(&mut self, sock: Sock, token: u64) {
+    pub fn recv(&mut self, sock: Sock, token: u64) {
         check_token(token);
         self.socks.recv(sock, token, true);
     }
@@ -347,7 +350,7 @@ impl<M> Context<'_, M> {
         self.socks.cancel_recv(sock, token);
     }
 
-    /// Disarms the one-shot receive ([`recv_once`](Context::recv_once)) armed on the socket, waiting for buffers
+    /// Disarms the one-shot receive ([`recv`](Context::recv)) armed on the socket, waiting for buffers
     /// or not, and answers on return. It queues no completion, makes no system call, and allocates nothing, in
     /// every case.
     ///
@@ -363,8 +366,8 @@ impl<M> Context<'_, M> {
     ///   it has already ended (the runtime read its buffer, EOF, or error, and its completion is queued or was
     ///   delivered). A queued completion arrives as usual.
     /// - [`InvalidInput`](io::ErrorKind::InvalidInput) when the armed receive is a continuing one
-    ///   ([`recv`](Context::recv)). It keeps receiving. Buffers it already read may wait for delivery, so it has
-    ///   no "nothing was read" answer; [`cancel_recv`](Context::cancel_recv) ends it.
+    ///   ([`recv_vectored`](Context::recv_vectored)). It keeps receiving. Buffers it already read may wait for
+    ///   delivery, so it has no "nothing was read" answer; [`cancel_recv`](Context::cancel_recv) ends it.
     pub fn disarm_recv(&mut self, sock: Sock) -> io::Result<()> {
         self.socks.disarm_recv(sock)
     }

@@ -281,7 +281,7 @@ impl Relay {
     fn recv(cx: &mut Context<'_, ()>, conn: &mut Conn, slot: usize, generation: u32, s: usize) {
         conn.dirs[s].receiving = true;
         conn.inflight += 1;
-        cx.recv(conn.socks[s], token(slot, generation, RECV, s));
+        cx.recv_vectored(conn.socks[s], token(slot, generation, RECV, s));
     }
 
     // The destination is plaintext. Keep one send per buffer when reading from a TLS stream.

@@ -77,7 +77,7 @@ impl Handler for Split {
             received: 0,
         });
         if self.arm[listener] {
-            cx.recv(sock, token);
+            cx.recv_vectored(sock, token);
         }
         self.seen
             .send(Seen::Accepted(listener, token, sock))
@@ -385,7 +385,7 @@ fn connections_receive_alike() {
     fixture.counted.limit.store(waiting, Relaxed);
     fixture.call(move |_split, cx| {
         for (token, sock) in conns {
-            cx.recv(sock, token);
+            cx.recv_vectored(sock, token);
         }
     });
     let deadline = Instant::now() + TIMEOUT;
@@ -575,7 +575,7 @@ impl Handler for Bulk {
     type Message = ();
 
     fn accepted(&mut self, cx: &mut Context<'_, ()>, _listener: usize, sock: Sock) {
-        cx.recv(sock, self.socks.len() as u64);
+        cx.recv_vectored(sock, self.socks.len() as u64);
         self.socks.push(sock);
     }
 
@@ -585,7 +585,7 @@ impl Handler for Bulk {
             self.bytes.fetch_add(buf.len() as u64, Relaxed);
             cx.release(buf);
             if !more {
-                cx.recv(self.socks[token as usize], token);
+                cx.recv_vectored(self.socks[token as usize], token);
             }
         }
     }

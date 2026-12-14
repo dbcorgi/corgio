@@ -110,9 +110,9 @@ impl Stress {
         conn.seq = (conn.seq + 1) & 0xff;
         conn.recv_on = true;
         if once {
-            cx.recv_once(conn.sock, token(id, RECV, conn.seq));
-        } else {
             cx.recv(conn.sock, token(id, RECV, conn.seq));
+        } else {
+            cx.recv_vectored(conn.sock, token(id, RECV, conn.seq));
         }
     }
 

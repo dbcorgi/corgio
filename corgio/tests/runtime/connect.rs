@@ -20,7 +20,7 @@ fn a_connection_is_made_and_carries_bytes_both_ways() {
     );
 
     server.post(0, move |t, cx| {
-        cx.recv(sock, 2);
+        cx.recv_vectored(sock, 2);
         send_bytes(t, cx, sock, b"ping", 3);
     });
     assert!(matches!(server.next(), Seen::Sent(3, Ok(4))));

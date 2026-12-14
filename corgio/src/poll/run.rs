@@ -645,7 +645,7 @@ mod tests {
 
         fn accepted(&mut self, cx: &mut Context<'_, Job>, _listener: usize, sock: Sock) {
             self.socks.push(sock);
-            cx.recv(sock, 0);
+            cx.recv_vectored(sock, 0);
         }
 
         fn completed(&mut self, cx: &mut Context<'_, Job>, _token: u64, completion: Completion) {

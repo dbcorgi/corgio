@@ -120,7 +120,7 @@ pub enum Balance {
     Handler,
 }
 
-/// How many buffers to offer for a continuous [`recv`](crate::Context::recv).
+/// How many buffers to offer for a continuous receive ([`recv_vectored`](crate::Context::recv_vectored)).
 /// Both policies start with one buffer, respect [`Builder::read_size`] and leave the pool reserve free.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -279,7 +279,7 @@ impl Builder {
     }
 
     /// Sets the read policy for continuous receives on all threads. The default is
-    /// [`ReadPolicy::AfterFull`]. [`recv_once`](crate::Context::recv_once) always uses one buffer.
+    /// [`ReadPolicy::AfterFull`]. [`recv`](crate::Context::recv) always uses one buffer.
     ///
     /// ```
     /// use corgio::{Builder, ReadPolicy};

@@ -64,7 +64,7 @@ fn a_send_before_the_previous_sent_is_delivered_panics() {
                 cx.send(sock, &buf, 4);
             }
         }));
-        cx.recv(closed, 2);
+        cx.recv_vectored(closed, 2);
         send_bytes(t, cx, sock, b"one", 3);
     });
     let text = join_panic(server);
@@ -336,7 +336,7 @@ fn in_use_counts_every_buffer_that_is_not_free() {
     let (mut client, sock) = server.accept();
     server.call(0, move |t, cx| {
         t.keep = Some(1);
-        cx.recv_once(sock, 1);
+        cx.recv(sock, 1);
     });
     client.write_all(b"x").unwrap();
     assert!(matches!(server.next(), Seen::Recv(1, Ok(Some(_)), _)));

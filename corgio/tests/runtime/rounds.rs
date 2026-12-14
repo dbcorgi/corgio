@@ -43,7 +43,7 @@ impl Handler for Storm {
             cx.set_timer(Instant::now(), 0);
             return;
         }
-        cx.recv(sock, 2);
+        cx.recv_vectored(sock, 2);
         self.events.send(Event::Accepted).unwrap();
     }
 
@@ -62,7 +62,7 @@ impl Handler for Storm {
             .dead
             .expect("the timer is set after the first connection");
         for _ in 0..self.storm {
-            cx.recv(dead, 3);
+            cx.recv_vectored(dead, 3);
         }
         cx.set_timer(Instant::now(), 0);
         if !self.storming {
