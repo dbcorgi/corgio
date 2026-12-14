@@ -1749,10 +1749,15 @@ mod tests {
 
     // Sends `len` bytes over one connection, receives them back, and checks that every byte matches. Writing and
     // reading borrow the same socket on two threads (no extra fd from `try_clone`).
-    fn round_trip(stream: std::net::TcpStream, seed: usize, len: usize) -> Result<(), String> {
+    fn round_trip(
+        stream: std::net::TcpStream,
+        seed: usize,
+        len: usize,
+        timeout: Duration,
+    ) -> Result<(), String> {
         let payload: Vec<u8> = (0..len).map(|i| ((i * 7 + seed) % 251) as u8).collect();
-        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
-        stream.set_write_timeout(Some(TIMEOUT)).unwrap();
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        stream.set_write_timeout(Some(timeout)).unwrap();
         let mut echoed = Vec::with_capacity(len);
         let (written, read) = thread::scope(|scope| {
             let writing = scope.spawn(|| (&stream).write_all(&payload));
@@ -1772,6 +1777,12 @@ mod tests {
     // That test's connection count and the number of bytes passed per connection.
     const STRESS_CONNS: usize = 100;
     const STRESS_LEN: usize = 8 * 1024 * 1024;
+    // How long one read or write of that test may wait. A connection waits for its first echoed byte while the
+    // one relay thread serves the other 99, and that wait grows as the machine slows: at most 1.5~2.1 s with one
+    // CPU and 4.7~5.8 s with half a CPU (Linux container, 6 and 4 runs). In a Windows CI run about eight times
+    // slower than usual, the wait went over the 10 s of `TIMEOUT`. The limit only turns a hang into a failure,
+    // so it is generous.
+    const STRESS_TIMEOUT: Duration = Duration::from_secs(60);
     // The send and receive buffer size of the test peers' sockets.
     const SOCKET_BUFFER: usize = 64 * 1024;
 
@@ -1804,15 +1815,18 @@ mod tests {
             .unwrap();
         let mut lines = BufReader::new(peer.stdout.take().unwrap()).lines();
         // The value of a `<head> <value>` line the child reports. The child's `FAILURE` lines are kept for the
-        // assertion message; other lines libtest prints are skipped.
+        // assertion message; other lines libtest prints are skipped. The head is looked for anywhere in a line:
+        // when the child runs its tests one at a time (it sees one CPU, or inherits `RUST_TEST_THREADS=1`), libtest
+        // prints `test tests::stress_peer ... ` before the test runs and without a line break, so the child's first
+        // line follows it.
         let mut failures = Vec::new();
         let mut value = |head: &str| loop {
             let line = lines.next().expect("the peer ended early").unwrap();
-            if let Some(value) = line.strip_prefix(head) {
-                return value.trim().to_string();
+            if let Some(at) = line.find(head) {
+                return line[at + head.len()..].trim().to_string();
             }
-            if line.starts_with("FAILURE") {
-                failures.push(line);
+            if let Some(at) = line.find("FAILURE") {
+                failures.push(line[at..].to_string());
             }
         };
         let backend: SocketAddr = value("BACKEND").parse().unwrap();
@@ -1861,7 +1875,9 @@ mod tests {
         let clients: Vec<_> = streams
             .into_iter()
             .enumerate()
-            .map(|(seed, stream)| thread::spawn(move || round_trip(stream, seed, STRESS_LEN)))
+            .map(|(seed, stream)| {
+                thread::spawn(move || round_trip(stream, seed, STRESS_LEN, STRESS_TIMEOUT))
+            })
             .collect();
         let failures: Vec<String> = clients
             .into_iter()
@@ -1963,7 +1979,7 @@ mod tests {
                     let mut tag = [0];
                     (&stream).read_exact(&mut tag).unwrap();
                     assert_eq!(tag[0], b"ab"[at], "pair {at} reached another target");
-                    round_trip(stream, at, LEN)
+                    round_trip(stream, at, LEN, TIMEOUT)
                 })
             })
             .collect();
