@@ -924,7 +924,13 @@ impl TlsStream {
                     }
                 }
                 // The plaintext queue is full. It is not an error. The rest is held; no further receive is armed.
+                // rustls reports a full queue before a `close_notify` it already processed (rustls-0.23.46
+                // `conn.rs` 784-794); past `close_notify` the rest is discarded instead.
                 Ok(Take::Full) => {
+                    if self.peer_closed {
+                        self.recv_ended = true;
+                        break;
+                    }
                     #[cfg(test)]
                     count(&TLS_HELD);
                     return Ok(Some(buf));

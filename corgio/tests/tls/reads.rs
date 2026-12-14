@@ -197,6 +197,60 @@ fn the_buffers_of_one_read_reach_the_session_in_order() {
     }
 }
 
+// Defect caught: ciphertext past `close_notify` held because the plaintext queue was already over its limit when
+// `close_notify` was processed (rustls reports the full queue first). A handler that reads to the end gets
+// `Ok(0)` and never calls `resume`, so the stream would keep those buffers. The second read brings three buffers:
+// one record of 16362 bytes of plaintext (exactly one buffer), then a record of 1000 bytes and `close_notify` at
+// the start of the next buffer, then bytes that are not TLS.
+#[test]
+fn what_follows_close_notify_on_a_full_queue_is_dropped() {
+    let pki = Pki::new();
+    let tls13 = versions()[0];
+    let server = start(Accept::Rustls(pki.server_config(tls13)));
+    let mut client = client(server.addr(), pki.client_config(tls13));
+    finish_handshake(&mut client).unwrap();
+    let id = server.first_conn();
+    let data = numbered(2 * 16362 + 1000);
+    let mut wire = Vec::new();
+    for part in [&data[..16362], &data[16362..2 * 16362], &data[2 * 16362..]] {
+        client.conn.writer().write_all(part).unwrap();
+        while client.conn.wants_write() {
+            client.conn.write_tls(&mut wire).unwrap();
+        }
+    }
+    assert_eq!(
+        wire.len(),
+        2 * BUFFER + 1000 + 22,
+        "each 16362-byte record fills one buffer"
+    );
+    client.conn.send_close_notify();
+    while client.conn.wants_write() {
+        client.conn.write_tls(&mut wire).unwrap();
+    }
+    wire.resize(BUFFER * 7 / 2, 0xab);
+    stage(&server, id, &client, &wire);
+    drain(&server, id);
+    settled(&server, id);
+    assert_eq!(
+        holding(&server),
+        0,
+        "buffers past close_notify stayed with the stream"
+    );
+    let (got, end, failed, left) = server.call(move |host, cx| {
+        let conn = host.conn(id);
+        conn.pump(cx);
+        let end = conn.end.take().map(|end| end.map_err(|e| e.kind()));
+        let failed = conn.failed.take().map(|e| e.to_string());
+        (conn.got.clone(), end, failed, cx.buffer_stats().held)
+    });
+    assert_eq!(failed, None);
+    assert_eq!(end, Some(Ok(())));
+    assert!(got == data, "the plaintext differs");
+    assert_eq!(left, 0);
+    drop(client);
+    server.stop();
+}
+
 // Defect caught: `into_parts` gives back only some of the buffers the stream holds, so the others are lost to the
 // thread's pool. The stream is closed while it holds two buffers.
 #[test]
@@ -422,12 +476,13 @@ fn mutual(pki: &Pki, versions: Versions) -> (Arc<ServerConfig>, Arc<ClientConfig
     (Arc::new(server), Arc::new(client))
 }
 
-// Defect caught: a handler that frees the stream at the close's `Done`, as the module example did, while a send
-// the stream put in from a completion before the close is still pending: `into_parts` panics and stops the
-// runtime. The client's last handshake flight (its certificate, larger than one buffer), 16000 bytes of data, and
-// then bytes that are not TLS come in two reads; the second fills three buffers. The second buffer ends the
-// handshake, so the server sends its session tickets; the third fails, and the handler closes the socket right
-// there. The close's `Done` comes while that send is still in flight, and its `Sent` comes after.
+// Defect caught: a handler that frees the stream at the close's `Done`, as the module example did, while the
+// stream still has a request in flight: `into_parts` panics and stops the runtime. The client's last handshake
+// flight (its certificate, larger than one buffer), 16000 bytes of data, and then bytes that are not TLS come in
+// two reads of three buffers in all. The handshake ends, so the server sends its session tickets; the bytes that
+// are not TLS fail, and the handler closes the socket right there. The runtime delivers the completions queued
+// before the close first, then its `Done`; passing on such a `Sent` makes the stream send what the session still
+// has, and that request's completion comes after the `Done`.
 #[test]
 fn a_send_from_before_the_close_can_end_after_its_done() {
     let pki = Pki::new();
