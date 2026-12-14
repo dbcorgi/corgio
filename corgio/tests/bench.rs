@@ -11,8 +11,8 @@
 //! at its end (`waiting`), from `buffer_stats`.
 //!
 //! An echo connection queues the buffers it receives and has one send at a time; after a partial send it sends
-//! the rest. With `CORGIO_BENCH_SENDV=1` it sends the buffers waiting when the previous send ends with one
-//! `send_vectored` (up to `MAX_SEND_BUFS`); otherwise it sends them one `send` at a time.
+//! the rest. With `CORGIO_BENCH_SENDV=1` it sends the buffers waiting when the previous send ends in groups
+//! of up to `MAX_SEND_BUFS` with `SendQueue`. Otherwise each send takes one buffer.
 //!
 //! The start and the end of the window are read on the runtime thread, in one message each: the time, the
 //! thread's CPU time, the bytes received per pouring connection, the clients' count (round trips, or bytes read
@@ -26,8 +26,9 @@
 //! one-shot receive back and moving the socket to a new number (`Rearm`), one case after another.
 #![cfg(unix)]
 
-use corgio::{Buf, Builder, Completion, Context, Handler, Runtime, Sock, TimerId, MAX_SEND_BUFS};
-use std::collections::VecDeque;
+use corgio::{
+    Builder, Completion, Context, Handler, Runtime, SendQueue, Sock, TimerId, MAX_SEND_BUFS,
+};
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -76,13 +77,9 @@ struct Query {
     last: bool,
 }
 
-// One echo connection: its socket, whether a send is pending, the buffers of the send (after it ends, what is left
-// of them), and the received buffers waiting to be sent.
 struct Echo {
     sock: Sock,
-    pending: bool,
-    sending: Vec<Buf>,
-    waiting: VecDeque<Buf>,
+    output: SendQueue,
 }
 
 struct Bench {
@@ -100,30 +97,11 @@ struct Bench {
 }
 
 impl Bench {
-    // Starts the connection's next send if none is pending: what is left of the last send, topped up from the
-    // waiting buffers (up to `MAX_SEND_BUFS` buffers with `sendv`, one otherwise).
     fn send_next(&mut self, cx: &mut Context<'_, Query>, at: usize) {
         let echo = &mut self.echoes[at];
-        if echo.pending {
-            return;
-        }
-        let most = if self.sendv { MAX_SEND_BUFS } else { 1 };
-        while echo.sending.len() < most {
-            let Some(buf) = echo.waiting.pop_front() else {
-                break;
-            };
-            echo.sending.push(buf);
-        }
-        if echo.sending.is_empty() {
-            return;
-        }
-        let token = ECHO + at as u64 + SEND;
-        if self.sendv {
-            cx.send_vectored(echo.sock, &echo.sending, token);
-        } else {
-            cx.send(echo.sock, &echo.sending[0], token);
-        }
-        echo.pending = true;
+        let limit = if self.sendv { MAX_SEND_BUFS } else { 1 };
+        echo.output
+            .send_next(cx, echo.sock, ECHO + at as u64 + SEND, limit);
     }
 }
 
@@ -138,9 +116,7 @@ impl Handler for Bench {
             cx.recv(sock, ECHO + self.echoes.len() as u64);
             self.echoes.push(Echo {
                 sock,
-                pending: false,
-                sending: Vec::new(),
-                waiting: VecDeque::new(),
+                output: SendQueue::new(),
             });
         }
     }
@@ -153,7 +129,7 @@ impl Handler for Bench {
             }
             Completion::Recv(Ok(Some(buf)), _) => {
                 let at = (token - ECHO) as usize;
-                self.echoes[at].waiting.push_back(buf);
+                self.echoes[at].output.push(buf);
                 self.send_next(cx, at);
             }
             Completion::Recv(result, _) => {
@@ -164,23 +140,13 @@ impl Handler for Bench {
             }
             Completion::Sent(result) => {
                 let at = (token - SEND - ECHO) as usize;
-                let echo = &mut self.echoes[at];
-                echo.pending = false;
-                // Returns the buffers sent whole (all of them after an error) and keeps the rest of the others.
-                let mut n = result.unwrap_or(usize::MAX);
-                let mut whole = 0;
-                for buf in echo.sending.iter_mut() {
-                    if n < buf.len() {
-                        buf.advance(n);
-                        break;
-                    }
-                    n -= buf.len();
-                    whole += 1;
+                match self.echoes[at].output.on_sent(cx, result) {
+                    Ok(()) => self.send_next(cx, at),
+                    Err(e) => assert!(
+                        self.ended,
+                        "send {token} failed during the measurement: {e}"
+                    ),
                 }
-                for buf in echo.sending.drain(..whole) {
-                    cx.release(buf);
-                }
-                self.send_next(cx, at);
             }
             Completion::Done(_) => {}
             other => panic!("unexpected completion: {other:?}"),

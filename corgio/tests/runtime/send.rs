@@ -73,3 +73,107 @@ fn a_send_ends_after_a_rounds_bytes_while_the_socket_stays_writable() {
     server.runtime.stop();
     server.runtime.join().unwrap();
 }
+
+fn enqueue(t: &mut Tester, cx: &mut corgio::Context<'_, Job>, byte: u8, len: usize) {
+    let mut buf = cx.alloc().unwrap();
+    cx.spare(&mut buf)[..len].fill(byte);
+    buf.fill(len);
+    t.queue.push(buf);
+}
+
+// The second request exceeds the round's budget. Whether that budget ends inside a
+// buffer or at a boundary, the suffix must go out before the buffer beyond the cap.
+#[test]
+fn queued_sends_keep_the_unsent_suffix_ahead_of_later_arrivals() {
+    check_queued_sends(3);
+    check_queued_sends(BUFFER);
+}
+
+fn check_queued_sends(prefix: usize) {
+    let lengths = [1, prefix, BUFFER, BUFFER, BUFFER, BUFFER, 1];
+    let batch = ROUND + prefix;
+    let server = server();
+    let (mut client, sock) = server.accept();
+    let reader = thread::spawn(move || {
+        for (i, len) in lengths.into_iter().enumerate() {
+            let mut data = vec![0; len];
+            client.read_exact(&mut data).unwrap();
+            assert_eq!(data, vec![i as u8; len]);
+        }
+    });
+    server.call(0, move |t, cx| {
+        enqueue(t, cx, 0, 1);
+        assert!(t.queue.send_next(cx, sock, 7, 5));
+        for (i, len) in lengths.into_iter().enumerate().skip(1) {
+            enqueue(t, cx, i as u8, len);
+        }
+        assert!(!t.queue.send_next(cx, sock, 7, 5));
+        assert_eq!(t.queue.in_flight_bytes(), 1);
+        assert_eq!(t.queue.waiting_bytes(), batch + 1);
+    });
+    let mut remaining = batch + 2;
+    while remaining > 0 {
+        let Seen::Sent(7, Ok(n)) = server.next() else {
+            panic!("expected a successful send");
+        };
+        assert!((1..=ROUND).contains(&n));
+        remaining -= n;
+        server.call(0, move |t, cx| {
+            t.queue.on_sent(cx, Ok(n)).unwrap();
+            assert_eq!(t.queue.waiting_bytes(), remaining);
+            assert_eq!(t.queue.send_next(cx, sock, 7, 5), remaining != 0);
+            if remaining == batch + 1 {
+                assert_eq!(t.queue.in_flight_bytes(), batch);
+                assert_eq!(t.queue.waiting_bytes(), 1);
+            }
+            if remaining == 0 {
+                assert!(t.queue.is_empty());
+                assert_eq!(cx.buffer_stats().in_use, 0);
+            }
+        });
+    }
+    reader.join().unwrap();
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+#[test]
+fn discarding_keeps_in_flight_buffers_and_a_send_error_releases_the_whole_queue() {
+    let server = server();
+    let (_client, sock) = server.accept();
+    server.call(0, move |t, cx| {
+        enqueue(t, cx, 0, 0);
+        assert!(!t.queue.send_next(cx, sock, 7, 1));
+        enqueue(t, cx, 1, 1);
+        assert!(t.queue.send_next(cx, sock, 7, 1));
+        enqueue(t, cx, 2, 1);
+        t.queue.discard_waiting(cx);
+        assert!(!t.queue.has_waiting());
+        assert_eq!(cx.buffer_stats().in_use, 1);
+        cx.close(sock, 8);
+    });
+    let Seen::Sent(7, result) = server.next() else {
+        panic!("expected the pending send before close");
+    };
+    assert!(matches!(server.next(), Seen::Done(8, Ok(()))));
+    server.call(0, move |t, cx| {
+        let _ = t.queue.on_sent(cx, result);
+        assert!(t.queue.is_empty());
+        assert_eq!(cx.buffer_stats().in_use, 0);
+        enqueue(t, cx, 3, 1);
+        enqueue(t, cx, 4, 1);
+        assert!(t.queue.send_next(cx, sock, 9, 1));
+        assert!(t.queue.has_waiting());
+    });
+    let Seen::Sent(9, Err(error)) = server.next() else {
+        panic!("expected a send error on the closed socket");
+    };
+    server.call(0, move |t, cx| {
+        let error = t.queue.on_sent(cx, Err(error)).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(t.queue.is_empty());
+        assert_eq!(cx.buffer_stats().in_use, 0);
+    });
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}

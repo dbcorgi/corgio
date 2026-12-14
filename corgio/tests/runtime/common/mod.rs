@@ -74,6 +74,8 @@ pub struct Tester {
     pub seen: Sender<Seen>,
     /// Buffers being sent, and their tokens.
     pub sending: Vec<(u64, Buf)>,
+    /// Output for tests that drive the queue across completions.
+    pub queue: corgio::SendQueue,
     /// Buffers the test holds.
     pub held: Vec<Buf>,
     /// Whether to report `after_completions`.
@@ -185,6 +187,7 @@ impl Server {
             .start(move |_cx| Tester {
                 seen: seen.clone(),
                 sending: Vec::new(),
+                queue: corgio::SendQueue::new(),
                 held: Vec::new(),
                 after: false,
                 react: None,

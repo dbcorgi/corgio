@@ -192,6 +192,7 @@ mod mem;
 mod poll;
 mod release;
 mod runtime;
+mod send_queue;
 mod slab;
 mod sock;
 mod timers;
@@ -206,6 +207,7 @@ pub use handle::{Handle, SendError};
 pub use handler::{Completion, Context, Handler};
 pub use loop_stats::LoopStats;
 pub use runtime::Runtime;
+pub use send_queue::SendQueue;
 pub use sock::{Sock, SocketRef, MAX_SEND_BUFS, MAX_TOKEN};
 pub use timers::TimerId;
 

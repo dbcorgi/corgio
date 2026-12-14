@@ -20,9 +20,10 @@
 //! receives are armed on both sockets, and each received buffer is sent unchanged to the other side. Each socket
 //! has only one send, so when the next buffer arrives while sending, that buffer is held and the direction's
 //! receive is cancelled. Completions already received before the cancel takes effect (those that could not all
-//! be delivered in one round and were pushed to the next round) are also held in the order received. Once the
-//! held buffers have all been sent in turn, the receive is re-armed. A cancelled receive is not an error. So the
-//! buffers each direction holds are only the one being sent and those received before the cancel took effect.
+//! be delivered in one round and were pushed to the next round) are held in order. Between plaintext
+//! sockets the first buffer goes out immediately. Each send completion lets the next send take up to 16
+//! buffers already waiting. The receive can resume once none are waiting, even with a send in flight.
+//! A cancelled receive is not an error.
 //!
 //! A receive that finds no buffer waits for one in the runtime and needs nothing from the handler.
 //!
@@ -61,7 +62,7 @@ use corgio::tls::rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use corgio::tls::rustls::{ClientConfig, RootCertStore, ServerConfig};
 use corgio::tls::{Progress, StartError, TlsStream};
 use corgio::{Balance, Builder, Numa, Placement, TimerId};
-use corgio::{Buf, Completion, Context, Handler, Sock};
+use corgio::{Buf, Completion, Context, Handler, SendQueue, Sock};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -133,12 +134,9 @@ impl Counters {
 // The state of one direction (receiving socket → sending socket).
 #[derive(Default)]
 struct Direction {
-    // The buffer being sent.
-    sending: Option<Buf>,
-    // Buffers received and held while sending, in the order received. Holding a buffer cancels the direction's
-    // receive. Completions already received before the cancel (pushed back because they could not all be
-    // delivered in one round) also pile up here in turn.
-    waiting: VecDeque<Buf>,
+    // Only one of these queues is used, according to the destination.
+    output: SendQueue,
+    tls_waiting: VecDeque<Buf>,
     // A receive is armed.
     receiving: bool,
     // A cancel was put in for the armed receive. Cleared when that receive finishes.
@@ -147,6 +145,16 @@ struct Direction {
     eof: bool,
     // A write shutdown was put in on the sending side. This direction is finished.
     done: bool,
+}
+
+impl Direction {
+    fn has_waiting(&self) -> bool {
+        self.output.has_waiting() || !self.tls_waiting.is_empty()
+    }
+
+    fn drained(&self) -> bool {
+        self.output.is_empty() && self.tls_waiting.is_empty()
+    }
 }
 
 struct Conn {
@@ -276,18 +284,23 @@ impl Relay {
         cx.recv(conn.socks[s], token(slot, generation, RECV, s));
     }
 
-    // Sends the buffer of side `s`'s direction to the other side's socket.
-    fn send(
+    // The destination is plaintext. Keep one send per buffer when reading from a TLS stream.
+    fn send_next(
         cx: &mut Context<'_, ()>,
         conn: &mut Conn,
         slot: usize,
         generation: u32,
         s: usize,
-        buf: Buf,
     ) {
-        conn.inflight += 1;
-        cx.send(conn.socks[1 - s], &buf, token(slot, generation, SEND, s));
-        conn.dirs[s].sending = Some(buf);
+        let limit = if conn.tls[s].is_some() { 1 } else { 16 };
+        if conn.dirs[s].output.send_next(
+            cx,
+            conn.socks[1 - s],
+            token(slot, generation, SEND, s),
+            limit,
+        ) {
+            conn.inflight += 1;
+        }
     }
 
     // Passes a received buffer (plaintext) to side `s`'s direction. If the other side is plaintext, sends it, or
@@ -301,12 +314,11 @@ impl Relay {
         starved: &mut Vec<(usize, u32)>,
     ) {
         if conn.tls[1 - s].is_some() {
-            conn.dirs[s].waiting.push_back(buf);
+            conn.dirs[s].tls_waiting.push_back(buf);
             Relay::push(cx, conn, (slot, generation), s, starved);
-        } else if conn.dirs[s].sending.is_none() {
-            Relay::send(cx, conn, slot, generation, s, buf);
         } else {
-            conn.dirs[s].waiting.push_back(buf);
+            conn.dirs[s].output.push(buf);
+            Relay::send_next(cx, conn, slot, generation, s);
         }
     }
 
@@ -324,7 +336,7 @@ impl Relay {
             return;
         };
         let buffers = cx.buffers();
-        let waiting = &mut conn.dirs[s].waiting;
+        let waiting = &mut conn.dirs[s].tls_waiting;
         while let Some(buf) = waiting.front_mut() {
             // The borrow is released when the write ends. Returning the buffer while still borrowed panics
             // ("Borrowing" in `Buffers`).
@@ -356,7 +368,7 @@ impl Relay {
         starved: &mut Vec<(usize, u32)>,
     ) {
         let dir = &mut conn.dirs[s];
-        if dir.eof && !dir.done && dir.sending.is_none() && dir.waiting.is_empty() {
+        if dir.eof && !dir.done && dir.drained() {
             dir.done = true;
             match conn.tls[1 - s].as_mut() {
                 Some(tls) => match tls.close_write(cx) {
@@ -385,7 +397,8 @@ impl Relay {
         for (s, sock) in conn.socks.into_iter().enumerate() {
             conn.inflight += 1;
             cx.close(sock, token(slot, generation, OTHER, s));
-            for buf in conn.dirs[s].waiting.drain(..) {
+            conn.dirs[s].output.discard_waiting(cx);
+            for buf in conn.dirs[s].tls_waiting.drain(..) {
                 cx.release(buf);
             }
         }
@@ -470,7 +483,7 @@ impl Relay {
                         // It could not be passed on and was held (sending, or the TLS stream accepts no more).
                         // Stops the receive. If already stopped, only piles it up.
                         let dir = &mut conn.dirs[s];
-                        if !dir.waiting.is_empty() && more && !dir.canceling {
+                        if dir.has_waiting() && more && !dir.canceling {
                             dir.canceling = true;
                             conn.inflight += 1;
                             cx.cancel_recv(conn.socks[s], token(slot, generation, OTHER, s));
@@ -486,7 +499,7 @@ impl Relay {
                     // it.
                     Err(e) if is_canceled(&e) => {
                         let dir = &conn.dirs[s];
-                        if dir.waiting.is_empty() && dir.sending.is_none() && !dir.eof {
+                        if dir.drained() && !dir.eof {
                             Relay::recv(cx, conn, slot, generation, s);
                         }
                     }
@@ -497,35 +510,24 @@ impl Relay {
                 }
             }
             (SEND, Completion::Sent(result)) => {
-                let mut buf = conn.dirs[s].sending.take().expect("a send was pending");
-                match result {
-                    _ if conn.closing => cx.release(buf),
-                    Ok(n) => {
+                match conn.dirs[s].output.on_sent(cx, result) {
+                    // A successful partial send may have been queued before close.
+                    _ if conn.closing => conn.dirs[s].output.discard_waiting(cx),
+                    Ok(()) => {
                         conn.moved = true;
-                        buf.advance(n);
-                        if !buf.is_empty() {
-                            Relay::send(cx, conn, slot, generation, s, buf);
-                        } else {
-                            cx.release(buf);
-                            if let Some(next) = conn.dirs[s].waiting.pop_front() {
-                                Relay::send(cx, conn, slot, generation, s, next);
+                        Relay::send_next(cx, conn, slot, generation, s);
+                        let dir = &conn.dirs[s];
+                        if !dir.has_waiting() && !dir.eof {
+                            if conn.tls[s].is_some() {
+                                pull = Some(s);
+                            } else if !dir.receiving {
+                                Relay::recv(cx, conn, slot, generation, s);
                             }
-                            // If the held buffers have all gone out (one may be sending), re-arms the stopped
-                            // receive. If the receiving side is TLS, reads the rest from the stream.
-                            let dir = &conn.dirs[s];
-                            if dir.waiting.is_empty() && !dir.eof {
-                                if conn.tls[s].is_some() {
-                                    pull = Some(s);
-                                } else if !dir.receiving {
-                                    Relay::recv(cx, conn, slot, generation, s);
-                                }
-                            }
-                            Relay::finish(cx, conn, (slot, generation), s, starved);
                         }
+                        Relay::finish(cx, conn, (slot, generation), s, starved);
                     }
                     Err(e) => {
                         trace(self.trace, slot, s, "send", &e);
-                        cx.release(buf);
                         conn.broken = true;
                     }
                 }
@@ -746,7 +748,7 @@ impl Relay {
         if !conn.established {
             return;
         }
-        while !conn.dirs[s].eof && conn.dirs[s].waiting.is_empty() && !conn.broken {
+        while !conn.dirs[s].eof && !conn.dirs[s].has_waiting() && !conn.broken {
             let Some(tls) = conn.tls[s].as_mut() else {
                 return;
             };
@@ -799,7 +801,7 @@ impl Relay {
             return;
         }
         Relay::push(cx, conn, (slot, generation), s, &mut self.starved);
-        if !conn.dirs[s].waiting.is_empty() {
+        if conn.dirs[s].has_waiting() {
             return;
         }
         if conn.tls[s].is_some() {
