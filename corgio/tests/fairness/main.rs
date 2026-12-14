@@ -9,7 +9,7 @@
 #[path = "../runtime/common/mod.rs"]
 mod common;
 
-use crate::common::{connect, is_no_buffers, TIMEOUT};
+use crate::common::{is_no_buffers, TIMEOUT};
 use corgio::{Builder, Completion, Context, Handler, Runtime, Sock, TimerId};
 use std::io::{self, Write};
 use std::net::TcpStream;
@@ -191,7 +191,21 @@ impl Fixture {
     // Connects to listening socket number `listener` and fetches the number and socket of the connection the runtime
     // accepted.
     fn accept(&self, listener: usize) -> (TcpStream, u64, Sock) {
-        let client = connect(self.runtime.local_addrs()[listener]);
+        // Connections opened while others pour can find macOS short of socket buffer memory, as the writes in
+        // `pour` can: such a connect is tried again.
+        let addr = self.runtime.local_addrs()[listener];
+        let deadline = Instant::now() + TIMEOUT;
+        let client = loop {
+            match TcpStream::connect_timeout(&addr, TIMEOUT) {
+                Ok(client) => break client,
+                Err(error) if is_no_buffers(&error) && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(1))
+                }
+                Err(error) => panic!("connect: {error}"),
+            }
+        };
+        client.set_read_timeout(Some(TIMEOUT)).unwrap();
+        client.set_write_timeout(Some(TIMEOUT)).unwrap();
         match self.next() {
             Seen::Accepted(at, token, sock) if at == listener => (client, token, sock),
             other => panic!("expected an accepted connection, got {other:?}"),
