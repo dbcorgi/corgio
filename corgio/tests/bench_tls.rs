@@ -193,7 +193,7 @@ impl Handler for TlsBench {
         let at = token as usize;
         let tls = &mut self.conns[at].tls;
         let progress = match completion {
-            Completion::Recv(result, _) => tls.on_recv(cx, result),
+            Completion::Recv(result, more) => tls.on_recv(cx, result, more),
             Completion::Sent(result) => Ok(tls.on_sent(cx, result)),
             Completion::Done(result) => tls.on_done(cx, result).map(|()| Progress::default()),
             other => panic!("unexpected completion: {other:?}"),

@@ -40,7 +40,9 @@
 //! next read fills up to `Sizes::read_bufs` buffers (`read_size / buffer_size`, fewer if fewer are free above
 //! `RESERVED_BUFS`): with one `readv` if that is more than one buffer ([`Socks::read_one`]). A receive
 //! completion is produced for each received buffer, in order. Adaptive reads can also take several
-//! buffers after a short read on a socket with recent bulk traffic.
+//! buffers after a short read on a socket with recent bulk traffic. A receive armed for one buffer
+//! (`Context::recv`) always reads one buffer; one armed for one read (the TLS stream's) reads like a continuing
+//! receive and ends with the last buffer of that read.
 //!
 //! A send writes the parts of its request (one per buffer) in order: with `writev` while more than one part is
 //! left, and with `write` when one is left ([`Socks::write`]). One request writes at most as many bytes in a round
@@ -48,7 +50,7 @@
 //! ends with a partial `Sent`, as a blocked write does, and the handler sends the rest.
 
 use crate::buf::{Buf, BufferStats, Sizes, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE, RESERVED_BUFS};
-use crate::engine::{BufferStore, Engine};
+use crate::engine::{Arm, BufferStore, Engine};
 use crate::file::FileId;
 use crate::handler::Completion;
 use crate::poll::adaptive::{Window, Windows};
@@ -86,8 +88,7 @@ pub(crate) struct Finished {
 
 struct Recv {
     token: u64,
-    // Whether the receive ends after receiving one buffer.
-    once: bool,
+    arm: Arm,
 }
 
 /// One part of a send and the range of it left to send. The range is the `Buf` range (or the whole static
@@ -812,8 +813,8 @@ impl Socks {
     /// Reads the socket of `entry` once, and puts the completions in `finished`. More than [`RESERVED_BUFS`]
     /// buffers must be free.
     ///
-    /// The read policy chooses the target for a continuous receive. A one-shot receive always
-    /// uses one buffer and neither consults nor trains the adaptive policy.
+    /// The read policy chooses the target for a continuing receive and for a receive of one read. A receive of
+    /// one buffer always uses one buffer and neither consults nor trains the adaptive policy.
     fn read_one(
         entry: &mut Entry,
         pool: &Pool,
@@ -821,11 +822,11 @@ impl Socks {
         window: Option<&mut Window>,
     ) {
         let sizes = pool.sizes();
-        let once = entry.recv.as_ref().expect("pending receive").once;
-        let mut window = window.filter(|_| !once);
+        let one = entry.recv.as_ref().expect("pending receive").arm == Arm::Buffer;
+        let mut window = window.filter(|_| !one);
         let target = if let Some(w) = &mut window {
             w.target(sizes)
-        } else if entry.full && !once {
+        } else if entry.full && !one {
             sizes.read_bufs
         } else {
             1
@@ -901,8 +902,8 @@ impl Socks {
                 }
                 entry.full = n == total;
                 let recv = entry.recv.as_ref().expect("pending receive");
-                let (token, more) = (recv.token, !recv.once);
-                if !more {
+                let (token, arm) = (recv.token, recv.arm);
+                if arm != Arm::Continuing {
                     entry.recv.take();
                 }
                 for (at, &bid) in bids.iter().enumerate() {
@@ -911,6 +912,13 @@ impl Socks {
                         let len = (n - start).min(buffer);
                         let buf = Buf::new(bid, len, buffer);
                         pool.recv_bufs().received(bid);
+                        let more = match arm {
+                            Arm::Continuing => true,
+                            Arm::Buffer => false,
+                            // The last buffer the read filled ends the receive.
+                            #[cfg(any(feature = "rustls", feature = "openssl"))]
+                            Arm::Read => start + buffer < n,
+                        };
                         push(finished, token, Completion::Recv(Ok(Some(buf)), more));
                     } else {
                         pool.give(bid);
@@ -974,7 +982,7 @@ impl Engine for Socks {
         (detached, true)
     }
 
-    fn recv(&mut self, sock: Sock, token: u64, once: bool) {
+    fn recv(&mut self, sock: Sock, token: u64, arm: Arm) {
         let Some(entry) = self.table.get_mut(sock.key()) else {
             return self.push(token, Completion::Recv(Err(not_found()), false));
         };
@@ -982,7 +990,7 @@ impl Engine for Socks {
             entry.recv.is_none(),
             "a receive is already pending on this socket"
         );
-        entry.recv = Some(Recv { token, once });
+        entry.recv = Some(Recv { token, arm });
         if entry.readable && !entry.queued {
             entry.queued = true;
             self.reads.push_back(sock);
@@ -1012,7 +1020,7 @@ impl Engine for Socks {
         let entry = self.table.get_mut(sock.key()).ok_or(ErrorKind::NotFound)?;
         match &entry.recv {
             None => Err(ErrorKind::NotFound.into()),
-            Some(recv) if !recv.once => Err(ErrorKind::InvalidInput.into()),
+            Some(recv) if recv.arm == Arm::Continuing => Err(ErrorKind::InvalidInput.into()),
             Some(_) => {
                 entry.recv = None;
                 self.waiting.remove(&mut self.table, sock);
@@ -1133,7 +1141,7 @@ impl Engine for Socks {
 mod tests {
     use super::{Bytes, Link, Part, Sending, Socks, WaitList, Waiter};
     use crate::buf::{Buf, Sizes, RESERVED_BUFS};
-    use crate::engine::{BufferStore, Engine};
+    use crate::engine::{Arm, BufferStore, Engine};
     use crate::handler::Completion;
     use crate::poll::pool::Pool;
     use crate::poll::run::COMPLETION_BATCH;
@@ -1288,7 +1296,11 @@ mod tests {
         let sizes = Sizes::new(16 << 10, 256 << 10, 1 << 20).unwrap();
         let poll = mio::Poll::new().unwrap();
         let pool = Rc::new(Pool::new(sizes).unwrap());
-        for (once, limited, expected) in [(true, false, 1), (false, true, 1), (false, false, 4)] {
+        for (arm, limited, expected) in [
+            (Arm::Buffer, false, 1),
+            (Arm::Continuing, true, 1),
+            (Arm::Continuing, false, 4),
+        ] {
             let mut socks = Socks::new(
                 poll.registry().try_clone().unwrap(),
                 Rc::clone(&pool),
@@ -1296,7 +1308,7 @@ mod tests {
             );
             let (_peer, stream) = socket_with(&listener, sizes.buffer);
             let sock = socks.insert(stream, true, true, None).unwrap();
-            socks.recv(sock, 1, once);
+            socks.recv(sock, 1, arm);
             let mut taken = Vec::new();
             if limited {
                 while pool.free() > RESERVED_BUFS {
@@ -1314,7 +1326,7 @@ mod tests {
             let Completion::Recv(Ok(Some(buf)), more) = socks.pop().unwrap().completion else {
                 panic!("expected a full buffer");
             };
-            assert_eq!(more, !once);
+            assert_eq!(more, arm == Arm::Continuing);
             assert_eq!(socks.windows.get(sock.key()).unwrap().target(sizes), 4);
             pool.give(buf.bid);
             for bid in taken {
@@ -1348,7 +1360,7 @@ mod tests {
         }
         let (first, second, third) = (numbers[0], numbers[1], numbers[2]);
         for (at, &sock) in numbers.iter().enumerate() {
-            socks.recv(sock, at as u64 + 1, false);
+            socks.recv(sock, at as u64 + 1, Arm::Continuing);
         }
         // The round has room for exactly one completion more.
         for _ in 0..COMPLETION_BATCH - 1 {
@@ -1385,7 +1397,7 @@ mod tests {
         );
         let (peer, stream) = socket_with(&listener, 1);
         let sock = socks.insert(stream, true, true, None).unwrap();
-        socks.recv(sock, 1, false);
+        socks.recv(sock, 1, Arm::Continuing);
         // A round's worth waits, and the round before was cut.
         for _ in 0..COMPLETION_BATCH {
             socks.push(0, Completion::Done(Ok(())));
@@ -1466,5 +1478,61 @@ mod tests {
         socks.pop();
         assert!(socks.finished.is_empty());
         drop(peer);
+    }
+
+    // Defects caught: a receive armed for one read that reads one buffer only after a full read, that stays armed
+    // after its read, that reports `more` on its last buffer (the TLS stream would never arm again) or not on the
+    // buffers before it (the stream would arm while buffers of the read are still to come), or that keeps the
+    // buffers its read did not fill.
+    #[test]
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
+    fn a_receive_of_one_read_fills_a_reads_worth_and_ends_with_its_last_buffer() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sizes = Sizes::new(16 << 10, 64 << 10, 1 << 20).unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let pool = Rc::new(Pool::new(sizes).unwrap());
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            Rc::clone(&pool),
+            crate::ReadPolicy::default(),
+        );
+        // One full buffer for the first read, then two and a half for the second.
+        let (_peer, stream) = socket_with(&listener, sizes.buffer * 7 / 2);
+        let sock = socks.insert(stream, true, true, None).unwrap();
+        let mut reads = Vec::new();
+        let mut got = Vec::new();
+        for _ in 0..2 {
+            socks.recv(sock, 1, Arm::Read);
+            crate::poll::run::READS.take();
+            socks.read_round();
+            reads.extend(crate::poll::run::READS.take());
+            let mut buffers = Vec::new();
+            while let Some(finished) = socks.pop() {
+                let Completion::Recv(Ok(Some(buf)), more) = finished.completion else {
+                    panic!("expected a buffer");
+                };
+                buffers.push((buf.len(), more));
+                pool.give(buf.bid);
+            }
+            got.push(buffers);
+        }
+        assert_eq!(reads, [(1, sizes.buffer), (4, sizes.buffer * 5 / 2)]);
+        assert_eq!(got[0], [(sizes.buffer, false)]);
+        assert_eq!(
+            got[1],
+            [
+                (sizes.buffer, true),
+                (sizes.buffer, true),
+                (sizes.buffer / 2, false)
+            ]
+        );
+        // The buffer the second read did not fill went back.
+        assert_eq!(pool.free(), sizes.count);
+        // The receive ended with its read, so another can be armed, and taken back before it reads.
+        socks.recv(sock, 1, Arm::Read);
+        assert!(socks.disarm_recv(sock).is_ok());
+        socks.recv(sock, 1, Arm::Continuing);
+        let refused = socks.disarm_recv(sock).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
     }
 }

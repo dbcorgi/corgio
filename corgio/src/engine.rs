@@ -8,6 +8,19 @@ use std::cell::{Ref, RefMut};
 use std::io;
 use std::net::SocketAddr;
 
+/// How long a receive stays armed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Arm {
+    /// Until it is cancelled or ends with EOF or an error. Every received buffer comes with `more = true`.
+    Continuing,
+    /// For one buffer, which comes with `more = false`.
+    Buffer,
+    /// For one read, which fills as many buffers as a read of a continuing receive would. Every buffer of the
+    /// read comes with `more = true`, except the last. Only the TLS stream arms it.
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
+    Read,
+}
+
 /// The requests a handler makes on its thread's sockets. `connect`, `recv`, `cancel_recv`, `send`,
 /// `send_vectored`, `shutdown_write` and `close` end with a completion delivered later; the other methods answer
 /// on return.
@@ -23,19 +36,19 @@ pub(crate) trait Engine {
     /// Detaches the socket. The second value tells whether its slot was removed from the table.
     fn detach(&mut self, sock: Sock) -> (io::Result<std::net::TcpStream>, bool);
 
-    /// Arms a receive on the socket. Each received buffer arrives as `Recv`; with `once`, the receive ends after
-    /// one buffer. Without buffers to read into, it waits for them. For a dead number it is
-    /// `Recv(Err(NotFound), false)`. Panics if a receive is already pending.
-    fn recv(&mut self, sock: Sock, token: u64, once: bool);
+    /// Arms a receive on the socket. Each received buffer arrives as `Recv`; `arm` tells when the receive ends.
+    /// Without buffers to read into, it waits for them. For a dead number it is `Recv(Err(NotFound), false)`.
+    /// Panics if a receive is already pending.
+    fn recv(&mut self, sock: Sock, token: u64, arm: Arm);
 
     /// Cancels the receive pending (armed or waiting for buffers) on the socket: it ends with
     /// `Recv(Err(ECANCELED), false)`, and this request with `Done(Ok(()))`. If no receive is pending, or for a dead
     /// number, this request ends with `Done(Err(NotFound))`.
     fn cancel_recv(&mut self, sock: Sock, token: u64);
 
-    /// Disarms the one-shot receive pending (armed or waiting for buffers) on the socket, without a completion.
-    /// `NotFound` for a dead number or when no receive is pending, `InvalidInput` when the pending receive is a
-    /// continuing one; then nothing is changed.
+    /// Disarms the receive for one buffer or one read pending (armed or waiting for buffers) on the socket,
+    /// without a completion. `NotFound` for a dead number or when no receive is pending, `InvalidInput` when the
+    /// pending receive is a continuing one; then nothing is changed.
     fn disarm_recv(&mut self, sock: Sock) -> io::Result<()>;
 
     /// Sends the used range of `buf`. The result arrives as `Sent`, and until then the buffer is sending. For a

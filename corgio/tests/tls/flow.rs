@@ -273,7 +273,7 @@ fn a_peer_that_does_not_read_bounds_what_write_takes() {
         let pending = server.call(move |host, cx| {
             let tls = host.conn(id).tls.take().unwrap();
             let (_sock, session, held) = tls.into_parts();
-            if let Some(buf) = held {
+            for buf in held {
                 cx.release(buf);
             }
             pending_ciphertext(session)

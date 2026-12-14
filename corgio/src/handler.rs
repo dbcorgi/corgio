@@ -1,7 +1,7 @@
 //! [`Handler`], the [`Context`] through which the handler makes requests, and a request's result, [`Completion`].
 
 use crate::buf::{Buf, BufferStats, Buffers};
-use crate::engine::Engine;
+use crate::engine::{Arm, Engine};
 use crate::file::{FileBusy, FileId, FileOptions, Files};
 use crate::handle::Handle;
 use crate::loop_stats::{LoopMeter, LoopStats};
@@ -310,7 +310,7 @@ impl<M> Context<'_, M> {
     /// [`cancel_recv`](Context::cancel_recv) counts as not armed).
     pub fn recv_vectored(&mut self, sock: Sock, token: u64) {
         check_token(token);
-        self.socks.recv(sock, token, false);
+        self.socks.recv(sock, token, Arm::Continuing);
     }
 
     /// Arms a one-shot receive of one buffer. It ends with `Recv(Ok(Some(buf)), false)` after receiving one
@@ -322,7 +322,20 @@ impl<M> Context<'_, M> {
     /// Panics if a receive is already armed on the socket.
     pub fn recv(&mut self, sock: Sock, token: u64) {
         check_token(token);
-        self.socks.recv(sock, token, true);
+        self.socks.recv(sock, token, Arm::Buffer);
+    }
+
+    /// Arms a receive that ends after one read. The read fills as many buffers as a read of
+    /// [`recv_vectored`](Context::recv_vectored) would (one, or up to `read_size` by the read policy), and each
+    /// arrives as `Recv(Ok(Some(buf)), more)` with `more` true on all but the last. EOF and errors end it as they
+    /// end [`recv`](Context::recv), and [`disarm_recv`](Context::disarm_recv) takes it back before the read.
+    ///
+    /// The TLS stream receives with it: a handler that stops between reads, as with `recv`, and still takes a
+    /// read's worth of ciphertext with one system call.
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
+    pub(crate) fn recv_read(&mut self, sock: Sock, token: u64) {
+        check_token(token);
+        self.socks.recv(sock, token, Arm::Read);
     }
 
     /// Cancels the receive armed on the socket, waiting for buffers or not. The armed receive ends with

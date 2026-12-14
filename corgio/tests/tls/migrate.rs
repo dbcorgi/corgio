@@ -62,7 +62,11 @@ fn move_conn(server: &Server, id: u64, drain: bool, policy: Policy) -> Moved {
     let answer = server.call(move |host, cx| {
         let tls = host.conns.remove(&id).unwrap().tls.unwrap();
         let (sock, session, held) = tls.into_parts();
-        let held = held.map(|buf| cx.release(buf)).is_some();
+        let was_held = !held.is_empty();
+        for buf in held {
+            cx.release(buf);
+        }
+        let held = was_held;
         let stream = cx.detach(sock).unwrap();
         let (reply, answer) = mpsc::channel();
         let job = Job(Box::new(
@@ -222,7 +226,7 @@ fn hold_ciphertext(server: &Server, client: &mut BlockingClient, id: u64) -> (u6
     }
     let id = server.call(move |host, cx| {
         let (sock, session, held) = host.conns.remove(&id).unwrap().tls.unwrap().into_parts();
-        assert!(held.is_none());
+        assert!(held.is_empty());
         let id = host.take_id();
         let tls = TlsStream::from_parts(sock, session, id).unwrap();
         host.run(cx, id, tls, Policy::MANUAL);
@@ -290,7 +294,7 @@ fn a_session_keeps_the_end_of_the_tcp_stream() {
         });
         let result = server.call(move |host, cx| {
             let (sock, session, held) = host.conns.remove(&id).unwrap().tls.unwrap().into_parts();
-            assert!(held.is_none());
+            assert!(held.is_empty());
             match TlsStream::from_parts(sock, session, id) {
                 Ok(tls) => {
                     host.run(cx, id, tls, Policy::MANUAL);
@@ -379,7 +383,7 @@ fn a_session_that_failed_does_not_start_again() {
         });
         let kind = server.call(move |host, cx| {
             let (sock, session, held) = host.conns.remove(&id).unwrap().tls.unwrap().into_parts();
-            assert!(held.is_none());
+            assert!(held.is_empty());
             let error = TlsStream::from_parts(sock, session, id).unwrap_err();
             let (error, sock) = error.into_parts();
             cx.close(sock, id | CLOSE);

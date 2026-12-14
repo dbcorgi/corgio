@@ -73,7 +73,7 @@ impl From<StartError> for io::Error {
 #[derive(Debug)]
 pub enum DetachError {
     /// The stream is not idle: a send or a write shutdown of it is in flight, it holds ciphertext the session had
-    /// no room for, or its receive's completion waits for delivery. Nothing was changed; the stream, given back
+    /// no room for, or a completion of its receive waits for delivery. Nothing was changed; the stream, given back
     /// in a box, goes on as before, and a later call can succeed ([`TlsStream::detach`] says when).
     Busy(Box<TlsStream>),
     /// The stream saw the end of receiving (EOF, a receive error, bytes after the peer's `close_notify`, a TLS
