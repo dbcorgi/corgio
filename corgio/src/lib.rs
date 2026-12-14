@@ -41,10 +41,11 @@
 //! - Files are opened, written, read, synced, and closed through [`Context`] too ([`FileId`], [`FileOptions`]).
 //!   A file takes one request at a time; one made before the completion of the one before is delivered is
 //!   refused with `Err(`[`FileBusy`]`)`.
-//!   A thread starts a file thread at its first [`Context::open_file`] or [`Context::sync_dir`], and that
-//!   thread does the blocking file calls, so the loop never waits on a file.
-//!   Open and directory sync requests made before their completions arrive queue on that thread without bound,
-//!   like messages to a thread; a handler that must not let a slow file system pile them up waits for completions.
+//!   A thread starts a file thread at its first [`Context::open_file`], [`Context::sync_dir`], or
+//!   [`Context::stat_path`], and that thread does the blocking file calls, so the loop never waits on a file.
+//!   Open, directory sync, and path stat requests made before their completions arrive queue on that thread
+//!   without bound, like messages to a thread; a handler that must not let a slow file system pile them up
+//!   waits for completions.
 //! - The work in one round has a limit. Each socket is read once per round of the loop (one buffer, or several
 //!   buffers worth [`Builder::read_size`] if the previous read filled its buffers), and a round delivers at
 //!   most 256 completions and fires at most 256 timers.
@@ -73,9 +74,10 @@
 //!
 //! - Every request ends with exactly one last completion: [`Completion::Recv`] with `more` false, or
 //!   [`Completion::Sent`], [`Completion::Opened`], [`Completion::Written`], [`Completion::Read`],
-//!   [`Completion::Synced`], or [`Completion::Done`]. A file request refused with [`FileBusy`] was not made
-//!   and gets none. A receive taken back with [`Context::disarm_recv`] gets none either, and neither does a
-//!   request still open when the runtime stops: a thread delivers nothing once it has seen the stop.
+//!   [`Completion::Synced`], [`Completion::Stat`], or [`Completion::Done`]. A file request refused with
+//!   [`FileBusy`] was not made and gets none. A receive taken back with [`Context::disarm_recv`] gets none
+//!   either, and neither does a request still open when the runtime stops: a thread delivers nothing once it
+//!   has seen the stop.
 //! - Completions are delivered after the request method returns. The handler is never called again from inside
 //!   a request method.
 //! - A round of the loop delivers at most 256 completions, and the rest are delivered in order from the next
@@ -141,7 +143,10 @@
 //!   on Linux, and by up to the tick of the system timer (usually up to 15.6 milliseconds) on Windows.
 //! - **Files.** [`Context::sync_file`] calls `fdatasync` on Linux, `F_FULLFSYNC` on macOS, and
 //!   `FlushFileBuffers` on Windows, where the file must be opened with [`FileOptions::write`].
-//!   [`Context::sync_dir`] does nothing and succeeds on Windows. [`FileOptions::mode`] is ignored on Windows.
+//!   [`Context::sync_dir`] does nothing and succeeds on Windows. [`FileOptions::mode`] and
+//!   [`FileOptions::custom_flags`] are ignored on Windows. The device and inode numbers of
+//!   [`Completion::Stat`] are read through the standard library's Unix extension and have no stable counterpart
+//!   on Windows.
 //!   The error kind of a request the file was not opened for differs between the three.
 //! - **When writes block.** A non-blocking write on Windows can accept far more than the socket's send buffer
 //!   (`SO_SNDBUF`). In a test, a socket whose buffer was reduced to 4 KiB accepted 40 KiB at once toward a peer

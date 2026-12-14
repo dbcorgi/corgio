@@ -1,8 +1,8 @@
-//! Files: opening (create, create_new, a missing file), writing at offsets, reading at offsets, the offset limit,
-//! syncing a file and a directory, closing, dead numbers, one request per file, fairness between files, stopping
-//! with a write or a read pending, joining while the file thread is in a call that does not return, a request made
-//! after the stop, results while completions wait round after round, and a panic while the file thread is in a
-//! call.
+//! Files: opening (create, create_new, a missing file, extra open flags), writing at offsets, reading at offsets,
+//! the offset limit, syncing a file and a directory, asking the OS about an open file and about a path, closing,
+//! dead numbers, one request per file, fairness between files, stopping with a write or a read pending, joining
+//! while the file thread is in a call that does not return, a request made after the stop, results while
+//! completions wait round after round, and a panic while the file thread is in a call.
 //! On Linux the file thread is found by its name in `/proc` to check its CPU pinning.
 //!
 //! The tests take turns: the Linux test finds the file thread by the name `corgio-0-file`, and another test's
@@ -88,6 +88,25 @@ fn read_only() -> FileOptions {
     FileOptions {
         read: true,
         ..FileOptions::default()
+    }
+}
+
+// Asks about the open file and returns what the OS reports, checking the token.
+fn stat_file(server: &Server, file: corgio::FileId, token: u64) -> fs::Metadata {
+    server.call(0, move |_, cx| cx.stat_file(file, token).unwrap());
+    match server.next() {
+        Seen::Stat(received, Ok(metadata)) if received == token => *metadata,
+        other => panic!("expected Stat for token {token}, got {other:?}"),
+    }
+}
+
+// Asks about the file at `path` and returns what the OS reports, checking the token.
+fn stat_path(server: &Server, path: &Path, token: u64) -> fs::Metadata {
+    let path = path.to_path_buf();
+    server.call(0, move |_, cx| cx.stat_path(path, token));
+    match server.next() {
+        Seen::Stat(received, Ok(metadata)) if received == token => *metadata,
+        other => panic!("expected Stat for token {token}, got {other:?}"),
     }
 }
 
@@ -454,6 +473,12 @@ fn requests_on_a_closed_file_number_end_with_not_found() {
     match server.next() {
         Seen::Synced(4, Err(error)) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
         other => panic!("expected Synced(Err(NotFound)) for token 4, got {other:?}"),
+    }
+
+    server.call(0, move |_, cx| cx.stat_file(file, 7).unwrap());
+    match server.next() {
+        Seen::Stat(7, Err(error)) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+        other => panic!("expected Stat(Err(NotFound)) for token 7, got {other:?}"),
     }
 
     server.call(0, move |_, cx| cx.close_file(file, 5).unwrap());
@@ -1144,6 +1169,149 @@ fn sync_dir_succeeds_on_a_directory() {
 
     server.call(0, move |_, cx| cx.sync_dir(path, 1));
     assert!(matches!(server.next(), Seen::Synced(1, Ok(()))));
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+/// Catches a stat that reports a stale length or the wrong type, for an open file and for a path, and a missing
+/// path that ends with anything but `NotFound`.
+#[test]
+fn stat_reports_the_length_and_the_type() {
+    let _guard = files_test();
+    let dir = TempDir::new("stat");
+    let path = dir.path().join("file");
+    let server = Server::with(Builder::new().threads(1));
+    let file = open(&server, &path, 1);
+
+    let empty = stat_file(&server, file, 2);
+    assert!(empty.is_file());
+    assert_eq!(empty.len(), 0);
+
+    server.call(0, move |_, cx| {
+        cx.write_file(file, 0, b"twelve bytes".to_vec(), 3).unwrap()
+    });
+    assert!(matches!(server.next(), Seen::Written(3, Ok(12), _)));
+    assert_eq!(stat_file(&server, file, 4).len(), 12);
+
+    let named = stat_path(&server, &path, 5);
+    assert!(named.is_file());
+    assert_eq!(named.len(), 12);
+    assert!(stat_path(&server, dir.path(), 6).is_dir());
+
+    let missing = dir.path().join("missing");
+    server.call(0, move |_, cx| cx.stat_path(missing, 7));
+    match server.next() {
+        Seen::Stat(7, Err(error)) => assert_eq!(error.kind(), io::ErrorKind::NotFound),
+        other => panic!("expected Stat(Err(NotFound)) for token 7, got {other:?}"),
+    }
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+/// Catches a stat that cannot tell a replaced file from the one that is open: after another file is renamed over
+/// the path, the open file must keep its device and inode numbers and its length, and the path must report the
+/// new file's.
+#[cfg(unix)]
+#[test]
+fn stat_tells_a_replaced_path_from_the_open_file() {
+    use std::os::unix::fs::MetadataExt;
+
+    let _guard = files_test();
+    let dir = TempDir::new("replaced");
+    let path = dir.path().join("file");
+    let server = Server::with(Builder::new().threads(1));
+    let file = open(&server, &path, 1);
+    server.call(0, move |_, cx| {
+        cx.write_file(file, 0, b"twelve bytes".to_vec(), 2).unwrap()
+    });
+    assert!(matches!(server.next(), Seen::Written(2, Ok(12), _)));
+
+    let opened = stat_file(&server, file, 3);
+    let known = fs::metadata(&path).unwrap();
+    assert_eq!((opened.dev(), opened.ino()), (known.dev(), known.ino()));
+    let named = stat_path(&server, &path, 4);
+    assert_eq!((named.dev(), named.ino()), (opened.dev(), opened.ino()));
+
+    // A path stat reports the file a symbolic link names, not the link.
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(&path, &link).unwrap();
+    let linked = stat_path(&server, &link, 7);
+    assert!(linked.is_file());
+    assert_eq!(linked.ino(), opened.ino());
+
+    // The first file stays open, so its inode number is not given to the new file.
+    let other = dir.path().join("other");
+    fs::write(&other, b"new").unwrap();
+    fs::rename(&other, &path).unwrap();
+
+    let named = stat_path(&server, &path, 5);
+    assert_eq!(named.dev(), opened.dev());
+    assert_ne!(named.ino(), opened.ino());
+    assert_eq!(named.len(), 3);
+    let still = stat_file(&server, file, 6);
+    assert_eq!((still.dev(), still.ino()), (opened.dev(), opened.ino()));
+    assert_eq!(still.len(), 12);
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+/// Catches a stat that does not hold the file until its completion is delivered, one that goes through while
+/// another request holds the file, and a refused stat that still gets a completion.
+#[test]
+fn a_stat_takes_its_turn_on_the_file() {
+    let _guard = files_test();
+    let dir = TempDir::new("statbusy");
+    let path = dir.path().join("file");
+    let server = Server::with(Builder::new().threads(1));
+    let file = open(&server, &path, 1);
+
+    let refused = server.call(0, move |_, cx| {
+        cx.write_file(file, 0, b"data".to_vec(), 2).unwrap();
+        cx.stat_file(file, 3).is_err()
+    });
+    assert!(refused, "a stat made while a write is pending was accepted");
+    assert!(matches!(server.next(), Seen::Written(2, Ok(4), _)));
+
+    let refused = server.call(0, move |_, cx| {
+        cx.stat_file(file, 4).unwrap();
+        cx.sync_file(file, 5).is_err()
+    });
+    assert!(refused, "a sync made while a stat is pending was accepted");
+    match server.next() {
+        Seen::Stat(4, Ok(metadata)) => assert_eq!(metadata.len(), 4),
+        other => panic!("expected Stat for token 4, got {other:?}"),
+    }
+
+    // Neither refused request left a completion behind, and the file takes requests again.
+    server.call(0, move |_, cx| cx.sync_file(file, 6).unwrap());
+    assert!(matches!(server.next(), Seen::Synced(6, Ok(()))));
+
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+/// Catches an open that drops `custom_flags`: the open of a FIFO for reading waits for a writer unless
+/// `O_NONBLOCK` reaches the OS, and `Opened` would not come.
+#[cfg(unix)]
+#[test]
+fn custom_flags_reach_the_open() {
+    use std::os::unix::fs::FileTypeExt;
+
+    let _guard = files_test();
+    let dir = TempDir::new("flags");
+    let server = Server::with(Builder::new().threads(1));
+    let fifo = Fifo::new(dir.path());
+
+    let options = FileOptions {
+        read: true,
+        custom_flags: libc::O_NONBLOCK,
+        ..FileOptions::default()
+    };
+    let file = open_with(&server, &fifo.path, options, 1);
+    assert!(stat_file(&server, file, 2).file_type().is_fifo());
 
     server.runtime.stop();
     server.runtime.join().unwrap();

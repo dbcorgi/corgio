@@ -10,6 +10,7 @@ use crate::sock::{check_token, Sock, SocketRef};
 use crate::timers::{Owner, TimerId, Timers};
 use std::cell::{Cell, Ref, RefMut};
 use std::fmt;
+use std::fs::Metadata;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -45,6 +46,10 @@ pub enum Completion {
     Read(io::Result<usize>, Vec<u8>),
     /// The result of [`Context::sync_file`] and [`Context::sync_dir`].
     Synced(io::Result<()>),
+    /// The result of [`Context::stat_file`] and [`Context::stat_path`]: what the OS reports about the file, as
+    /// the standard library's [`Metadata`]. It is boxed so that this type stays as small as it is for the other
+    /// completions.
+    Stat(io::Result<Box<Metadata>>),
     /// The result of the other requests ([`Context::connect`], [`Context::cancel_recv`],
     /// [`Context::shutdown_write`], [`Context::close`], [`Context::close_file`]).
     Done(io::Result<()>),
@@ -58,9 +63,10 @@ pub enum Completion {
 ///
 /// - Every request gets exactly one final completion: a [`Completion::Recv`] with `more` false, or a
 ///   [`Completion::Sent`], [`Completion::Opened`], [`Completion::Written`], [`Completion::Read`],
-///   [`Completion::Synced`], or [`Completion::Done`]. A file request refused with [`FileBusy`] was not made
-///   and gets none. A receive taken back with [`Context::disarm_recv`] gets none either, and neither does a
-///   request still open when the runtime stops: a thread delivers nothing once it has seen the stop.
+///   [`Completion::Synced`], [`Completion::Stat`], or [`Completion::Done`]. A file request refused with
+///   [`FileBusy`] was not made and gets none. A receive taken back with [`Context::disarm_recv`] gets none
+///   either, and neither does a request still open when the runtime stops: a thread delivers nothing once it
+///   has seen the stop.
 /// - Completions are delivered after the request method returns. The handler is never called again from inside
 ///   a request method.
 /// - One round of the loop delivers at most 256 completions; the rest are delivered in order from the next round
@@ -195,8 +201,9 @@ pub trait Handler {
 /// Where the handler makes requests to the runtime. Each handler method receives its thread's context.
 ///
 /// The request methods (`connect`, `recv`, `recv_once`, `cancel_recv`, `send`, `send_vectored`, `send_static`,
-/// `shutdown_write`, `close`, `open_file`, `write_file`, `read_file`, `sync_file`, `sync_dir`, `close_file`)
-/// all take a user token and hand it back to [`Handler::completed`] with that request's completion.
+/// `shutdown_write`, `close`, `open_file`, `write_file`, `read_file`, `sync_file`, `sync_dir`, `stat_file`,
+/// `stat_path`, `close_file`) all take a user token and hand it back to [`Handler::completed`] with that
+/// request's completion.
 ///
 /// # Panics
 ///
@@ -473,9 +480,9 @@ impl<M> Context<'_, M> {
     /// [`Completion::Opened`].
     ///
     /// The file requests of this thread are carried out by a file thread that this thread starts at its first
-    /// `open_file` or [`Context::sync_dir`]. It is pinned to this thread's CPU when this thread is pinned
-    /// ([`Context::cpu`]). If it cannot be started, this request ends with `Opened(Err(_))` and a later request
-    /// tries again.
+    /// `open_file`, [`Context::sync_dir`], or [`Context::stat_path`]. It is pinned to this thread's CPU when this
+    /// thread is pinned ([`Context::cpu`]). If it cannot be started, this request ends with `Opened(Err(_))` and
+    /// a later request tries again.
     ///
     /// Requests made before their completions arrive queue on the file thread without bound, like messages to a
     /// thread. A handler that must keep a slow file system (a network mount, a spinning disk) from piling them up
@@ -567,6 +574,32 @@ impl<M> Context<'_, M> {
     pub fn sync_dir(&mut self, path: PathBuf, token: u64) {
         check_token(token);
         self.files.sync_dir(self.socks, path, token);
+    }
+
+    /// Asks the OS about the open file (its length, its type, and on Unix its device and inode numbers): what the
+    /// standard library's `File::metadata` does. The result arrives as [`Completion::Stat`]. The file may be
+    /// opened with any [`FileOptions`].
+    ///
+    /// # Errors
+    ///
+    /// [`FileBusy`] if a request is already pending on the file. The request is then not started and no
+    /// completion arrives for `token`. A dead number is not this error: it ends with `Stat(Err(NotFound))`.
+    pub fn stat_file(&mut self, file: FileId, token: u64) -> Result<(), FileBusy> {
+        check_token(token);
+        self.files.stat(self.socks, file, token)
+    }
+
+    /// Asks the OS about the file at `path` without opening it, following symbolic links: what the standard
+    /// library's `std::fs::metadata` does. The result arrives as [`Completion::Stat`]. On Unix, device and inode
+    /// numbers equal to those [`Context::stat_file`] gives for an open file say that the path still names that
+    /// file.
+    ///
+    /// It shares [`Context::open_file`]'s file thread: requests made before their completions arrive queue on it
+    /// without bound. A start of the file thread that fails ends this request with `Stat(Err(_))`, and a later
+    /// request tries again.
+    pub fn stat_path(&mut self, path: PathBuf, token: u64) {
+        check_token(token);
+        self.files.stat_path(self.socks, path, token);
     }
 
     /// Closes the file. The number is dead at once. The result arrives as [`Completion::Done`].
