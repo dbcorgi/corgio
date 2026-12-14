@@ -47,8 +47,8 @@
 //!   Open, directory sync, and path stat requests made before their completions arrive queue on that thread
 //!   without bound, like messages to a thread; a handler that must not let a slow file system pile them up
 //!   waits for completions.
-//! - The work in one round has a limit. Each socket is read once per round of the loop (one buffer, or several
-//!   buffers worth [`Builder::read_size`] if the previous read filled its buffers), and a round delivers at
+//! - The work in one round has a limit. Each socket is read once per round of the loop (up to
+//!   [`Builder::read_size`] according to [`ReadPolicy`]), and a round delivers at
 //!   most 256 completions and fires at most 256 timers.
 //! - Timers are per thread and fire only on the thread that set them ([`Context::set_timer`]).
 //! - A thread with nothing to do sleeps in Poll. It does not spin and does not wake periodically. If timers are
@@ -201,7 +201,7 @@ pub mod tls;
 mod topology;
 
 pub use buf::{Buf, BufferStats, Buffers};
-pub use builder::{Balance, Builder, Numa, Placement};
+pub use builder::{Balance, Builder, Numa, Placement, ReadPolicy};
 pub use file::{FileBusy, FileId, FileOptions};
 pub use handle::{Handle, SendError};
 pub use handler::{Completion, Context, Handler};

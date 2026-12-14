@@ -36,10 +36,11 @@
 //! (the completions delivered at its end, `after_completions`) are read into in the next round, which runs without
 //! waiting ([`Socks::busy`]). A thread whose receives all wait sleeps in Poll.
 //!
-//! One read is one buffer, read with `read`. But if the socket's previous read filled the buffer it took, the
+//! By default one read is one buffer. If the previous read filled the buffers it took, the
 //! next read fills up to `Sizes::read_bufs` buffers (`read_size / buffer_size`, fewer if fewer are free above
 //! `RESERVED_BUFS`): with one `readv` if that is more than one buffer ([`Socks::read_one`]). A receive
-//! completion is produced for each received buffer, in order.
+//! completion is produced for each received buffer, in order. Adaptive reads can also take several
+//! buffers after a short read on a socket with recent bulk traffic.
 //!
 //! A send writes the parts of its request (one per buffer) in order: with `writev` while more than one part is
 //! left, and with `write` when one is left ([`Socks::write`]). One request writes at most as many bytes in a round
@@ -50,6 +51,7 @@ use crate::buf::{Buf, BufferStats, Sizes, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE, RESE
 use crate::engine::{BufferStore, Engine};
 use crate::file::FileId;
 use crate::handler::Completion;
+use crate::poll::adaptive::{Window, Windows};
 use crate::poll::listen::is_per_connection;
 use crate::poll::pool::Pool;
 use crate::poll::run::COMPLETION_BATCH;
@@ -320,6 +322,7 @@ pub(crate) struct Reads {
 pub(crate) struct Socks {
     registry: Registry,
     table: Slab<Entry>,
+    windows: Windows,
     pool: Rc<Pool>,
     // Completions to deliver. They are delivered in the order they were put in.
     finished: VecDeque<Finished>,
@@ -338,11 +341,12 @@ pub(crate) struct Socks {
 }
 
 impl Socks {
-    pub(crate) fn new(registry: Registry, pool: Rc<Pool>) -> Socks {
+    pub(crate) fn new(registry: Registry, pool: Rc<Pool>, policy: crate::ReadPolicy) -> Socks {
         let budget = send_budget(&pool.sizes());
         Socks {
             registry,
             table: Slab::new(),
+            windows: Windows::new(policy, pool.sizes()),
             pool,
             finished: VecDeque::new(),
             reads: VecDeque::new(),
@@ -428,6 +432,7 @@ impl Socks {
             recv: None,
             send: Sending::default(),
         });
+        self.windows.insert(key);
         let sock = Sock::from_key(key);
         let entry = self.table.get_mut(key).expect("just inserted");
         let registered = self.registry.register(
@@ -659,7 +664,7 @@ impl Socks {
 
     /// This round's receiving. First the sockets at the front of the wait queue are read, in order, while more
     /// than [`RESERVED_BUFS`] buffers are free. Then each socket that was in the read queue when the round started
-    /// is read once (one buffer, or `read_size` worth if the previous read was full), or goes to the back of the
+    /// is read once (up to `read_size` according to the read policy), or goes to the back of the
     /// wait queue if no more than `RESERVED_BUFS` buffers are free. Sockets are left waiting only then (or when
     /// the round is full), so a socket never reads ahead of waiting ones. A socket queued during the round (read
     /// from the wait queue here, or a receive that continues) goes behind the sockets not read yet, so it is read
@@ -724,7 +729,12 @@ impl Socks {
                 // A socket waits only with a receive armed and worth trying to read, and only a read clears
                 // either.
                 let before = self.finished.len();
-                Self::read_one(entry, &self.pool, &mut self.finished);
+                Self::read_one(
+                    entry,
+                    &self.pool,
+                    &mut self.finished,
+                    self.windows.get(sock.key()),
+                );
                 reads.made += self.finished.len() - before;
                 reads.full = entry.full;
                 entry.queue_read(sock, &mut self.reads);
@@ -758,7 +768,12 @@ impl Socks {
                 continue;
             }
             let before = self.finished.len();
-            Self::read_one(entry, &self.pool, &mut self.finished);
+            Self::read_one(
+                entry,
+                &self.pool,
+                &mut self.finished,
+                self.windows.get(sock.key()),
+            );
             reads.made += self.finished.len() - before;
             reads.full = entry.full;
             entry.queue_read(sock, &mut self.reads);
@@ -797,24 +812,36 @@ impl Socks {
     /// Reads the socket of `entry` once, and puts the completions in `finished`. More than [`RESERVED_BUFS`]
     /// buffers must be free.
     ///
-    /// The number of buffers to fill is `Sizes::read_bufs` if the previous read was full, and one otherwise
-    /// (also for one-shot receive). That number is reduced to the number of free buffers above `RESERVED_BUFS`.
-    /// One buffer is read with `read`, several with `read_vectored`. The result is turned into completions by
-    /// [`Socks::received`].
-    fn read_one(entry: &mut Entry, pool: &Pool, finished: &mut VecDeque<Finished>) {
+    /// The read policy chooses the target for a continuous receive. A one-shot receive always
+    /// uses one buffer and neither consults nor trains the adaptive policy.
+    fn read_one(
+        entry: &mut Entry,
+        pool: &Pool,
+        finished: &mut VecDeque<Finished>,
+        window: Option<&mut Window>,
+    ) {
         let sizes = pool.sizes();
         let once = entry.recv.as_ref().expect("pending receive").once;
-        let spare = pool.free() - RESERVED_BUFS;
-        let want = if entry.full && !once {
-            sizes.read_bufs.min(spare)
+        let mut window = window.filter(|_| !once);
+        let target = if let Some(w) = &mut window {
+            w.target(sizes)
+        } else if entry.full && !once {
+            sizes.read_bufs
         } else {
             1
+        };
+        let want = target.min(pool.free() - RESERVED_BUFS);
+        let finish = |entry: &mut Entry, bids: &[u16], read: io::Result<usize>| {
+            if let Some(w) = window {
+                w.record(&read, want * sizes.buffer, want < target);
+            }
+            Self::received(entry, pool, finished, bids, sizes.buffer, read);
         };
         let first = pool.take().expect("a free buffer above the reserve");
         if want == 1 {
             // The borrow of the buffer lives only during the read.
             let read = (&entry.stream).read(&mut pool.whole_mut(first));
-            return Self::received(entry, pool, finished, &[first], sizes.buffer, read);
+            return finish(entry, &[first], read);
         }
         let mut bids = [0u16; MAX_READ_BUFS];
         bids[0] = first;
@@ -833,7 +860,7 @@ impl Socks {
             }
             (&entry.stream).read_vectored(&mut slices[..want])
         };
-        Self::received(entry, pool, finished, bids, sizes.buffer, read);
+        finish(entry, bids, read);
     }
 
     /// Turns the result `read` of one read into the buffers `bids` (each `buffer` bytes) into completions in
@@ -1253,6 +1280,50 @@ mod tests {
         (peer, mio::net::TcpStream::from_std(stream))
     }
 
+    // A full one-shot read and a read forced down to one buffer by the pool must both
+    // leave the 64 KiB resume target in place. The latter also exercises the wait list.
+    #[test]
+    fn adaptive_reads_respect_one_shot_receives_and_the_pool_reserve() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sizes = Sizes::new(16 << 10, 256 << 10, 1 << 20).unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let pool = Rc::new(Pool::new(sizes).unwrap());
+        for (once, limited, expected) in [(true, false, 1), (false, true, 1), (false, false, 4)] {
+            let mut socks = Socks::new(
+                poll.registry().try_clone().unwrap(),
+                Rc::clone(&pool),
+                crate::ReadPolicy::Adaptive,
+            );
+            let (_peer, stream) = socket_with(&listener, sizes.buffer);
+            let sock = socks.insert(stream, true, true, None).unwrap();
+            socks.recv(sock, 1, once);
+            let mut taken = Vec::new();
+            if limited {
+                while pool.free() > RESERVED_BUFS {
+                    taken.push(pool.take().unwrap());
+                }
+                socks.read_round();
+                assert_eq!(socks.waiting.len, 1);
+                pool.give(taken.pop().unwrap());
+            }
+            let w = socks.windows.get(sock.key()).unwrap();
+            w.record(&Ok(64 << 10), 256 << 10, false);
+            crate::poll::run::READS.take();
+            socks.read_round();
+            assert_eq!(crate::poll::run::READS.take(), [(expected, sizes.buffer)]);
+            let Completion::Recv(Ok(Some(buf)), more) = socks.pop().unwrap().completion else {
+                panic!("expected a full buffer");
+            };
+            assert_eq!(more, !once);
+            assert_eq!(socks.windows.get(sock.key()).unwrap().target(sizes), 4);
+            pool.give(buf.bid);
+            for bid in taken {
+                pool.give(bid);
+            }
+            assert_eq!(pool.free(), sizes.count);
+        }
+    }
+
     /// Catches a round that hits the completion limit and moves the sockets it has not read (copies them to the
     /// front of another queue) instead of leaving them where they are. It reads the first socket, then must leave
     /// the two after it in place at the front, in order, with the socket read and queued again behind them.
@@ -1262,7 +1333,11 @@ mod tests {
         let sizes = Sizes::default();
         let poll = mio::Poll::new().unwrap();
         let pool = Rc::new(Pool::new(sizes).unwrap());
-        let mut socks = Socks::new(poll.registry().try_clone().unwrap(), pool);
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            pool,
+            Default::default(),
+        );
         let mut peers = Vec::new();
         let mut numbers = Vec::new();
         // The first socket's read fills its buffer, so its continuing receive queues it again.
@@ -1303,7 +1378,11 @@ mod tests {
         let sizes = Sizes::default();
         let poll = mio::Poll::new().unwrap();
         let pool = Rc::new(Pool::new(sizes).unwrap());
-        let mut socks = Socks::new(poll.registry().try_clone().unwrap(), Rc::clone(&pool));
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            Rc::clone(&pool),
+            Default::default(),
+        );
         let (peer, stream) = socket_with(&listener, 1);
         let sock = socks.insert(stream, true, true, None).unwrap();
         socks.recv(sock, 1, false);
@@ -1345,7 +1424,11 @@ mod tests {
         let sizes = Sizes::default();
         let poll = mio::Poll::new().unwrap();
         let pool = Rc::new(Pool::new(sizes).unwrap());
-        let mut socks = Socks::new(poll.registry().try_clone().unwrap(), pool);
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            pool,
+            Default::default(),
+        );
         let peer = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let (stream, _) = listener.accept().unwrap();
         stream.set_nonblocking(true).unwrap();

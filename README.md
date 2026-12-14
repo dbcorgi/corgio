@@ -37,7 +37,7 @@ In a server that receives requests, forwards them to a backend, and returns the 
 
 So in corgio the thread that receives a request processes it to the end. A limit on the work of one round keeps the connections within a thread from taking over the thread.
 
-- **Per-round limits**: In one round of the event loop the runtime reads each socket once (one buffer, or `read_size` worth of buffers after a read that filled its buffers), writes at most `max(read_size, 2 × buffer_size)` bytes per send request, delivers at most 256 completions, fires at most 256 timers, takes at most 256 messages, and accepts at most 64 connections per listening socket and stops accepting once accepting has made 128 completions (connections handed over from other threads have a room of 128 of their own), so a busy connection cannot hold the thread. Reading stops for a round while 256 completions wait, and the round after reads whatever waits, so completions a handler keeps making cannot shut reading out.
+- **Per-round limits**: In one round of the event loop the runtime reads each socket once (up to `read_size`, according to the [read policy](#receiving)), writes at most `max(read_size, 2 × buffer_size)` bytes per send request, delivers at most 256 completions, fires at most 256 timers, takes at most 256 messages, and accepts at most 64 connections per listening socket and stops accepting once accepting has made 128 completions (connections handed over from other threads have a room of 128 of their own), so a busy connection cannot hold the thread. Reading stops for a round while 256 completions wait, and the round after reads whatever waits, so completions a handler keeps making cannot shut reading out.
 
 ### Use cases
 
@@ -608,7 +608,7 @@ Each thread has its own pool of runtime buffers. Three `Builder` settings shape 
   - macOS: `madvise(MADV_FREE_REUSABLE)`, or `MADV_DONTNEED` if that fails. What shrinks is the memory Activity Monitor shows (phys_footprint); the RSS in `ps` does not.
   - Windows: the buffers are dropped; whether that memory goes back to the OS was not measured.
   - A thread whose page is larger than its buffer (for example, 16 KiB buffers on a kernel with 64 KiB pages) does not return memory, and a thread on which returning fails (for example, in a process locked with `mlockall`) stops returning.
-- A socket whose last read filled its buffers reads `read_size / buffer_size` buffers with one `readv` next time, and each buffer arrives as its own `Recv` completion.
+- Each buffer filled by a read arrives in its own `Recv` completion, in order. The [read policy](#receiving) chooses how many buffers to offer for the next read.
 
 ## Timers
 
@@ -679,7 +679,12 @@ fn main() -> std::io::Result<()> {
 
 ## Receiving
 
-- The runtime reads each socket with a receive pending once in each round: one buffer, or `read_size / buffer_size` buffers after a read that filled its buffers.
+The runtime reads each socket with a receive pending once per round. With the default `ReadPolicy::AfterFull`, a continuous receive starts with one buffer and uses up to `read_size` after a full read. A short read returns it to one buffer. `recv_once` always takes one buffer under either policy.
+
+Use `Builder::read_policy(ReadPolicy::Adaptive)` for sockets that repeatedly receive large replies. For example, with 16 KiB buffers and a 256 KiB `read_size`, a full 16 KiB read allows up to 256 KiB next. If that read returns 48 KiB, the socket has delivered 64 KiB in total. It can now resume at 64 KiB after a short read or `WouldBlock`. It never waits to fill a buffer. A read limited by the pool cannot raise the target just by filling its available buffers.
+
+The history is per socket. It clears after two consecutive successful reads of at most 4 KiB each or 100 ms without data, checked when reading again. Adaptive reads can reduce work for repeated large replies and increase latency for other sockets on the thread. Only the adaptive policy allocates history, and only when more than one buffer fits in `read_size`.
+
 - An accepted connection is first read when its first read event comes (except on Windows, where a first read is tried at once), so a protocol where the server speaks first pays no empty read per connection. A receive armed in `Handler::accepted` reads in the next round if the peer's bytes are already there.
 - Receives and `cx.alloc()` take buffers from the same pool. `cx.buffer_stats()` reports the thread's `held`, `limit`, `deferred` (times a receive went into the wait queue), `waiting` (receives waiting now) and `in_use` (buffers not free, whoever has them; a value that does not come back down when the thread is idle counts buffers the handler still holds or dropped without `release`).
 - A receive that finds no buffer, or only the last 4 buffers that receives leave to `cx.alloc()`, stays armed and waits in the thread's queue until buffers come back. Such a stall is noticed only from a timer, by reading `waiting` from `cx.buffer_stats()`. Buffers held with `cx.alloc()` can use up that reserve too, so to get out, release held buffers or close connections.
@@ -699,7 +704,7 @@ fn main() -> std::io::Result<()> {
 - share of the time working = 1 - `asleep` difference / interval
 - average round = (interval - `asleep` difference) / `rounds` difference
 
-The statistics use only the clock reads the loop makes anyway, and the loop reads the clock only while a timer is pending or the buffer pool wants the clock to release memory. In other rounds `rounds` still grows but `asleep` and `longest_round` do not advance; keep a repeating timer so that every round is measured.
+The statistics use only the clock reads around Poll, taken while a timer is pending or the buffer pool wants the clock to release memory. The separate clock checks for adaptive reads do not contribute to the statistics. In other rounds `rounds` still grows but `asleep` and `longest_round` do not advance; keep a repeating timer so that every round is measured.
 
 ## Keeping connections in balance
 

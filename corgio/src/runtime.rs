@@ -28,6 +28,7 @@ pub(crate) struct Config {
     // The CPU to pin each thread to. None if not pinning.
     pub(crate) cpus: Option<Vec<usize>>,
     pub(crate) sizes: Sizes,
+    pub(crate) read_policy: crate::ReadPolicy,
 }
 
 /// A running runtime. Created by [`Builder::start`](crate::Builder::start).
@@ -155,6 +156,7 @@ impl<M: Send + 'static> Runtime<M> {
                     config.event_capacity,
                     count_sources,
                     config.sizes,
+                    config.read_policy,
                 )
             })
             .collect();
