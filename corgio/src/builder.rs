@@ -270,6 +270,11 @@ impl Builder {
     /// Each received buffer produces one completion, in order. A short read returns the target to
     /// one buffer. See [`read_policy`](Builder::read_policy) for the adaptive option.
     ///
+    /// It also sets how much one send request writes in a round of the loop: at most
+    /// `max(read_size, 2 × buffer_size)` bytes, after which the send ends with a partial
+    /// [`Sent`](crate::Completion::Sent) ([`send`](crate::Context::send)). So changing `read_size` changes
+    /// where large sends are split as well as how much is read at once.
+    ///
     /// It must be at least [`buffer_size`](Builder::buffer_size), a multiple of it, and at most 512 KiB.
     /// Otherwise [`start`](Builder::start) returns [`InvalidInput`](io::ErrorKind::InvalidInput). The upper end
     /// is the same as that of `buffer_size`.

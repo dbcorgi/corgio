@@ -599,7 +599,7 @@ Each thread has its own pool of runtime buffers. Three `Builder` settings shape 
 | Setting | Default | Allowed | Why |
 |---|---|---|---|
 | `buffer_size(bytes)` | 16 KiB | a power of two from 16 KiB to 512 KiB | 512 KiB is the upper bound of one buffer |
-| `read_size(bytes)` | 64 KiB or `buffer_size`, whichever is larger | a multiple of `buffer_size`, at most 512 KiB | the same upper bound as `buffer_size` |
+| `read_size(bytes)` | 64 KiB or `buffer_size`, whichever is larger | a multiple of `buffer_size`, at most 512 KiB | the same upper bound as `buffer_size`. It also limits one send request to `max(read_size, 2 × buffer_size)` bytes per round |
 | `buffer_memory(bytes)` | 128 MiB | `buffer_memory / buffer_size` buffers, from 64 to 65536 | a buffer number is 16 bits |
 
 - A buffer takes memory when it is first used. On Linux and macOS `buffer_memory` reserves that much address space per thread up front (memory is attached on use); if it cannot be reserved, `start` returns the OS error. On Windows each buffer is allocated when it is first used.
