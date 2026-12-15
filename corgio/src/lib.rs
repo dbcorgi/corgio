@@ -47,7 +47,7 @@
 //!   Open, directory sync, and path stat requests made before their completions arrive queue on that thread
 //!   without bound, like messages to a thread; a handler that must not let a slow file system pile them up
 //!   waits for completions.
-//! - The work in one round has a limit. Each socket is read once per round of the loop (up to
+//! - The work in one round has a limit. Each socket is read at most once per round of the loop (up to
 //!   [`Builder::read_size`] according to [`ReadPolicy`]), and a round delivers at
 //!   most 256 completions and fires at most 256 timers.
 //! - Timers are per thread and fire only on the thread that set them ([`Context::set_timer`]).

@@ -417,7 +417,7 @@ fn connections_receive_alike() {
     fixture.stop();
     let alike = ratio(got);
 
-    // Each connection gets one read per round, so it is close to the ratio of connection counts (16 / 48).
+    // Connections take turns reading, so this is close to the ratio of connection counts (16 / 48).
     assert!((0.2..0.5).contains(&alike), "B/A = {alike:.2}");
 }
 
@@ -453,7 +453,7 @@ fn many_pouring_connections_keep_their_receives() {
 
 // Checks that the connections of both listening sockets kept receiving. A connection receives only while its
 // peer has data waiting, and a loaded machine can leave a peer's thread unscheduled for much of the window, so
-// the bytes per connection vary. The runtime reads every connection with data once per round, so more than half
+// the bytes per connection vary. The runtime rotates through the connections with data, so more than half
 // of the connections of each listening socket must have been read. The connections in `skip` never receive and
 // do not count. `connections_receive_alike` compares the bytes per round with data waiting on every connection.
 fn assert_both_sockets_receive(fixture: &Fixture, skip: &[u64]) {
