@@ -138,7 +138,7 @@ impl Handler for Bench {
                     "receive {token} ended during the measurement: {result:?}"
                 );
             }
-            Completion::Sent(result) => {
+            Completion::Sent(result, None) => {
                 let at = (token - SEND - ECHO) as usize;
                 match self.echoes[at].output.on_sent(cx, result) {
                     Ok(()) => self.send_next(cx, at),

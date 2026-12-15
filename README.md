@@ -35,9 +35,7 @@ The runtime never moves a connection off the thread it was handed to. Between th
 
 In a server that receives requests, forwards them to a backend, and returns the responses hundreds of thousands of times per second, the expensive part is not computation but **waking threads**. Measured on a relay server written in Go, CPU per command was 7.5\~9.7 µs when the thread that received a command processed it itself, and 33\~39 µs when every command woke another thread (Docker on macOS).
 
-So in corgio the thread that receives a request processes it to the end. A limit on the work of one round keeps the connections within a thread from taking over the thread.
-
-- **Per-round limits**: In one round of the event loop the runtime reads each socket at most once (up to `read_size`, according to the [read policy](#receiving)), writes at most `max(read_size, 2 × buffer_size)` bytes per send request, delivers at most 256 completions, fires at most 256 timers, takes at most 256 messages, and accepts at most 64 connections per listening socket and stops accepting once accepting has made 128 completions (connections handed over from other threads have a room of 128 of their own), so a busy connection cannot hold the thread. Reading stops for a round while 256 completions wait, and the round after reads whatever waits, so completions a handler keeps making cannot shut reading out.
+In corgio the thread that receives a request processes it to the end. To give other connections a turn, the event loop reads each socket at most once per round. When several connections are transferring large amounts of data, the thread checks for new events between groups of multi-buffer reads instead of waiting for every busy socket.
 
 ### Use cases
 
@@ -328,8 +326,8 @@ Implement `Handler` and start it with `Builder`. There is one handler per thread
 
 - Every request carries a user token (`0..=MAX_TOKEN`), which comes back unchanged with its completion.
 - Every request ends with exactly one last completion: `Recv` with `more` false, `Sent`, `Opened`, `Written`, `Read`, `Synced`, `Stat`, or `Done`. A file request refused with `FileBusy` was not made and gets none. Two cases end without one: a receive taken back with `disarm_recv`, and every request still open when the runtime stops (a thread delivers nothing once it has seen the stop). Completions are delivered after the request method returns, never inside it.
-- Received and sent bytes travel in runtime buffers (`Buf`, by default 8192 of 16 KiB per thread; set with `Builder::buffer_size` and `Builder::buffer_memory`). Give a received buffer back with `release` when done with it; a buffer being sent can be released after its `Sent` arrives.
-- `Context::send_vectored` sends several buffers in order with one request (at most `MAX_SEND_BUFS`, the most buffers one read can deliver); like `Context::send` it is the socket's one send, and its one `Sent` counts the bytes written across the buffers.
+- Receives use runtime buffers (`Buf`, by default 8192 of 16 KiB per thread; set with `Builder::buffer_size` and `Builder::buffer_memory`). Give a received buffer back with `release` when done with it; a buffer being sent can be released after its `Sent` arrives.
+- `Context::send_vectored` sends pool buffers in order, optionally followed by bytes from a `Vec<u8>`. The runtime returns the vector in `Completion::Sent` so you can reuse it. A socket can have only one send in flight.
 - A handler can keep a `SendQueue` per destination. Call `push` and `send_next` on arrival, then `on_sent` and, on success, `send_next` on each `Sent`. The first buffer goes out immediately. Buffers that arrive during a send can go out together, behind any unsent bytes. The handler sets the batch limit and decides when to pause reads. See the plain TCP path in [redis_relay](examples/redis_relay.rs).
 - `Context::send_static` sends a `&'static [u8]` without a buffer, as the socket's one send, so a fixed message (a goodbye, an error packet) goes out even when no buffer is free. `Buf::truncate` keeps only the front of a buffer's used range, to send part of a received buffer without copying it.
 - `Option<Sock>`, `Option<TimerId>` and `Option<Buf>` take no more space than the type itself.
@@ -421,6 +419,48 @@ fn main() -> std::io::Result<()> {
 ```
 
 Sending (one send per socket at a time, resending the rest after a partial `Sent`), connecting (`Context::connect`), half-close (`Context::shutdown_write`), and waiting for buffers to come back (`after_completions`) are shown in `examples/redis_relay.rs`.
+
+### Sending a vector
+
+If a response is already in a `Vec<u8>`, pass it directly to the runtime instead of copying it into pool buffers. This sends raw TCP bytes. For a TLS connection, pass plaintext to `TlsStream::write` instead.
+
+The handler keeps the offset and moves the vector into the request. `Sent` returns the entire vector unchanged, even on a partial write, error or cancellation by `close`. If the runtime stops before delivery, it drops the outstanding request without calling the handler.
+
+For pool buffers alone, use `cx.send_vectored(sock, bufs, None, token)`. This returns `Completion::Sent(result, None)`, as do `send`, `send_static`, `SendQueue` and the sends made by `TlsStream`.
+
+```rust
+use corgio::{Completion, Context, Sock};
+use std::io;
+
+// Start with offset 0. Keep the offset with the socket until the send finishes.
+fn start<M>(cx: &mut Context<'_, M>, sock: Sock, bytes: Vec<u8>, token: u64) {
+    cx.send_vectored(sock, &[], Some((bytes, 0)), token);
+}
+
+// Call for this send's token. Return the allocation for reuse, or None while sending.
+fn sent<M>(cx: &mut Context<'_, M>, sock: Sock, token: u64, offset: &mut usize,
+           completion: Completion) -> Option<(io::Result<()>, Vec<u8>)> {
+    let Completion::Sent(result, Some(bytes)) = completion else {
+        panic!("expected a vector send");
+    };
+    match result {
+        Ok(n) => {
+            *offset += n;
+            if *offset == bytes.len() {
+                Some((Ok(()), bytes))
+            } else {
+                cx.send_vectored(sock, &[], Some((bytes, *offset)), token);
+                None
+            }
+        }
+        Err(error) => Some((Err(error), bytes)),
+    }
+}
+```
+
+To send a header and body together, pass the header buffers instead of `&[]`. The write count covers the header first, then `bytes[offset..]`. Only advance the vector offset by the bytes written **after** the header. On error, do not replay the request: some bytes may already have gone out.
+
+The vector counts as one of `MAX_SEND_BUFS` buffers. Its length cannot exceed `u32::MAX` bytes. An offset equal to the length sends an empty suffix.
 
 ### Listen backlog
 
@@ -683,7 +723,7 @@ The runtime reads each socket with a receive pending at most once per round. Wit
 
 To keep large transfers from delaying small requests, the thread checks for events again after multi-buffer reads have returned at least `2 × read_size / buffer_size` buffers in a round. It finishes each read in full. Reads returning just one buffer do not count toward this limit. This applies to both plain TCP and TLS.
 
-After hitting that limit, the thread can read newly ready sockets that did not fill their last read ahead of the backlog. It gives the backlog a turn before letting another group go ahead. Receives waiting for buffers still come first, in the order they started waiting.
+For example, with 16 KiB buffers and `read_size` set to 256 KiB, two full 256 KiB reads reach the limit. The next round can give newly readable sockets a turn before resuming the backlog, provided they did not fill their previous read. The thread returns to the backlog before letting another group go first. Receives waiting for buffers still take precedence, in the order they started waiting.
 
 Use `Builder::read_policy(ReadPolicy::Adaptive)` for sockets that repeatedly receive large replies. For example, with 16 KiB buffers and a 256 KiB `read_size`, a full 16 KiB read allows up to 256 KiB next. If that read returns 48 KiB, the socket has delivered 64 KiB in total. It can now resume at 64 KiB after a short read or `WouldBlock`. It never waits to fill a buffer. A read limited by the pool cannot raise the target just by filling its available buffers.
 
@@ -716,10 +756,12 @@ The runtime divides a thread's reading among connections, not among the classes 
 
 What a thread does in each round of its event loop (one pass of waiting for events, reading sockets, and delivering completions):
 
-- It reads each socket that has a receive armed at most once, up to `read_size` (64 KiB by default). [Multi-buffer reads](#receiving) can end the round's reading early.
+- It reads each socket that has a receive armed at most once, up to `read_size` (64 KiB by default). After multi-buffer reads return two full reads' worth of buffers, the thread goes back to checking for events.
 - It delivers at most 256 completions; the rest come first in the following rounds.
 - One send request writes at most `max(read_size, 2 × buffer_size)` bytes in a round; a larger one ends with a partial `Sent`, and the rest is sent in a new request. The limit is per request: a request made from the `Sent` completion writes in the same round.
-- Accepting stops for the round once it has made 128 completions (a connection the handler closes on the spot makes one), and so does taking connections handed over from other threads. Reading stops for the round while 256 completions wait, and the round after that reads up to 256 new completions whatever waits.
+- It accepts at most 64 connections per listening socket. Accepting stops for the round once it has made 128 completions (a connection the handler closes on the spot makes one). Connections handed over from other threads have a separate allowance of 128 completions.
+- If 256 completions are waiting, the thread pauses reading. The next round can read even with a full completion queue, so a handler that keeps making completions cannot prevent reads indefinitely.
+- It takes up to 256 messages and fires up to 256 due timers per round.
 - Timers and messages do not wait behind receiving.
 - Receives and `cx.alloc()` take buffers from one pool per thread, and receives leave the last 4 buffers to `alloc`. When no more are free, receives wait until buffers come back; `cx.buffer_stats().waiting` counts them.
 
@@ -794,7 +836,7 @@ impl Handler for Echo {
             }
             // The peer finished sending, or the receive failed.
             Completion::Recv(_, false) => cx.close(conn.sock, token),
-            Completion::Sent(result) => {
+            Completion::Sent(result, None) => {
                 let mut buf = conn.sending.take().unwrap();
                 match result {
                     // Part was sent: send the rest.

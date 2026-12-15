@@ -60,6 +60,7 @@ pub enum Seen {
     AcceptError(io::Error),
     Recv(u64, io::Result<Option<Vec<u8>>>, bool),
     Sent(u64, io::Result<usize>),
+    Returned(u64, io::Result<usize>, Vec<u8>),
     Opened(u64, io::Result<FileId>),
     Written(u64, io::Result<usize>, Vec<u8>),
     Read(u64, io::Result<usize>, Vec<u8>),
@@ -121,7 +122,8 @@ impl Handler for Tester {
                 });
                 Seen::Recv(token, result, more)
             }
-            Completion::Sent(result) => {
+            Completion::Sent(result, Some(bytes)) => Seen::Returned(token, result, bytes),
+            Completion::Sent(result, None) => {
                 if let Some(at) = self.sending.iter().position(|(t, _)| *t == token) {
                     let (_, buf) = self.sending.swap_remove(at);
                     cx.release(buf);

@@ -201,7 +201,7 @@ impl Link {
                 let progress = self.tls().on_recv(cx, result, more);
                 self.progress(cx, progress);
             }
-            Completion::Sent(result) => {
+            Completion::Sent(result, None) => {
                 if self.tls().is_handshaking() {
                     self.handshake_sends += 1;
                 }

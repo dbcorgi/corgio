@@ -215,7 +215,7 @@ impl Handler for Probe {
                 cx.release(buf);
                 self.flush(cx, at);
             }
-            Completion::Sent(result) => {
+            Completion::Sent(result, None) => {
                 let at = (token - SEND) as usize;
                 let sent = result.expect("send");
                 let mut buf = self.sides[at].sending.take().expect("a send");

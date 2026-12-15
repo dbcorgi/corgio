@@ -50,7 +50,7 @@ impl Handler for Echo {
                 cx.send(conn.sock, &buf, token | 1);
                 conn.sending = Some(buf);
             }
-            Completion::Sent(Ok(n)) => {
+            Completion::Sent(Ok(n), None) => {
                 let mut buf = conn.sending.take().unwrap();
                 buf.advance(n);
                 if buf.is_empty() {

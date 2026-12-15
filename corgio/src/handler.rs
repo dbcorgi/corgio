@@ -32,7 +32,9 @@ pub enum Completion {
     /// `Err` with the OS's lack of buffer memory (`ENOBUFS` on Linux and macOS, `WSAENOBUFS` on Windows) comes
     /// even after part of the send was written: the connection's byte stream is then unknown and the handler
     /// closes it ([`Context::send`]).
-    Sent(io::Result<usize>),
+    /// The second field returns the original vector from [`Context::send_vectored`], even on error or
+    /// cancellation. It is `None` for sends without a vector.
+    Sent(io::Result<usize>, Option<Vec<u8>>),
     /// The result of [`Context::open_file`]: the new file's number.
     Opened(io::Result<FileId>),
     /// The result of [`Context::write_file`]: the bytes written, and the bytes given to the request, handed
@@ -215,8 +217,9 @@ pub trait Handler {
 ///    [`ReadPolicy`](crate::ReadPolicy) chooses the buffer count for continuous receives up to
 ///    [`Builder::read_size`](crate::Builder::read_size). The handler gets one completion per received buffer.
 ///    After two full reads' worth of buffers from multi-buffer reads, the thread checks for events again.
-///    Newly readable sockets whose last read was short can then go ahead of queued sockets. They cannot
-///    overtake receives waiting for buffers, or keep overtaking the same queued socket without progress.
+///    Newly readable sockets whose last read was short can then go ahead of queued sockets. The thread
+///    gives the backlog a turn before letting another group go first. Receives waiting for buffers still
+///    take precedence.
 ///
 ///    The handler gets at most 256 completions per round; the rest are delivered first in the following
 ///    rounds. Reading stops for a round while 256 completions wait to be delivered, and the round after that
@@ -395,8 +398,8 @@ impl<M> Context<'_, M> {
     /// the rest in a new request ([`Context::send_vectored`] shows how to find it). The limit is per request: a
     /// new request made from the `Sent` completion writes in the same round, so a handler that keeps sending from
     /// its completions can write more than that in a round, as many times as a round delivers completions. For a
-    /// dead number it is `Sent(Err(NotFound))` and the buffer does not become sending. While the empty space of
-    /// `buf` is borrowed ([`Buffers::spare`](crate::Buffers::spare)), it is `Sent(Err(ResourceBusy))` and nothing
+    /// dead number it is `Sent(Err(NotFound), None)` and the buffer does not become sending. While the empty space of
+    /// `buf` is borrowed ([`Buffers::spare`](crate::Buffers::spare)), it is `Sent(Err(ResourceBusy), None)` and nothing
     /// is sent: what is written through that borrow would otherwise go out in place of the bytes given.
     /// On Linux, macOS and Windows, a write the OS refuses for lack of buffer memory (`ENOBUFS`, `WSAENOBUFS`)
     /// ends the send with that error even after part of it was written, and is not retried: the connection's byte
@@ -412,29 +415,34 @@ impl<M> Context<'_, M> {
         self.socks.send(sock, buf, token);
     }
 
-    /// Sends the bytes of `bufs`, in order, with one request.
+    /// Sends `bufs` in order, followed by `bytes[offset..]` if `owned` is `Some((bytes, offset))`.
+    /// Pass `&[]` to send just the vector, without taking a pool buffer. The runtime takes ownership, not
+    /// a copy. Its one `Sent` returns the entire unchanged vector, including the skipped prefix, on a full
+    /// or partial write, error, or cancellation by `close`. As with any request, stopping the runtime can
+    /// drop the request without a completion. The offset can equal the length to send an empty suffix.
     ///
     /// It is [`send`](Context::send) with several buffers: the socket has one send in progress, every buffer in
     /// `bufs` is "sending" until the request's one [`Completion::Sent`] arrives, it writes on the spot if the
-    /// socket has room and otherwise when room opens up, and for a dead number it is `Sent(Err(NotFound))` and no
+    /// socket has room and otherwise when room opens up, and for a dead number it reports `NotFound` and no
     /// buffer becomes sending. As for `send`, while the empty space of any buffer in `bufs` is borrowed
-    /// ([`Buffers::spare`](crate::Buffers::spare)) it is `Sent(Err(ResourceBusy))`, nothing is sent, and no buffer
+    /// ([`Buffers::spare`](crate::Buffers::spare)) it reports `ResourceBusy`, nothing is sent, and no buffer
     /// becomes sending. Buffers whose used range is empty are skipped. A lack of the OS's buffer memory ends it
     /// with that error as for `send`, and the handler closes the socket.
     ///
-    /// `Sent(Ok(n))` counts the bytes written across the buffers in order, and `n` can be less than their total.
-    /// What is left is the tail of the buffer the count ends in, then the buffers after it. This finds it, returns
-    /// the buffers sent whole, and sends the rest:
+    /// `Sent(Ok(n), bytes)` counts bytes written across the pool buffers and then the vector suffix.
+    /// Advance the offset only by bytes written from the vector. For example, to retry a short send:
     ///
     /// ```
     /// use corgio::{Buf, Context, Sock};
     ///
-    /// // `bufs` are the buffers of the send, `n` the count from its `Sent(Ok(n))`.
-    /// fn sent<M>(cx: &mut Context<'_, M>, sock: Sock, bufs: &mut Vec<Buf>, mut n: usize, token: u64) {
+    /// // Keep the offset with the request. On Sent(Ok(n), bytes):
+    /// fn sent<M>(cx: &mut Context<'_, M>, sock: Sock, bufs: &mut Vec<Buf>, mut n: usize,
+    ///            bytes: Option<Vec<u8>>, offset: &mut usize, token: u64) {
     ///     let mut whole = 0;
     ///     for buf in bufs.iter_mut() {
     ///         if n < buf.len() {
     ///             buf.advance(n);
+    ///             n = 0;
     ///             break;
     ///         }
     ///         n -= buf.len();
@@ -443,20 +451,27 @@ impl<M> Context<'_, M> {
     ///     for buf in bufs.drain(..whole) {
     ///         cx.release(buf);
     ///     }
-    ///     if !bufs.is_empty() {
-    ///         cx.send_vectored(sock, bufs, token);
+    ///     *offset += n;
+    ///     if !bufs.is_empty() || bytes.as_ref().is_some_and(|v| *offset < v.len()) {
+    ///         cx.send_vectored(sock, bufs, bytes.map(|v| (v, *offset)), token);
     ///     }
     /// }
     /// ```
     ///
     /// # Panics
     ///
-    /// Panics if `bufs` is empty or holds more than [`MAX_SEND_BUFS`](crate::MAX_SEND_BUFS) buffers, if a send is
-    /// already armed on the socket (before the previous send's `Sent` has arrived), or if a buffer in `bufs` is
-    /// already sending.
-    pub fn send_vectored(&mut self, sock: Sock, bufs: &[Buf], token: u64) {
+    /// Panics unless there are 1 to [`MAX_SEND_BUFS`](crate::MAX_SEND_BUFS) buffers including the optional
+    /// vector, if the vector exceeds `u32::MAX` bytes or the offset exceeds its length, or if the socket or
+    /// any of the buffers is already sending.
+    pub fn send_vectored(
+        &mut self,
+        sock: Sock,
+        bufs: &[Buf],
+        owned: Option<(Vec<u8>, usize)>,
+        token: u64,
+    ) {
         check_token(token);
-        self.socks.send_vectored(sock, bufs, token);
+        self.socks.send_vectored(sock, bufs, owned, token);
     }
 
     /// Sends `bytes`, which live for the whole program, without a buffer: a fixed message such as a goodbye or
@@ -464,7 +479,7 @@ impl<M> Context<'_, M> {
     ///
     /// Otherwise it is [`send`](Context::send): the socket has one send in progress, the number sent arrives as
     /// [`Completion::Sent`] (it can send less; send `&bytes[n..]` for the rest), it writes on the spot if the
-    /// socket has room and otherwise when room opens up, and for a dead number it is `Sent(Err(NotFound))`.
+    /// socket has room and otherwise when room opens up, and for a dead number it is `Sent(Err(NotFound), None)`.
     ///
     /// # Panics
     ///

@@ -654,7 +654,7 @@ mod tests {
                     self.seen.send(cx.bytes(&buf).to_vec()).unwrap();
                     cx.release(buf);
                 }
-                Completion::Sent(result) => self.sent.push(result),
+                Completion::Sent(result, None) => self.sent.push(result),
                 _ => {}
             }
         }

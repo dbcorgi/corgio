@@ -44,7 +44,7 @@ impl Handler for Tag {
         }
         let (sock, buf) = self.sending[token as usize].take().unwrap();
         // A new socket's send buffer is empty, so the 4 bytes go out at once.
-        let Completion::Sent(result) = completion else {
+        let Completion::Sent(result, None) = completion else {
             panic!("expected Sent, got {completion:?}");
         };
         assert_eq!(result.unwrap(), buf.len());

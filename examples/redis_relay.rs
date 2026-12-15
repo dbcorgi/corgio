@@ -509,7 +509,7 @@ impl Relay {
                     }
                 }
             }
-            (SEND, Completion::Sent(result)) => {
+            (SEND, Completion::Sent(result, None)) => {
                 match conn.dirs[s].output.on_sent(cx, result) {
                     // A successful partial send may have been queued before close.
                     _ if conn.closing => conn.dirs[s].output.discard_waiting(cx),
@@ -619,7 +619,7 @@ impl Relay {
                     conn.broken = true;
                 }
             },
-            Completion::Sent(result) => {
+            Completion::Sent(result, None) => {
                 let progress = tls.on_sent(cx, result);
                 if !closing {
                     self.progress(cx, slot, generation, s, progress);
