@@ -22,7 +22,7 @@
 //! Even when a request finishes on the spot, its completion is only queued, and the loop delivers it after the
 //! request method returns.
 //!
-//! Each socket in the read queue is read once per round ([`Socks::read_next`]).
+//! Each socket in the read queue is read at most once per round ([`Socks::read_next`]).
 //!
 //! A read takes buffers only while more than [`RESERVED_BUFS`] are free; the rest are left to `alloc`. A socket
 //! about to read when no more are free goes to the back of the wait queue (`waiting`) and leaves the read queue.
@@ -188,12 +188,13 @@ struct Entry {
 }
 
 impl Entry {
-    // If a receive is armed and the socket is worth trying to read, puts it in the read queue `reads`.
-    fn queue_read(&mut self, sock: Sock, reads: &mut VecDeque<Sock>) {
+    // Claims one place in the read queue. A socket waiting for a buffer already has a place of its own.
+    fn queue_read(&mut self) -> bool {
         if self.recv.is_some() && self.readable && !self.queued && self.waiting.is_none() {
             self.queued = true;
-            reads.push_back(sock);
+            return true;
         }
+        false
     }
 }
 
@@ -306,6 +307,10 @@ fn send_budget(sizes: &Sizes) -> usize {
 pub(crate) struct Reads {
     // The sockets of the read queue left to read in this round.
     queued: usize,
+    // How many were behind the promoted sockets at the start of the round.
+    ordinary: usize,
+    // Buffers left in the round's allowance for reads that returned more than one buffer.
+    bulk_left: usize,
     // The round before was cut: this round reads whatever waits, up to a round's worth of completions of its own.
     allowed: bool,
     // The completions this round's reads have made.
@@ -320,6 +325,17 @@ pub(crate) struct Reads {
     pub(crate) full: bool,
 }
 
+impl Reads {
+    fn record(&mut self, made: usize, full: bool) {
+        self.made += made;
+        if made > 1 {
+            self.bulk_left = self.bulk_left.saturating_sub(made);
+        }
+        self.full = full;
+        self.read = true;
+    }
+}
+
 pub(crate) struct Socks {
     registry: Registry,
     table: Slab<Entry>,
@@ -327,9 +343,12 @@ pub(crate) struct Socks {
     pool: Rc<Pool>,
     // Completions to deliver. They are delivered in the order they were put in.
     finished: VecDeque<Finished>,
-    // Sockets to read, in order. A round reads the sockets that were in it when the round started; sockets queued
-    // during the round go behind them, so a round that stops early leaves the rest at the front, in place.
+    // Sockets queued while reading go behind the sockets the round started with.
     reads: VecDeque<Sock>,
+    // After a round of bulk reads, new read events may go in front of the backlog. Count that prefix even
+    // across rounds: no more sockets may jump the queue until a socket behind the prefix gets its turn.
+    promoted: usize,
+    prefer_short: bool,
     // Sockets whose receive waits for buffers, in the order they started waiting.
     waiting: WaitList,
     // request_turn was called.
@@ -351,6 +370,8 @@ impl Socks {
             pool,
             finished: VecDeque::new(),
             reads: VecDeque::new(),
+            promoted: 0,
+            prefer_short: false,
             waiting: WaitList::default(),
             turn: false,
             budget,
@@ -514,10 +535,19 @@ impl Socks {
         self.queue_read(sock);
     }
 
-    // If a receive is armed and the socket is worth trying to read, puts it in this round's read queue.
+    // Only events can move a socket ahead of bulk traffic, never a continuing or rearmed receive. Leave
+    // at least half a delivery batch for other work when the promoted sockets return one buffer each.
     fn queue_read(&mut self, sock: Sock) {
         if let Some(entry) = self.table.get_mut(sock.key()) {
-            entry.queue_read(sock, &mut self.reads);
+            if !entry.queue_read() {
+                return;
+            }
+            if self.prefer_short && !entry.full && self.promoted < COMPLETION_BATCH / 2 {
+                self.reads.push_front(sock);
+                self.promoted += 1;
+            } else {
+                self.reads.push_back(sock);
+            }
         }
     }
 
@@ -665,13 +695,17 @@ impl Socks {
 
     /// This round's receiving. First the sockets at the front of the wait queue are read, in order, while more
     /// than [`RESERVED_BUFS`] buffers are free. Then each socket that was in the read queue when the round started
-    /// is read once (up to `read_size` according to the read policy), or goes to the back of the
+    /// is read at most once (up to `read_size` according to the read policy), or goes to the back of the
     /// wait queue if no more than `RESERVED_BUFS` buffers are free. Sockets are left waiting only then (or when
     /// the round is full), so a socket never reads ahead of waiting ones. A socket queued during the round (read
     /// from the wait queue here, or a receive that continues) goes behind the sockets not read yet, so it is read
     /// in a later round.
     ///
-    /// Reading stops once a round's worth of completions ([`COMPLETION_BATCH`]) waits to be delivered: the
+    /// After two full reads' worth of multi-buffer receives, poll again so newly ready sockets need not
+    /// wait for every bulk connection. Finish the current read even if it crosses the limit. Single-buffer
+    /// reads do not count against it: a burst of small requests can use the whole completion batch.
+    ///
+    /// Reading also stops once a round's worth of completions ([`COMPLETION_BATCH`]) waits to be delivered: the
     /// sockets not read stay at the front of the queue, in order, for the next round. Otherwise reads would
     /// outrun delivery, and the completions waiting for delivery would hold every buffer of the pool.
     ///
@@ -694,6 +728,8 @@ impl Socks {
         Reads {
             // Only these are this round's; the ones queued during the round go behind them.
             queued: self.reads.len(),
+            ordinary: self.reads.len() - self.promoted,
+            bulk_left: 2 * self.pool.sizes().read_bufs,
             allowed: self.reads_cut,
             made: 0,
             waiting_done: false,
@@ -708,6 +744,11 @@ impl Socks {
     /// completions between the reads ([`begin_reads`](Socks::begin_reads)), so the handler may have changed any
     /// socket since the last call: one closed or with its receive taken back is passed over.
     pub(crate) fn read_next(&mut self, reads: &mut Reads) -> bool {
+        if reads.bulk_left == 0 {
+            // Both limits can be reached by the same read. Keep the next round's allowance in that case.
+            reads.cut = self.reads_full(reads) && (reads.queued > 0 || self.waiting.len > 0);
+            return false;
+        }
         loop {
             if !reads.waiting_done {
                 if self.pool.free() <= RESERVED_BUFS {
@@ -736,10 +777,10 @@ impl Socks {
                     &mut self.finished,
                     self.windows.get(sock.key()),
                 );
-                reads.made += self.finished.len() - before;
-                reads.full = entry.full;
-                entry.queue_read(sock, &mut self.reads);
-                reads.read = true;
+                reads.record(self.finished.len() - before, entry.full);
+                if entry.queue_read() {
+                    self.reads.push_back(sock);
+                }
                 return true;
             }
             if reads.queued == 0 {
@@ -775,10 +816,10 @@ impl Socks {
                 &mut self.finished,
                 self.windows.get(sock.key()),
             );
-            reads.made += self.finished.len() - before;
-            reads.full = entry.full;
-            entry.queue_read(sock, &mut self.reads);
-            reads.read = true;
+            reads.record(self.finished.len() - before, entry.full);
+            if entry.queue_read() {
+                self.reads.push_back(sock);
+            }
             return true;
         }
     }
@@ -795,6 +836,11 @@ impl Socks {
 
     /// Ends the round's reading.
     pub(crate) fn end_reads(&mut self, reads: Reads) {
+        // Only the front of the original queue was consumed. If even one ordinary socket was taken,
+        // the whole promoted prefix is gone. A cut in the prefix carries its remainder into the next round.
+        self.promoted = reads.queued.saturating_sub(reads.ordinary);
+        self.prefer_short =
+            reads.bulk_left == 0 && reads.queued < reads.ordinary && !self.reads.is_empty();
         // A round with the allowance that read nothing because no buffer was free keeps it: otherwise rounds that
         // alternate between too many waiting completions and no free buffer would never read.
         let starved = !reads.read && (self.waiting.len > 0 || !self.reads.is_empty());
@@ -1334,6 +1380,106 @@ mod tests {
             }
             assert_eq!(pool.free(), sizes.count);
         }
+    }
+
+    // The first two large reads must yield to new events. If those events turn out to be large reads too,
+    // another wave of events must not displace the connection that was waiting all along.
+    #[test]
+    fn new_reads_can_pass_bulk_but_cannot_keep_it_waiting() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sizes = Sizes::new(16 << 10, 32 << 10, 1 << 20).unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let pool = Rc::new(Pool::new(sizes).unwrap());
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            Rc::clone(&pool),
+            crate::ReadPolicy::Adaptive,
+        );
+        let mut peers = Vec::new();
+        let mut arm = |socks: &mut Socks, token, bytes, ready| {
+            let (peer, stream) = socket_with(&listener, bytes);
+            peers.push(peer);
+            let sock = socks.insert(stream, ready, true, None).unwrap();
+            if bytes > sizes.buffer {
+                let window = socks.windows.get(sock.key()).unwrap();
+                // A full single buffer raises the next target without starting the adaptive idle clock.
+                window.record(&Ok(sizes.buffer), sizes.buffer, false);
+            }
+            socks.recv(sock, token, Arm::Continuing);
+            if !ready {
+                socks.table.get_mut(sock.key()).unwrap().readable = true;
+                socks.queue_read(sock);
+            }
+        };
+        let round = |socks: &mut Socks| {
+            socks.read_round();
+            let mut tokens = Vec::new();
+            while let Some(done) = socks.pop() {
+                let Completion::Recv(Ok(Some(buf)), true) = done.completion else {
+                    panic!("expected a received buffer");
+                };
+                tokens.push(done.token);
+                pool.give(buf.bid);
+            }
+            tokens
+        };
+        for token in 1..=3 {
+            arm(&mut socks, token, sizes.buffer + 1, true);
+        }
+        assert_eq!(round(&mut socks), [1, 1, 2, 2]);
+        for token in 4..=7 {
+            arm(&mut socks, token, sizes.buffer + 1, false);
+        }
+        let mut first = round(&mut socks);
+        arm(&mut socks, 8, 1, false);
+        first.extend(round(&mut socks));
+        first.sort_unstable();
+        assert_eq!(first, [4, 4, 5, 5, 6, 6, 7, 7]);
+        arm(&mut socks, 9, 1, false);
+        let next = round(&mut socks);
+        assert_eq!(next, [3, 3, 8, 9]);
+    }
+
+    // Short multi-buffer reads can reach both limits without an intervening delivery. Even if the handler
+    // immediately fills the completion queue again, the next round must read the socket left behind.
+    #[test]
+    fn the_bulk_limit_does_not_lose_the_next_rounds_read_allowance() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sizes = Sizes::new(16 << 10, 32 << 10, 1 << 20).unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let pool = Rc::new(Pool::new(sizes).unwrap());
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            Rc::clone(&pool),
+            Default::default(),
+        );
+        let mut peers = Vec::new();
+        for (token, bytes) in [(1, sizes.buffer + 1), (2, sizes.buffer + 1), (3, 1)] {
+            let (peer, stream) = socket_with(&listener, bytes);
+            peers.push(peer);
+            let sock = socks.insert(stream, true, true, None).unwrap();
+            socks.table.get_mut(sock.key()).unwrap().full = true;
+            socks.recv(sock, token, Arm::Continuing);
+        }
+        for _ in 0..COMPLETION_BATCH - 4 {
+            socks.push(0, Completion::Done(Ok(())));
+        }
+        socks.read_round();
+        assert_eq!(socks.finished.len(), COMPLETION_BATCH);
+        for _ in 0..COMPLETION_BATCH {
+            if let Completion::Recv(Ok(Some(buf)), _) = socks.pop().unwrap().completion {
+                pool.give(buf.bid);
+            }
+            socks.push(0, Completion::Done(Ok(())));
+        }
+        socks.read_round();
+        let done = socks.finished.pop_back().unwrap();
+        assert_eq!(done.token, 3);
+        let Completion::Recv(Ok(Some(buf)), true) = done.completion else {
+            panic!("expected the last socket's byte");
+        };
+        assert_eq!(buf.len(), 1);
+        pool.give(buf.bid);
     }
 
     /// Catches a round that hits the completion limit and moves the sockets it has not read (copies them to the

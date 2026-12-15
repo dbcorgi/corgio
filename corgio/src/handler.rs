@@ -80,10 +80,10 @@ pub trait Handler {
     /// calls, from 0, or the number [`Handle::listen`](crate::Handle::listen) returned). `TCP_NODELAY` is on.
     /// Closing it is the handler's job ([`Context::close`]). Get the peer address with [`Context::peer_addr`].
     ///
-    /// A receive armed here first reads when the connection's first read event comes: in the next round of the
-    /// loop if the peer's bytes are already there, and the thread does not sleep before that round. No read is
-    /// tried before that event, so a protocol where the server speaks first pays no empty read per connection.
-    /// On Windows the receive can read in the same round.
+    /// A receive armed here joins the read queue on the connection's first read event. If the peer's bytes
+    /// are already there, the thread gets that event in the next round without sleeping. No read is tried
+    /// before that event, so a protocol where the server speaks first pays no empty read per connection.
+    /// On Windows the receive can join the queue in this round.
     fn accepted(&mut self, cx: &mut Context<'_, Self::Message>, listener: usize, sock: Sock);
 
     /// Picks the thread that takes a connection accepted on listening socket number `listener`, whose peer
@@ -211,10 +211,12 @@ pub trait Handler {
 ///
 /// # Receiving
 ///
-/// 1. **How reading works.** Each socket with a receive armed is read once per round of the loop.
+/// 1. **How reading works.** Each socket with a receive armed is read at most once per round of the loop.
 ///    [`ReadPolicy`](crate::ReadPolicy) chooses the buffer count for continuous receives up to
-///    [`Builder::read_size`](crate::Builder::read_size). Sockets not read this round are read first in the
-///    next round. The handler gets one completion per received buffer.
+///    [`Builder::read_size`](crate::Builder::read_size). The handler gets one completion per received buffer.
+///    After two full reads' worth of buffers from multi-buffer reads, the thread checks for events again.
+///    Newly readable sockets whose last read was short can then go ahead of queued sockets. They cannot
+///    overtake receives waiting for buffers, or keep overtaking the same queued socket without progress.
 ///
 ///    The handler gets at most 256 completions per round; the rest are delivered first in the following
 ///    rounds. Reading stops for a round while 256 completions wait to be delivered, and the round after that
@@ -297,7 +299,7 @@ impl<M> Context<'_, M> {
     /// Arms a continuous receive whose reads can fill several buffers at once, the receiving counterpart of
     /// [`send_vectored`](Context::send_vectored). Each receive delivers `Recv(Ok(Some(buf)), true)`, and it ends
     /// when a completion with `more` false arrives (`Recv(Ok(None), false)` for EOF, an error, a cancel). The
-    /// runtime reads a socket once per round of the loop, with one completion per received buffer. By default
+    /// runtime reads a socket at most once per round, with one completion per received buffer. By default
     /// only a full read enables a multi-buffer read next time. See
     /// [`Builder::read_policy`](crate::Builder::read_policy).
     ///

@@ -6,7 +6,7 @@
 //! listening), fire due timers, mark sockets from the events to move pending requests forward, accept on the
 //! listening sockets while there is room for their completions, take messages up to the limit, turn file results
 //! into completions while there is room for them (and a few after a round that turned none), read the receives
-//! waiting for buffers while buffers are free and then each socket with a receive armed once, delivering the
+//! waiting for buffers first and then each socket with a receive armed at most once, delivering the
 //! completions that wait after each read that filled its buffers and at the end, up to the limit, and then call
 //! `after_completions` if anything was delivered to the handler in that round.
 //!
