@@ -52,19 +52,24 @@ pub(crate) trait Engine {
     fn disarm_recv(&mut self, sock: Sock) -> io::Result<()>;
 
     /// Sends the used range of `buf`. The result arrives as `Sent`, and until then the buffer is sending. For a
-    /// dead number it is `Sent(Err(NotFound))` and the buffer does not become sending. Panics if a send is already
+    /// dead number it is `Sent(Err(NotFound), None)` and the buffer does not become sending. Panics if a send is already
     /// pending on the socket.
     fn send(&mut self, sock: Sock, buf: &Buf, token: u64);
 
     /// Sends the used ranges of `bufs`, in order, as one send: `send` with several buffers. The result arrives as
     /// one `Sent` with the bytes written counted across the buffers in order, and until then every buffer is
-    /// sending. Empty buffers are skipped. For a dead number it is `Sent(Err(NotFound))` and no buffer becomes
-    /// sending. Panics if `bufs` is empty or holds more than `MAX_SEND_BUFS` buffers, or if a send is already
-    /// pending on the socket.
-    fn send_vectored(&mut self, sock: Sock, bufs: &[Buf], token: u64);
+    /// sending. The optional vector follows them from its offset and comes back with the result, even on error.
+    /// The vector counts as one of the `1..=MAX_SEND_BUFS` buffers.
+    fn send_vectored(
+        &mut self,
+        sock: Sock,
+        bufs: &[Buf],
+        owned: Option<(Vec<u8>, usize)>,
+        token: u64,
+    );
 
     /// Sends `bytes`, which need no buffer: `send` of a static slice. The result arrives as `Sent`. For a dead
-    /// number it is `Sent(Err(NotFound))`. Panics if a send is already pending on the socket, or if `bytes` is
+    /// number it is `Sent(Err(NotFound), None)`. Panics if a send is already pending on the socket, or if `bytes` is
     /// longer than `u32::MAX`.
     fn send_static(&mut self, sock: Sock, bytes: &'static [u8], token: u64);
 

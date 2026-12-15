@@ -1012,7 +1012,7 @@ impl TlsStream {
             }
             Some(tail) => {
                 let bufs = [out, tail];
-                cx.send_vectored(self.sock, &bufs, self.token);
+                cx.send_vectored(self.sock, &bufs, None, self.token);
                 let [out, tail] = bufs;
                 self.out = Some(out);
                 self.tail = Some(tail);
@@ -1244,7 +1244,7 @@ mod tests {
                     Ok(progress) => self.apply(cx, progress),
                     Err(e) => self.end = Some(Err(e)),
                 },
-                Completion::Sent(result) => {
+                Completion::Sent(result, None) => {
                     let progress = tls.on_sent(cx, result);
                     self.acked |= self.acking;
                     self.apply(cx, progress);
@@ -1516,7 +1516,7 @@ mod tests {
             let tls = self.tls.as_mut().unwrap();
             let progress = match completion {
                 Completion::Recv(result, more) => tls.on_recv(cx, result, more).unwrap(),
-                Completion::Sent(result) => {
+                Completion::Sent(result, None) => {
                     let tail = matches!(result, Ok(n) if n < TAIL) && self.writes < WRITES;
                     self.tails += usize::from(tail);
                     tls.on_sent(cx, result)

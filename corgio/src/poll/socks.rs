@@ -91,29 +91,30 @@ struct Recv {
     arm: Arm,
 }
 
-/// One part of a send and the range of it left to send. The range is the `Buf` range (or the whole static
-/// slice) at the time of the request, and `start` advances with each write.
-pub(crate) struct Part {
-    bytes: Bytes,
-    start: u32,
-    end: u32,
-}
-
-/// Where the bytes of a part are: in a buffer of the pool, which is sending until the send's completion is
-/// delivered, or in a static slice ([`Engine::send_static`]).
-#[derive(Clone, Copy)]
-enum Bytes {
-    Buf(u16),
+/// A send keeps its own cursor. The handler's vector, if present, is always the last part and stays intact.
+pub(crate) enum Part {
+    Buf { bid: u16, start: u32, end: u32 },
     Static(&'static [u8]),
+    Owned { bytes: Vec<u8>, start: u32 },
 }
 
 impl Part {
+    fn len(&self) -> usize {
+        match self {
+            Self::Buf { start, end, .. } => (end - start) as usize,
+            Self::Static(bytes) => bytes.len(),
+            Self::Owned { bytes, start } => bytes.len() - *start as usize,
+        }
+    }
+
     // The bytes of the part left to send. A buffer is borrowed only while the returned value lives.
-    fn left<'a>(&self, pool: &'a Pool) -> Left<'a> {
-        let (start, end) = (self.start as usize, self.end as usize);
-        match self.bytes {
-            Bytes::Buf(bid) => Left::Buf(Ref::map(pool.whole(bid), |whole| &whole[start..end])),
-            Bytes::Static(bytes) => Left::Static(&bytes[start..end]),
+    fn left<'a>(&'a self, pool: &'a Pool) -> Left<'a> {
+        match self {
+            Self::Buf { bid, start, end } => Left::Buf(Ref::map(pool.whole(*bid), |whole| {
+                &whole[*start as usize..*end as usize]
+            })),
+            Self::Static(bytes) => Left::Slice(bytes),
+            Self::Owned { bytes, start } => Left::Slice(&bytes[*start as usize..]),
         }
     }
 }
@@ -121,7 +122,7 @@ impl Part {
 /// The bytes of a part left to send, borrowed for one write.
 enum Left<'a> {
     Buf(Ref<'a, [u8]>),
-    Static(&'static [u8]),
+    Slice(&'a [u8]),
 }
 
 impl std::ops::Deref for Left<'_> {
@@ -130,7 +131,7 @@ impl std::ops::Deref for Left<'_> {
     fn deref(&self) -> &[u8] {
         match self {
             Left::Buf(bytes) => bytes,
-            Left::Static(bytes) => bytes,
+            Left::Slice(bytes) => bytes,
         }
     }
 }
@@ -158,13 +159,32 @@ impl Sending {
     fn advance(&mut self, mut n: usize) {
         self.written += n;
         while let Some(part) = self.parts.get_mut(self.at) {
-            let len = (part.end - part.start) as usize;
+            let len = part.len();
             if n < len {
-                part.start += n as u32;
+                match part {
+                    Part::Buf { start, .. } | Part::Owned { start, .. } => *start += n as u32,
+                    Part::Static(bytes) => *bytes = &bytes[n..],
+                }
                 return;
             }
             n -= len;
             self.at += 1;
+        }
+    }
+
+    // Move the vector into the result before the socket can close. The pool buffers stay marked until pop.
+    fn finish(&mut self, sock: Sock, result: io::Result<usize>) -> Finished {
+        self.finished = true;
+        let mut parts = std::mem::take(&mut self.parts);
+        let owned = match parts.last_mut() {
+            Some(Part::Owned { bytes, .. }) => Some(std::mem::take(bytes)),
+            _ => None,
+        };
+        Finished {
+            token: self.token,
+            completion: Completion::Sent(result, owned),
+            sent: Some((sock, parts)),
+            file: None,
         }
     }
 }
@@ -420,8 +440,8 @@ impl Socks {
         let mut finished = self.finished.pop_front()?;
         if let Some((sock, mut parts)) = finished.sent.take() {
             for part in &parts {
-                if let Bytes::Buf(bid) = part.bytes {
-                    self.pool.end_send(bid);
+                if let Part::Buf { bid, .. } = part {
+                    self.pool.end_send(*bid);
                 }
             }
             if let Some(entry) = self.table.get_mut(sock.key()) {
@@ -598,7 +618,7 @@ impl Socks {
                         std::array::from_fn(|_| IoSlice::new(&[]));
                     let mut count = 0;
                     let mut room = room;
-                    let parts = left.iter().filter(|part| part.start < part.end);
+                    let parts = left.iter().filter(|part| part.len() != 0);
                     for ((held, slice), part) in storage.iter_mut().zip(&mut slices).zip(parts) {
                         if room == 0 {
                             break;
@@ -631,28 +651,28 @@ impl Socks {
             Some(Err(error)) if written > 0 && !is_no_buffers(&error) => Ok(written),
             Some(Err(error)) => Err(error),
         };
-        send.finished = true;
-        self.finished.push_back(Finished {
-            token: send.token,
-            completion: Completion::Sent(result),
-            sent: Some((sock, std::mem::take(&mut send.parts))),
-            file: None,
-        });
+        self.finished.push_back(send.finish(sock, result));
     }
 
     // Starts a send of `bufs`, in order: each buffer becomes sending and becomes a part of the socket's send. A
     // send of a buffer whose empty space the handler still borrows (`Buffers::spare`) does not start, since the
     // bytes written through that borrow before the write would go out instead of those given: it ends with
     // `ResourceBusy`, and no buffer becomes sending.
-    fn start_send(&mut self, sock: Sock, bufs: &[Buf], token: u64) {
-        self.start_parts(sock, token, |parts, pool| {
+    fn start_send(
+        &mut self,
+        sock: Sock,
+        bufs: &[Buf],
+        owned: Option<(Vec<u8>, usize)>,
+        token: u64,
+    ) {
+        self.start_parts(sock, token, owned, |parts, pool| {
             if bufs.iter().any(|buf| pool.borrowed_mut(buf.bid)) {
                 return Err(buffer_borrowed());
             }
             for buf in bufs {
                 pool.start_send(buf.bid, buf.end);
-                parts.push(Part {
-                    bytes: Bytes::Buf(buf.bid),
+                parts.push(Part::Buf {
+                    bid: buf.bid,
                     start: buf.start,
                     end: buf.end,
                 });
@@ -667,15 +687,25 @@ impl Socks {
         &mut self,
         sock: Sock,
         token: u64,
+        owned: Option<(Vec<u8>, usize)>,
         add: impl FnOnce(&mut Vec<Part>, &Pool) -> io::Result<()>,
     ) {
         let Some(entry) = self.table.get_mut(sock.key()) else {
-            return self.push(token, Completion::Sent(Err(not_found())));
+            return self.push(
+                token,
+                Completion::Sent(Err(not_found()), owned.map(|v| v.0)),
+            );
         };
         let send = &mut entry.send;
         assert!(!send.pending, "a send is already pending on this socket");
         if let Err(error) = add(&mut send.parts, &self.pool) {
-            return push(&mut self.finished, token, Completion::Sent(Err(error)));
+            return self.push(token, Completion::Sent(Err(error), owned.map(|v| v.0)));
+        }
+        if let Some((bytes, offset)) = owned {
+            send.parts.push(Part::Owned {
+                bytes,
+                start: offset as u32,
+            });
         }
         send.token = token;
         send.at = 0;
@@ -1076,27 +1106,39 @@ impl Engine for Socks {
     }
 
     fn send(&mut self, sock: Sock, buf: &Buf, token: u64) {
-        self.start_send(sock, std::slice::from_ref(buf), token);
+        self.start_send(sock, std::slice::from_ref(buf), None, token);
     }
 
-    fn send_vectored(&mut self, sock: Sock, bufs: &[Buf], token: u64) {
-        assert!(!bufs.is_empty(), "send_vectored needs at least one buffer");
+    fn send_vectored(
+        &mut self,
+        sock: Sock,
+        bufs: &[Buf],
+        owned: Option<(Vec<u8>, usize)>,
+        token: u64,
+    ) {
+        let count = bufs.len() + usize::from(owned.is_some());
+        assert!(count > 0, "send_vectored needs at least one buffer");
         assert!(
-            bufs.len() <= MAX_SEND_BUFS,
-            "send_vectored takes at most {MAX_SEND_BUFS} buffers, got {}",
-            bufs.len()
+            count <= MAX_SEND_BUFS,
+            "send_vectored takes at most {MAX_SEND_BUFS} buffers, got {count}"
         );
-        self.start_send(sock, bufs, token);
+        if let Some((bytes, offset)) = &owned {
+            assert!(*offset <= bytes.len(), "send_vectored offset past the end");
+            assert!(
+                bytes.len() <= u32::MAX as usize,
+                "send_vectored vector too long"
+            );
+        }
+        self.start_send(sock, bufs, owned, token);
     }
 
     fn send_static(&mut self, sock: Sock, bytes: &'static [u8], token: u64) {
-        let end = u32::try_from(bytes.len()).expect("send_static takes at most u32::MAX bytes");
-        self.start_parts(sock, token, |parts, _pool| {
-            parts.push(Part {
-                bytes: Bytes::Static(bytes),
-                start: 0,
-                end,
-            });
+        assert!(
+            bytes.len() <= u32::MAX as usize,
+            "send_static takes at most u32::MAX bytes"
+        );
+        self.start_parts(sock, token, None, |parts, _pool| {
+            parts.push(Part::Static(bytes));
             Ok(())
         });
     }
@@ -1126,12 +1168,7 @@ impl Engine for Socks {
         // For a send whose result is already queued, that completion is the last completion.
         let send = &mut entry.send;
         if send.pending && !send.finished {
-            self.finished.push_back(Finished {
-                token: send.token,
-                completion: Completion::Sent(Err(canceled())),
-                sent: Some((sock, std::mem::take(&mut send.parts))),
-                file: None,
-            });
+            self.finished.push_back(send.finish(sock, Err(canceled())));
         }
         if let Some(connect) = entry.connect.take() {
             self.push(connect, Completion::Done(Err(canceled())));
@@ -1185,7 +1222,7 @@ impl Engine for Socks {
 
 #[cfg(test)]
 mod tests {
-    use super::{Bytes, Link, Part, Sending, Socks, WaitList, Waiter};
+    use super::{Link, Part, Sending, Socks, WaitList, Waiter};
     use crate::buf::{Buf, Sizes, RESERVED_BUFS};
     use crate::engine::{Arm, BufferStore, Engine};
     use crate::handler::Completion;
@@ -1269,8 +1306,8 @@ mod tests {
         let mut send = Sending {
             parts: lens
                 .iter()
-                .map(|&end| Part {
-                    bytes: Bytes::Buf(0),
+                .map(|&end| Part::Buf {
+                    bid: 0,
                     start: 0,
                     end,
                 })
@@ -1285,7 +1322,13 @@ mod tests {
     fn state(send: &Sending) -> (usize, Vec<u32>, usize) {
         (
             send.at,
-            send.parts.iter().map(|part| part.start).collect(),
+            send.parts
+                .iter()
+                .map(|part| match part {
+                    Part::Buf { start, .. } => *start,
+                    _ => unreachable!(),
+                })
+                .collect(),
             send.written,
         )
     }
@@ -1573,8 +1616,69 @@ mod tests {
         drop(peer);
     }
 
+    #[test]
+    fn close_returns_a_blocked_vector_once_and_an_empty_suffix_does_not_wait() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            Rc::new(Pool::new(Sizes::default()).unwrap()),
+            Default::default(),
+        );
+        let (_peer, stream) = socket_with(&listener, 1);
+        let sock = socks.insert(stream, true, false, None).unwrap();
+        let bytes = b"before".to_vec();
+        let original = bytes.as_ptr();
+        socks.send_vectored(sock, &[], Some((bytes, 6)), 1);
+        let first = socks.pop().unwrap();
+        assert_eq!(first.token, 1);
+        let Completion::Sent(Ok(0), Some(bytes)) = first.completion else {
+            panic!("an empty suffix must finish immediately");
+        };
+        socks.send_vectored(sock, &[], Some((bytes, 1)), 2);
+        assert!(socks.pop().is_none());
+        socks.close(sock, 3);
+        let canceled = socks.pop().unwrap();
+        assert_eq!(canceled.token, 2);
+        let Completion::Sent(Err(error), Some(bytes)) = canceled.completion else {
+            panic!("expected a canceled send");
+        };
+        assert_eq!(error.raw_os_error(), crate::sock::canceled().raw_os_error());
+        assert_eq!(bytes.as_ptr(), original);
+        assert_eq!(bytes, b"before");
+        assert_eq!(socks.pop().unwrap().token, 3);
+        assert!(socks.pop().is_none());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn a_partial_vector_write_followed_by_no_buffers_returns_the_full_vector() {
+        use std::io::Read;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            Rc::new(Pool::new(Sizes::default()).unwrap()),
+            Default::default(),
+        );
+        let (mut peer, stream) = socket_with(&listener, 1);
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let sock = socks.insert(stream, true, true, None).unwrap();
+        crate::poll::run::WRITE_FAULTS.with(|faults| faults.borrow_mut().extend([Some(3), None]));
+        socks.send_vectored(sock, &[], Some((b"--abcdef".to_vec(), 2)), 1);
+        let Completion::Sent(Err(error), Some(bytes)) = socks.pop().unwrap().completion else {
+            panic!("expected a send error");
+        };
+        assert!(crate::sock::is_no_buffers(&error));
+        assert_eq!(bytes, b"--abcdef");
+        let mut got = [0; 3];
+        peer.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"abc");
+    }
+
     /// Catches an empty send that waits for a write event when the socket is not writable after an earlier write
-    /// blocked, instead of ending at once with `Sent(Ok(0))`. Without that, the socket's next send and its
+    /// blocked, instead of ending at once with `Sent(Ok(0), None)`. Without that, the socket's next send and its
     /// `shutdown_write` wait for the peer to read. Both an empty `Buf` and an empty static slice must end at once.
     #[test]
     fn an_empty_send_ends_at_once_when_the_socket_is_not_writable() {
@@ -1600,7 +1704,7 @@ mod tests {
             Some(finished) => {
                 assert_eq!(finished.token, 1);
                 assert!(
-                    matches!(&finished.completion, Completion::Sent(Ok(0))),
+                    matches!(&finished.completion, Completion::Sent(Ok(0), None)),
                     "an empty static send did not end at once"
                 );
             }
@@ -1615,7 +1719,7 @@ mod tests {
             Some(finished) => {
                 assert_eq!(finished.token, 2);
                 assert!(
-                    matches!(&finished.completion, Completion::Sent(Ok(0))),
+                    matches!(&finished.completion, Completion::Sent(Ok(0), None)),
                     "an empty buffer send did not end at once"
                 );
             }

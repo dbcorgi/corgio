@@ -173,7 +173,7 @@ impl Handler for Echo {
                 cx.send(self.socks[at], &buf, token + SEND);
                 self.sending[at] = Some(buf);
             }
-            Completion::Sent(result) => {
+            Completion::Sent(result, None) => {
                 let at = (token - SEND) as usize;
                 let buf = self.sending[at].take().unwrap();
                 assert_eq!(result.unwrap(), buf.len());

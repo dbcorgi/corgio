@@ -66,7 +66,7 @@ impl Handler for Greeter {
             return;
         }
         let (sock, buf) = self.sending[token as usize].take().unwrap();
-        let Completion::Sent(result) = completion else {
+        let Completion::Sent(result, None) = completion else {
             panic!("expected Sent, got {completion:?}");
         };
         assert_eq!(result.unwrap(), 2);

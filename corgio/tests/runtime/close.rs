@@ -149,7 +149,7 @@ fn send_vectored_on_a_dead_sock_ends_with_not_found() {
 
     server.post(0, move |_t, cx| {
         let bufs = [cx.alloc().unwrap(), cx.alloc().unwrap()];
-        cx.send_vectored(sock, &bufs, 2);
+        cx.send_vectored(sock, &bufs, None, 2);
         // A send on a dead number does not mark the buffers as sending. They can be released right away.
         for buf in bufs {
             cx.release(buf);
@@ -206,7 +206,7 @@ impl Handler for CloseOnAccept {
                 });
                 Seen::Recv(token, result, more)
             }
-            Completion::Sent(result) => Seen::Sent(token, result),
+            Completion::Sent(result, None) => Seen::Sent(token, result),
             Completion::Done(result) => Seen::Done(token, result),
             other => panic!("unexpected completion: {other:?}"),
         };

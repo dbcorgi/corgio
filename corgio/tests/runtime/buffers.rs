@@ -81,7 +81,7 @@ fn hold_bytes(t: &mut Tester, cx: &mut Context<'_, Job>, bytes: &[&[u8]]) {
     }
 }
 
-// After `Sent(Ok(n))` for a send of `bufs`: returns the buffers sent whole and leaves what is left to send in
+// After `Sent(Ok(n), None)` for a send of `bufs`: returns buffers sent whole and leaves what is left to send in
 // `bufs` (the tail of the buffer the count ends in, then the buffers after it).
 fn consume(cx: &mut Context<'_, Job>, bufs: &mut Vec<Buf>, mut n: usize) {
     let mut whole = 0;
@@ -104,7 +104,7 @@ fn send_vectored_writes_its_buffers_as_one_stream_in_order() {
     let (mut client, sock) = server.accept();
     server.post(0, move |t, cx| {
         hold_bytes(t, cx, &[b"hello", b"", b", vectored world"]);
-        cx.send_vectored(sock, &t.held, 1);
+        cx.send_vectored(sock, &t.held, None, 1);
     });
     assert!(matches!(server.next(), Seen::Sent(1, Ok(21))));
     let mut got = [0; 21];
@@ -154,7 +154,7 @@ fn send_vectored_reports_a_partial_write_and_the_rest_follows_from_the_count() {
             buf.fill(len);
             t.held.push(buf);
         }
-        cx.send_vectored(sock, &t.held, 1);
+        cx.send_vectored(sock, &t.held, None, 1);
         expected
     });
     let total = expected.len();
@@ -174,7 +174,7 @@ fn send_vectored_reports_a_partial_write_and_the_rest_follows_from_the_count() {
         let left = server.call(0, move |t, cx| {
             consume(cx, &mut t.held, n);
             if !t.held.is_empty() {
-                cx.send_vectored(sock, &t.held, 1);
+                cx.send_vectored(sock, &t.held, None, 1);
             }
             !t.held.is_empty()
         });
@@ -192,10 +192,140 @@ fn send_vectored_reports_a_partial_write_and_the_rest_follows_from_the_count() {
 }
 
 #[test]
+fn vectored_send_returns_the_same_vector_across_short_writes() {
+    let server = Server::with(
+        corgio::Builder::new()
+            .threads(1)
+            .buffer_size(16 << 10)
+            .read_size(32 << 10)
+            .listen("127.0.0.1:0".parse().unwrap()),
+    );
+    let (mut client, sock) = server.accept();
+    let mut bytes: Vec<u8> = (0..100_000).map(|i| (i % 251) as u8).collect();
+    let original = bytes.as_ptr();
+    let mut offset = 11;
+    let expected = [b"header:".as_slice(), &bytes[offset..]].concat();
+    server.call(0, |t, cx| hold_bytes(t, cx, &[b"head", b"", b"er:"]));
+    let mut got = Vec::new();
+    while got.len() < expected.len() {
+        server.post(0, move |t, cx| {
+            cx.send_vectored(sock, &t.held, Some((bytes, offset)), 42);
+        });
+        let Seen::Returned(42, Ok(n), returned) = server.next() else {
+            panic!("expected the vector back with a write count");
+        };
+        assert!((1..=32 << 10).contains(&n));
+        assert_eq!(returned.as_ptr(), original);
+        assert_eq!(returned.len(), 100_000);
+        assert!(returned
+            .iter()
+            .enumerate()
+            .all(|(i, &b)| b == (i % 251) as u8));
+        bytes = returned;
+        let pool_bytes = 7usize.saturating_sub(got.len());
+        offset += n.saturating_sub(pool_bytes);
+        server.call(0, move |t, cx| consume(cx, &mut t.held, n.min(pool_bytes)));
+        let start = got.len();
+        got.resize(start + n, 0);
+        client.read_exact(&mut got[start..]).unwrap();
+    }
+    assert_eq!(got, expected);
+    assert_eq!(offset, bytes.len());
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+#[test]
+fn a_vector_needs_no_pool_buffer_and_survives_close_before_delivery() {
+    let server = Server::start(1);
+    let (mut client, sock) = server.accept();
+    server.post(0, move |t, cx| {
+        hold_all(t, cx);
+        assert_eq!(cx.free_buffers(), 0);
+        cx.send_vectored(sock, &[], Some((b"skipdata".to_vec(), 4)), 1);
+        cx.close(sock, 2);
+    });
+    let Seen::Returned(1, Ok(4), bytes) = server.next() else {
+        panic!("expected the queued send, not a cancellation");
+    };
+    assert_eq!(bytes, b"skipdata");
+    expect_done(server.next(), 2).unwrap();
+    let mut got = [0; 4];
+    client.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"data");
+    server.post(0, move |_, cx| {
+        cx.send_vectored(sock, &[], Some((bytes, 0)), 3)
+    });
+    let Seen::Returned(3, Err(error), bytes) = server.next() else {
+        panic!("expected a failed send on a dead socket");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert_eq!(bytes, b"skipdata");
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+#[test]
+fn a_borrowed_prefix_rejects_the_whole_send_and_returns_the_vector() {
+    let server = Server::start(1);
+    let (mut client, sock) = server.accept();
+    server.post(0, move |_, cx| {
+        let buffers = cx.buffers();
+        let mut buf = buffers.alloc().unwrap();
+        let mut out = buffers.spare(&mut buf);
+        out[0] = b'x';
+        buf.fill(1);
+        cx.send_vectored(
+            sock,
+            std::slice::from_ref(&buf),
+            Some((b"tail".to_vec(), 0)),
+            1,
+        );
+        drop(out);
+        cx.release(buf);
+        cx.send_static(sock, b"ok", 2);
+    });
+    let Seen::Returned(1, Err(error), bytes) = server.next() else {
+        panic!("expected a rejected send");
+    };
+    assert_eq!(error.kind(), io::ErrorKind::ResourceBusy);
+    assert_eq!(bytes, b"tail");
+    assert!(matches!(server.next(), Seen::Sent(2, Ok(2))));
+    let mut got = [0; 2];
+    client.read_exact(&mut got).unwrap();
+    assert_eq!(&got, b"ok");
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
+#[test]
+fn an_offset_past_the_vector_panics() {
+    let server = Server::start(1);
+    let (_client, sock) = server.accept();
+    server.post(0, move |_, cx| {
+        cx.send_vectored(sock, &[], Some((vec![1], 2)), 1)
+    });
+    assert!(join_panic(server).contains("offset past the end"));
+}
+
+#[test]
+fn the_vector_counts_toward_the_part_limit() {
+    let server = Server::start(1);
+    let (_client, sock) = server.accept();
+    server.post(0, move |t, cx| {
+        for _ in 0..MAX_SEND_BUFS {
+            hold_bytes(t, cx, &[b"x"]);
+        }
+        cx.send_vectored(sock, &t.held, Some((vec![1], 0)), 1);
+    });
+    assert!(join_panic(server).contains("at most"));
+}
+
+#[test]
 fn send_vectored_with_no_buffers_panics() {
     let server = Server::start(1);
     let (_client, sock) = server.accept();
-    server.post(0, move |_t, cx| cx.send_vectored(sock, &[], 1));
+    server.post(0, move |_t, cx| cx.send_vectored(sock, &[], None, 1));
     let text = join_panic(server);
     assert!(text.contains("at least one buffer"), "{text}");
 }
@@ -208,7 +338,7 @@ fn send_vectored_with_more_than_max_send_bufs_panics() {
         for _ in 0..=MAX_SEND_BUFS {
             hold_bytes(t, cx, &[b"x"]);
         }
-        cx.send_vectored(sock, &t.held, 1);
+        cx.send_vectored(sock, &t.held, None, 1);
     });
     let text = join_panic(server);
     assert!(
@@ -223,7 +353,7 @@ fn a_send_while_a_send_vectored_is_pending_panics() {
     let (_client, sock) = server.accept();
     server.post(0, move |t, cx| {
         hold_bytes(t, cx, &[b"one", b"two"]);
-        cx.send_vectored(sock, &t.held, 1);
+        cx.send_vectored(sock, &t.held, None, 1);
         send_bytes(t, cx, sock, b"three", 2);
     });
     let text = join_panic(server);
@@ -236,7 +366,7 @@ fn releasing_a_buffer_of_a_send_vectored_before_sent_panics() {
     let (_client, sock) = server.accept();
     server.post(0, move |t, cx| {
         hold_bytes(t, cx, &[b"one", b"two"]);
-        cx.send_vectored(sock, &t.held, 1);
+        cx.send_vectored(sock, &t.held, None, 1);
         // The send may have finished on the spot, but `Sent` has not arrived yet. The second buffer is sending
         // too.
         let second = t.held.pop().unwrap();

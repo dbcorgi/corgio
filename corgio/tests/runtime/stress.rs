@@ -270,7 +270,7 @@ impl Handler for Stress {
                     panic!("a live connection's receive failed: {error}");
                 }
             }
-            (SEND, Completion::Sent(result)) => {
+            (SEND, Completion::Sent(result, None)) => {
                 let conn = self.conns.get_mut(&id).expect("Sent for a live connection");
                 let (buf, at) = conn.sending.take().expect("a pending send");
                 verify(cx, &buf, conn.seed, at, "sent buffer at Sent");

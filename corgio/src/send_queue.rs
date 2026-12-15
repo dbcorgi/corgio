@@ -84,7 +84,7 @@ impl SendQueue {
             if self.bufs.as_slices().0.len() < count {
                 self.bufs.make_contiguous();
             }
-            cx.send_vectored(sock, &self.bufs.as_slices().0[..count], token);
+            cx.send_vectored(sock, &self.bufs.as_slices().0[..count], None, token);
         }
         self.pending = count;
         true

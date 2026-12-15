@@ -150,7 +150,7 @@
 //!             // Keep passing on completions while closing, including any that come after the close's Done.
 //!             let progress = match completion {
 //!                 Completion::Recv(result, more) => conn.tls.on_recv(cx, result, more),
-//!                 Completion::Sent(result) => Ok(conn.tls.on_sent(cx, result)),
+//!                 Completion::Sent(result, None) => Ok(conn.tls.on_sent(cx, result)),
 //!                 Completion::Done(result) => conn.tls.on_done(cx, result).map(|()| Progress::default()),
 //!                 _ => return,
 //!             };

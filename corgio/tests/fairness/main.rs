@@ -108,7 +108,7 @@ impl Handler for Split {
                     self.seen.send(Seen::Ended(token, result)).unwrap();
                 }
             }
-            Completion::Sent(_) => unreachable!("nothing is sent"),
+            Completion::Sent(..) => unreachable!("nothing is sent"),
             Completion::Done(_) => unreachable!("nothing is closed or cancelled"),
             other => panic!("unexpected completion: {other:?}"),
         }

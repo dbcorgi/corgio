@@ -442,7 +442,7 @@ impl Conn {
                     self.failed.get_or_insert(e);
                 }
             },
-            Completion::Sent(result) => {
+            Completion::Sent(result, None) => {
                 let progress = tls.on_sent(cx, result);
                 self.write_out(cx);
                 self.apply(cx, progress);
