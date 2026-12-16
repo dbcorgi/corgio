@@ -648,6 +648,10 @@ Each thread has its own pool of runtime buffers. Three `Builder` settings shape 
   - macOS: `madvise(MADV_FREE_REUSABLE)`, or `MADV_DONTNEED` if that fails. What shrinks is the memory Activity Monitor shows (phys_footprint); the RSS in `ps` does not.
   - Windows: the buffers are dropped; whether that memory goes back to the OS was not measured.
   - A thread whose page is larger than its buffer (for example, 16 KiB buffers on a kernel with 64 KiB pages) does not return memory, and a thread on which returning fails (for example, in a process locked with `mlockall`) stops returning.
+- `cx.release(buf)` makes a buffer available for reuse immediately. To see what the pool keeps, read `cx.buffer_stats()`:
+  - `warm` counts buffers in use and those kept for reuse. A buffer counts as warm as soon as it is taken, even before the first write. This is not a measurement of resident memory.
+  - `keep` is the target number of warm buffers after the thread releases unused memory. It starts at `limit` until the first measurement window ends. It never makes the pool allocate buffers.
+  - `release` is `ReleaseStatus::Enabled`, `Unsupported` (page larger than buffer), or `Failed` (a release failed). Only `Enabled` uses the target. Buffers can be reused in all three states.
 - Each buffer filled by a read arrives in its own `Recv` completion, in order. The [read policy](#receiving) chooses how many buffers to offer for the next read.
 
 ## Timers

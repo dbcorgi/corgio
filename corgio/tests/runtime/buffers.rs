@@ -449,6 +449,27 @@ fn releasing_a_borrowed_buffer_panics() {
     assert!(text.contains("released while borrowed"), "{text}");
 }
 
+#[test]
+fn returned_buffers_stay_warm_and_reuse_does_not_count_them_twice() {
+    let server = Server::start(1);
+    server.call(0, |_t, cx| {
+        let initial = cx.buffer_stats();
+        assert_eq!(initial.warm, 0);
+        assert_eq!(initial.keep, initial.limit);
+        let buf = cx.alloc().unwrap();
+        let taken = cx.buffer_stats();
+        assert_eq!((taken.in_use, taken.warm), (1, 1));
+        cx.release(buf);
+        let returned = cx.buffer_stats();
+        assert_eq!((returned.in_use, returned.warm), (0, 1));
+        let again = cx.alloc().unwrap();
+        assert_eq!(cx.buffer_stats(), taken);
+        cx.release(again);
+    });
+    server.runtime.stop();
+    server.runtime.join().unwrap();
+}
+
 /// Defect caught: `in_use` misses buffers taken with `alloc`, buffers handed out by a receive, or buffers dropped
 /// without `release`.
 #[test]

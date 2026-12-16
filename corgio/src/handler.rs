@@ -230,7 +230,7 @@ pub trait Handler {
 ///    buffers are free, waiting receives read in the order they started waiting, at the round's reading step. A
 ///    waiting receive sees the peer's end or a reset only once a buffer comes back and it reads. A thread whose
 ///    receives all wait sleeps until buffers come back. [`buffer_stats`](Context::buffer_stats) gives the
-///    thread's `held`, `limit`, `deferred`, `waiting`, and `in_use`.
+///    thread's buffer use, receive waits and memory release status.
 ///
 ///    **Do not hold a received [`Buf`] while waiting for the rest of a message.** Copy large messages into
 ///    application memory and return the `Buf` right away. If you wait while holding buffers, the pool runs out
@@ -684,10 +684,8 @@ impl<M> Context<'_, M> {
         self.buffers.free()
     }
 
-    /// The buffer metrics of the whole thread: the number of buffers held for receiving (`held`), the thread's
-    /// buffer count (`limit`), the number of times a receive went into the wait queue for buffers (`deferred`),
-    /// the number of receives waiting now (`waiting`), and the number of buffers not free (`in_use`).
-    /// [`Context`], "Receiving", item 2.
+    /// A snapshot of this thread's buffer use, receive waits and memory release status. Reading the
+    /// counters does not reset them. See [`BufferStats`] and [`Context`], "Receiving", item 2.
     pub fn buffer_stats(&self) -> BufferStats {
         self.socks.buffer_stats()
     }

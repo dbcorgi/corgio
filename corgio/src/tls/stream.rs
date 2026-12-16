@@ -1,5 +1,6 @@
 //! The TLS stream on runtime buffers, [`TlsStream`], and the progress reported to the handler, [`Progress`].
 
+use crate::engine::BufferStore;
 use crate::sock::{is_no_buffers, no_buffers, Sock};
 #[cfg(feature = "rustls")]
 use crate::tls::engine::tls_error;
@@ -1050,8 +1051,7 @@ fn send_error(error: io::Error) -> io::Error {
 // whose peer does not read holds the buffers of its send, so once buffers get scarce a send takes one, as before
 // the second buffer existed.
 fn plenty<M>(cx: &Context<'_, M>) -> bool {
-    let stats = cx.buffer_stats();
-    stats.in_use * 2 < stats.limit
+    cx.free_buffers() > cx.buffers.pool.sizes().count / 2
 }
 
 #[cfg(all(test, feature = "rustls"))]
