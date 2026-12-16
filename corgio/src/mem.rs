@@ -185,6 +185,20 @@ mod tests {
     // count goes wrong).
     #[test]
     fn released_memory_leaves_the_footprint_and_reuse_brings_it_back() {
+        // phys_footprint includes every test in this process. Run the measurement alone.
+        const CHILD: &str = "CORGIO_FOOTPRINT_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .env(CHILD, "1")
+                .args([
+                    "--exact",
+                    "mem::tests::released_memory_leaves_the_footprint_and_reuse_brings_it_back",
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
         const MIB: u64 = 1 << 20;
         let sizes = Sizes::new(16 << 10, 64 << 10, 64 << 20).unwrap();
         let mem = BufMem::new(sizes).unwrap();

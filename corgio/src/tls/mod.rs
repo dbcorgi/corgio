@@ -26,8 +26,8 @@
 //! 2. **Read and write right when established.** On [`Progress::established_now`], call
 //!    [`read`](TlsStream::read) and any deferred [`write`](TlsStream::write) right there. Plaintext that came with
 //!    the last handshake message may already be in the session.
-//! 3. **Read until `WouldBlock`, then `resume`.** On [`Progress::readable`], call `read` until
-//!    [`WouldBlock`](std::io::ErrorKind::WouldBlock) (or the end or an error), then call
+//! 3. **Read until `WouldBlock`, then `resume`.** On [`Progress::readable`], read into a nonempty buffer.
+//!    Stop on EOF or an error. On [`WouldBlock`](std::io::ErrorKind::WouldBlock), call
 //!    [`resume`](TlsStream::resume). The next read waits until the session's plaintext is empty and the stream
 //!    holds no ciphertext. Keep passing on the rest of the current read's `Recv` completions even if the handler
 //!    stops reading plaintext for its own budget. In that case call [`request_turn`](crate::Context::request_turn),

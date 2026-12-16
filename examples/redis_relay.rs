@@ -719,7 +719,12 @@ impl Relay {
             match idle_timeout {
                 Some(idle) => {
                     conn.last_activity = Instant::now();
-                    cx.reset_timer(timer, conn.last_activity + idle);
+                    if let Some(deadline) = conn.last_activity.checked_add(idle) {
+                        cx.reset_timer(timer, deadline);
+                    } else {
+                        cx.cancel_timer(timer);
+                        conn.timer = None;
+                    }
                 }
                 None => {
                     cx.cancel_timer(timer);
@@ -935,7 +940,9 @@ impl Handler for Relay {
         // The idle timeout. If bytes passed after the timer was set, sets a new one with the deadline measured
         // again from the last activity.
         if let Some(idle) = idle_timeout {
-            let deadline = conn.last_activity + idle;
+            let Some(deadline) = conn.last_activity.checked_add(idle) else {
+                return;
+            };
             if deadline > Instant::now() {
                 conn.timer = Some(cx.set_timer(deadline, slot));
                 return;
