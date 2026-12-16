@@ -231,6 +231,15 @@ pub struct Pki {
 }
 
 impl Pki {
+    #[cfg(feature = "openssl")]
+    pub fn from_der(ca: Vec<u8>, leaf: Vec<u8>, key: Vec<u8>) -> Self {
+        Self {
+            ca: ca.into(),
+            leaf: leaf.into(),
+            key,
+        }
+    }
+
     pub fn new() -> Pki {
         // Each certificate authority must have a different name. With the same name, the verifier sees another
         // authority's certificate not as "unknown issuer" but as "bad signature".

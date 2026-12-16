@@ -254,7 +254,10 @@ impl Handler for Probe {
 }
 
 fn start() -> Runtime<Job> {
-    Builder::new()
+    let builder = Builder::new();
+    #[cfg(target_os = "linux")]
+    let builder = builder.buffer_size(crate::mem::page_size().max(crate::buf::DEFAULT_BUFFER_SIZE));
+    builder
         .threads(1)
         .listen("127.0.0.1:0".parse().unwrap())
         .start(|_cx| Probe::default())
@@ -339,10 +342,18 @@ fn unused_buffer_memory_is_returned() {
     let started = Instant::now();
     let (after, limit) = loop {
         thread::sleep(Duration::from_millis(100));
-        let (after, limit) = call(&runtime, |_probe, cx| (kept(cx), KEEP_MIN + in_use(cx)));
-        if after <= limit || started.elapsed() >= Duration::from_secs(3) {
+        let (after, limit, done) = call(&runtime, |_probe, cx| {
+            let stats = cx.buffer_stats();
+            let done = stats.keep * buffer_size(cx) == KEEP_MIN && stats.warm == stats.keep;
+            (kept(cx), KEEP_MIN + in_use(cx), done)
+        });
+        if after <= limit && done {
             break (after, limit);
         }
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "kept {after}, limit {limit}, done {done}"
+        );
     };
     eprintln!(
         "unused_buffer_memory_is_returned: kept before {before}, after use {peak}, after {:?} {after} (limit {limit})",

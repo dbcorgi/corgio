@@ -22,6 +22,7 @@ use corgio::tls::openssl::ssl::{
 use corgio::tls::openssl::ssl::{SslOptions, SslRef};
 use corgio::tls::openssl::x509::extension::{BasicConstraints, SubjectAlternativeName};
 use corgio::tls::openssl::x509::{X509Name, X509};
+use corgio::tls::rustls::{AlertDescription, Error as TlsError};
 use foreign_types::ForeignTypeRef;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -303,7 +304,11 @@ fn the_openssl_engine_connects_to_an_old_server() {
 #[test]
 fn the_rustls_engine_cannot_talk_to_old_peers() {
     let pki = RsaPki::new();
-    let modern = Pki::new();
+    let modern = Pki::from_der(
+        pki.ca.to_der().unwrap(),
+        pki.leaf.to_der().unwrap(),
+        pki.key.private_key_to_pkcs8().unwrap(),
+    );
     let versions = versions()[1];
     for suite in suites() {
         // An old client against the rustls server side.
@@ -321,9 +326,13 @@ fn the_rustls_engine_cannot_talk_to_old_peers() {
         server.wait("the handshake failure", move |host| {
             host.conn(id).failed.is_some()
         });
-        let is_rustls = server
-            .call(move |host, _cx| tls_error(host.conn(id).failed.as_ref().unwrap()).is_some());
-        assert!(is_rustls, "{suite}");
+        server.call(move |host, _cx| {
+            let err = tls_error(host.conn(id).failed.as_ref().unwrap());
+            assert!(
+                matches!(err, Some(TlsError::PeerIncompatible(_))),
+                "{suite}: {err:?}"
+            );
+        });
         server.stop();
 
         // The rustls client side against an old server.
@@ -336,9 +345,16 @@ fn the_rustls_engine_cannot_talk_to_old_peers() {
         runtime.wait("the handshake failure", move |host| {
             host.conn(id).failed.is_some()
         });
-        let is_rustls = runtime
-            .call(move |host, _cx| tls_error(host.conn(id).failed.as_ref().unwrap()).is_some());
-        assert!(is_rustls, "{suite}");
+        runtime.call(move |host, _cx| {
+            let err = tls_error(host.conn(id).failed.as_ref().unwrap());
+            assert!(
+                matches!(
+                    err,
+                    Some(TlsError::AlertReceived(AlertDescription::ProtocolVersion))
+                ),
+                "{suite}: {err:?}"
+            );
+        });
         assert!(peer.join().unwrap().is_err(), "{suite}");
         runtime.stop();
     }
