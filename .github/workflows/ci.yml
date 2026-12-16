@@ -35,6 +35,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy && rustup default stable
+      # The default key separates jobs and rustc hosts. PRs only restore caches populated by main.
+      - &rust-cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+          cache-bin: false
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo clippy -p corgio --all-targets --locked -- -D warnings
       - run: cargo clippy -p corgio --all-targets --locked --features aws-lc-rs,logging -- -D warnings
@@ -57,6 +63,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - *rust-cache
       - run: cargo test --workspace --locked --no-fail-fast
       - run: cargo test -p corgio --locked --no-fail-fast
       - run: cargo test -p corgio --locked --no-fail-fast --features aws-lc-rs,logging
@@ -75,6 +82,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - *rust-cache
       - run: cargo test -p corgio --locked --features ring
       - run: cargo test -p corgio --locked --features ring,logging
 
@@ -90,6 +98,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install 1.88 --profile minimal && rustup default 1.88
+      - *rust-cache
       - run: cargo check --workspace --all-targets --locked
       - run: cargo check -p corgio --all-targets --locked
       - run: cargo check -p corgio --all-targets --locked --features aws-lc-rs,logging
@@ -103,6 +112,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - *rust-cache
       - run: cargo doc -p corgio --locked --features aws-lc-rs,openssl,logging
       - run: |
           if grep -rlE 'href="[^"]*\.\./mio/' target/doc/corgio; then
