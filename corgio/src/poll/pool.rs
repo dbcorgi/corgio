@@ -12,7 +12,7 @@
 //! It panics only when the same buffer is borrowed overlappingly ("Borrowing" in `Buffers`). Two different
 //! buffers can be borrowed together.
 
-use crate::buf::{Buf, BufState, RecvBufs, Sizes};
+use crate::buf::{Buf, BufState, BufferStats, RecvBufs, Sizes};
 use crate::engine::BufferStore;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::mem::{self, BufMem};
@@ -82,10 +82,22 @@ impl Pool {
             .due(now, |bid| self.release(bid))
     }
 
-    /// The stack of free buffers (test builds).
-    #[cfg(test)]
-    pub(crate) fn free_bufs(&self) -> Ref<'_, FreeBufs> {
-        Ref::map(self.inner.borrow(), |inner| &inner.free)
+    /// Keep the snapshot inline so callers that read only one counter need not build the whole struct.
+    #[inline]
+    pub(crate) fn stats(&self, waiting: usize) -> BufferStats {
+        let inner = self.inner.borrow();
+        let (held, deferred) = inner.recv_bufs.totals();
+        let free = &inner.free;
+        BufferStats {
+            held,
+            limit: self.sizes.count,
+            deferred,
+            waiting,
+            in_use: self.sizes.count - free.len(),
+            warm: free.warm(),
+            keep: free.keep,
+            release: free.release,
+        }
     }
 
     pub(crate) fn start_send(&self, bid: u16, end: u32) {

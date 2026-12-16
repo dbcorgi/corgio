@@ -18,7 +18,7 @@
 //! Go runtime's `runtime/mem_linux.go` does). Retrying with the same buffer would wake an idle thread every 10 ms
 //! forever (for example, on Linux `MADV_DONTNEED` on a mapping locked with `mlockall` is always `EINVAL`).
 
-use crate::buf::Sizes;
+use crate::buf::{ReleaseStatus, Sizes};
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -61,16 +61,14 @@ pub(crate) struct FreeBufs {
     count: usize,
     // The number of buffers always kept.
     keep_min: usize,
-    // Whether this thread releases memory (not if a page is larger than a buffer, and never again after a release
-    // fails).
-    releases: bool,
+    pub(crate) release: ReleaseStatus,
     // The number of buffers without memory, counted from the bottom of the stack.
     cold: usize,
     // The minimum of free buffers since the current window started: buffers not in use.
     min_idle: usize,
     // The number of buffers to keep with memory attached. Releasing raises `cold` until no more
     // are kept.
-    keep: usize,
+    pub(crate) keep: usize,
     // The time the window ends. `None` means the window is off.
     window_end: Option<Instant>,
     // The next release time. `None` means there is nothing to release.
@@ -85,7 +83,11 @@ impl FreeBufs {
             stack: sizes.bids().rev().collect(),
             count: sizes.count,
             keep_min: (KEEP_MIN / sizes.buffer).max(1),
-            releases,
+            release: if releases {
+                ReleaseStatus::Enabled
+            } else {
+                ReleaseStatus::Unsupported
+            },
             cold: sizes.count,
             min_idle: sizes.count,
             keep: sizes.count,
@@ -100,7 +102,7 @@ impl FreeBufs {
     }
 
     // The number of buffers with memory attached (in use and free).
-    fn warm(&self) -> usize {
+    pub(crate) fn warm(&self) -> usize {
         self.count - self.cold
     }
 
@@ -120,7 +122,10 @@ impl FreeBufs {
             self.cold = free;
         }
         self.min_idle = self.min_idle.min(free);
-        if self.releases && self.window_end.is_none() && self.warm() > self.keep_min {
+        if self.release == ReleaseStatus::Enabled
+            && self.window_end.is_none()
+            && self.warm() > self.keep_min
+        {
             self.window_end = Some(Instant::now() + KEEP_WINDOW);
             self.min_idle = free;
         }
@@ -164,7 +169,7 @@ impl FreeBufs {
                 }
                 // It is the oldest of those with memory attached.
                 if let Err(error) = release(self.stack[self.cold]) {
-                    self.releases = false;
+                    self.release = ReleaseStatus::Failed;
                     self.window_end = None;
                     self.tick_at = None;
                     return Err(error);
@@ -178,24 +183,6 @@ impl FreeBufs {
                 .then(|| start + RELEASE_TICK);
         }
         Ok(())
-    }
-
-    /// The number of buffers with memory attached (test build).
-    #[cfg(test)]
-    pub(crate) fn warm_bufs(&self) -> usize {
-        self.warm()
-    }
-
-    /// The number of buffers always kept (test build).
-    #[cfg(test)]
-    pub(crate) fn keep_min_bufs(&self) -> usize {
-        self.keep_min
-    }
-
-    /// Whether this thread releases memory (test build).
-    #[cfg(test)]
-    pub(crate) fn releases(&self) -> bool {
-        self.releases
     }
 }
 

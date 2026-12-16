@@ -254,8 +254,21 @@ impl BufState {
     }
 }
 
-/// Buffer metrics of the whole thread: the receive buffer count, its limit, the receives waiting for buffers,
-/// and the count of buffers in use. Given by [`Context::buffer_stats`](crate::Context::buffer_stats).
+/// Whether this thread can release unused buffer memory. This does not affect returning a buffer to the
+/// pool for reuse with [`Context::release`](crate::Context::release).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReleaseStatus {
+    /// The thread can release unused memory, even if there is nothing to release right now.
+    Enabled,
+    /// The OS page is larger than a buffer, so the thread cannot release individual buffers.
+    Unsupported,
+    /// A release failed. The thread no longer tries to release buffer memory.
+    Failed,
+}
+
+/// A snapshot of the thread's buffer pool from [`Context::buffer_stats`](crate::Context::buffer_stats).
+/// Counts are in buffers, not bytes. They describe the pool, not the process's resident memory.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BufferStats {
@@ -277,6 +290,15 @@ pub struct BufferStats {
     /// count minus the free count. A value that does not come back down when the thread is idle counts buffers
     /// the handler still holds or dropped without [`Context::release`](crate::Context::release).
     pub in_use: usize,
+    /// Buffers in use plus free buffers the pool has used and not yet released. Taking a buffer counts it
+    /// as warm even before the first write. `warm - in_use` counts the warm buffers available for reuse.
+    pub warm: usize,
+    /// The target number of warm buffers after releasing excess memory. Starts at `limit` and is updated
+    /// after each measurement window. It does not cause allocations. Ignore it unless `release` is
+    /// [`ReleaseStatus::Enabled`].
+    pub keep: usize,
+    /// Whether the thread can release unused buffer memory.
+    pub release: ReleaseStatus,
 }
 
 /// The receive buffer accounting of the thread: which buffers were handed over by receives, how many of them are

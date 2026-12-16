@@ -3,11 +3,9 @@
 // Linux and with the pool state (the number of buffers with memory attached) on macOS. On macOS, resident does not
 // drop even after release.
 
-use super::keep_bufs;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-use super::KEEP_MIN;
+use super::{keep_bufs, KEEP_MIN};
 use crate::engine::BufferStore;
-use crate::{Buf, Builder, Completion, Context, Handler, Runtime, Sock};
+use crate::{Buf, Builder, Completion, Context, Handler, ReleaseStatus, Runtime, Sock};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -46,7 +44,7 @@ fn a_failed_release_turns_releasing_off_for_good() {
     // Takes three times the minimum kept count and returns them all. The window opens. The first window keeps
     // that many, and they are released when the next window, in which nothing is used, ends.
     let used = |free: &mut FreeBufs| {
-        let bids: Vec<u16> = (0..3 * free.keep_min_bufs())
+        let bids: Vec<u16> = (0..3 * free.keep_min)
             .map(|_| free.pop().expect("a free buffer").0)
             .collect();
         for bid in bids {
@@ -68,7 +66,7 @@ fn a_failed_release_turns_releasing_off_for_good() {
     });
     assert!(failed.is_err(), "the failure is reported");
     assert_eq!(calls, 1, "one failed release");
-    assert!(!free.releases(), "releasing is off");
+    assert_eq!(free.release, ReleaseStatus::Failed);
     assert_eq!(free.deadline(), None, "no wakeups after a failed release");
     used(&mut free);
     assert_eq!(free.deadline(), None, "no window after a failed release");
@@ -79,6 +77,22 @@ fn a_failed_release_turns_releasing_off_for_good() {
     })
     .unwrap();
     assert_eq!(calls, 1, "no release after a failed release");
+    assert_eq!(free.release, ReleaseStatus::Failed);
+}
+
+#[test]
+fn unsupported_release_still_allows_reuse_without_scheduling_a_window() {
+    let sizes = crate::buf::Sizes::default();
+    let mut free = super::FreeBufs::new(sizes, false);
+    for _ in 0..free.keep_min {
+        free.pop().unwrap();
+    }
+    let (bid, cold) = free.pop().unwrap();
+    assert!(cold);
+    free.push(bid);
+    assert_eq!(free.pop(), Some((bid, false)));
+    assert_eq!(free.deadline(), None);
+    assert_eq!(free.release, ReleaseStatus::Unsupported);
 }
 
 /// The defect it catches: memory once used is never released, or the release does not stop at the minimum kept.
@@ -90,7 +104,7 @@ fn an_unused_window_releases_down_to_keep_min() {
     use crate::buf::Sizes;
     let sizes = Sizes::new(16 << 10, 64 << 10, 64 << 20).unwrap();
     let mut free = FreeBufs::new(sizes, true);
-    let keep_min = free.keep_min_bufs();
+    let keep_min = free.keep_min;
     assert_eq!(free.deadline(), None, "an unused pool opens no window");
     let bids: Vec<u16> = (0..300)
         .map(|_| free.pop().expect("a free buffer").0)
@@ -108,6 +122,7 @@ fn an_unused_window_releases_down_to_keep_min() {
     })
     .unwrap();
     assert_eq!(released, 0, "the first window keeps the 300 it used");
+    assert_eq!(free.keep, 330);
     let next = free
         .deadline()
         .expect("300 warm buffers keep the window on");
@@ -117,7 +132,8 @@ fn an_unused_window_releases_down_to_keep_min() {
     })
     .unwrap();
     assert_eq!(released, 300 - keep_min, "released down to keep_min");
-    assert_eq!(free.warm_bufs(), keep_min);
+    assert_eq!(free.warm(), keep_min);
+    assert_eq!(free.keep, keep_min);
     assert_eq!(
         free.deadline(),
         Some(next + super::KEEP_WINDOW),
@@ -138,7 +154,7 @@ fn the_window_opens_only_past_keep_min() {
     use crate::buf::Sizes;
     let sizes = Sizes::new(16 << 10, 64 << 10, 64 << 20).unwrap();
     let mut free = FreeBufs::new(sizes, true);
-    for _ in 0..free.keep_min_bufs() {
+    for _ in 0..free.keep_min {
         free.pop().expect("a free buffer");
     }
     assert_eq!(free.deadline(), None, "keep_min buffers open no window");
@@ -260,12 +276,6 @@ fn buffer_size(cx: &Context<'_, Job>) -> usize {
     cx.buffers.pool.sizes().buffer
 }
 
-// (the number of buffers with memory attached, the minimum number of buffers kept).
-fn warm(cx: &Context<'_, Job>) -> (usize, usize) {
-    let free = cx.buffers.pool.free_bufs();
-    (free.warm_bufs(), free.keep_min_bufs())
-}
-
 // The bytes of buffer memory kept. On Linux it is the bytes with real memory attached (mincore); on macOS it is
 // the number of buffers with memory attached times the buffer size.
 #[cfg(target_os = "linux")]
@@ -275,13 +285,13 @@ fn kept(cx: &Context<'_, Job>) -> usize {
 
 #[cfg(target_os = "macos")]
 fn kept(cx: &Context<'_, Job>) -> usize {
-    warm(cx).0 * buffer_size(cx)
+    cx.buffer_stats().warm * buffer_size(cx)
 }
 
 // The bytes of buffers in use (held by the handler or sending).
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn in_use(cx: &Context<'_, Job>) -> usize {
-    (cx.buffer_stats().limit - cx.free_buffers()) * buffer_size(cx)
+    cx.buffer_stats().in_use * buffer_size(cx)
 }
 
 // Takes `bytes` worth of buffers, writes every byte of each buffer, and returns them all.
@@ -339,6 +349,16 @@ fn unused_buffer_memory_is_returned() {
         started.elapsed()
     );
     assert!(after <= limit, "{after} bytes kept, limit {limit}");
+    call(&runtime, |_probe, cx| {
+        let stats = cx.buffer_stats();
+        assert_eq!(stats.release, ReleaseStatus::Enabled);
+        assert_eq!(stats.keep * buffer_size(cx), KEEP_MIN);
+        assert_eq!(stats.warm, stats.keep);
+        touch(cx, 2 * KEEP_MIN);
+        let reused = cx.buffer_stats();
+        assert_eq!(reused.warm * buffer_size(cx), 2 * KEEP_MIN);
+        assert_eq!(reused.in_use, 0);
+    });
     runtime.stop();
     runtime.join().unwrap();
 }
@@ -505,7 +525,9 @@ fn wait_until_returned(runtime: &Runtime<Job>) -> Duration {
     let started = Instant::now();
     loop {
         thread::sleep(Duration::from_millis(50));
-        let (warm, keep_min) = call(runtime, |_probe, cx| warm(cx));
+        let (warm, keep_min) = call(runtime, |_probe, cx| {
+            (cx.buffer_stats().warm, KEEP_MIN / buffer_size(cx))
+        });
         if warm <= keep_min {
             return started.elapsed();
         }

@@ -1207,16 +1207,9 @@ impl Engine for Socks {
         Ok(SocketRef::new(&entry.stream))
     }
 
+    #[inline]
     fn buffer_stats(&self) -> BufferStats {
-        let (held, deferred) = self.pool.recv_bufs().totals();
-        let limit = self.pool.sizes().count;
-        BufferStats {
-            held,
-            limit,
-            deferred,
-            waiting: self.waiting.len,
-            in_use: limit - self.pool.free(),
-        }
+        self.pool.stats(self.waiting.len)
     }
 }
 

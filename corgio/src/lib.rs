@@ -200,7 +200,7 @@ mod timers;
 pub mod tls;
 mod topology;
 
-pub use buf::{Buf, BufferStats, Buffers};
+pub use buf::{Buf, BufferStats, Buffers, ReleaseStatus};
 pub use builder::{Balance, Builder, Numa, Placement, ReadPolicy};
 pub use file::{FileBusy, FileId, FileOptions};
 pub use handle::{Handle, SendError};
