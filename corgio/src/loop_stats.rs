@@ -35,6 +35,8 @@ pub struct LoopStats {
 /// The thread's counters behind [`LoopStats`], updated once per round by the loop.
 #[derive(Default)]
 pub(crate) struct LoopMeter {
+    #[cfg(feature = "loop-profile")]
+    pub(crate) completed: crate::LoopProfile,
     rounds: u64,
     asleep: Duration,
     longest_round: Duration,

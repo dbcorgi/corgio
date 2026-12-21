@@ -462,9 +462,13 @@ fn returned_buffers_stay_warm_and_reuse_does_not_count_them_twice() {
         cx.release(buf);
         let returned = cx.buffer_stats();
         assert_eq!((returned.in_use, returned.warm), (0, 1));
+        assert_eq!(returned.returned, initial.returned + 1);
         let again = cx.alloc().unwrap();
-        assert_eq!(cx.buffer_stats(), taken);
-        cx.release(again);
+        let reused = cx.buffer_stats();
+        assert_eq!((reused.in_use, reused.warm), (taken.in_use, taken.warm));
+        assert_eq!(reused.returned, returned.returned);
+        cx.buffers().release(again);
+        assert_eq!(cx.buffer_stats().returned, initial.returned + 2);
     });
     server.runtime.stop();
     server.runtime.join().unwrap();
@@ -501,6 +505,7 @@ fn in_use_counts_every_buffer_that_is_not_free() {
     });
     assert_eq!(in_use(&server), 1);
 
+    assert_eq!(server.call(0, |_t, cx| cx.buffer_stats().returned), 2);
     server.runtime.stop();
     server.runtime.join().unwrap();
 }

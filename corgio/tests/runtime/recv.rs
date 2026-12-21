@@ -29,6 +29,7 @@ fn a_receive_without_buffers_waits_and_reads_once_buffers_come_back() {
     });
     let stats = wait_for_waiting(&server, 1);
     assert_eq!(stats.deferred, 1);
+    let since = stats.waiting_since.unwrap();
     assert!(server.quiet(Duration::from_millis(100)).is_none());
 
     // Returning only the reserve does not wake it.
@@ -40,6 +41,9 @@ fn a_receive_without_buffers_waits_and_reads_once_buffers_come_back() {
     if let Some(seen) = server.quiet(Duration::from_millis(100)) {
         panic!("read into the reserve: {seen:?}");
     }
+    let still = server.call(0, |_t, cx| cx.buffer_stats());
+    assert_eq!(still.waiting_since, Some(since));
+    assert_eq!(still.returned - stats.returned, RESERVED as u64);
 
     // One buffer more, and it reads the data that was waiting, still armed.
     server.call(0, |t, cx| cx.release(t.held.pop().unwrap()));
@@ -54,6 +58,8 @@ fn a_receive_without_buffers_waits_and_reads_once_buffers_come_back() {
         cx.buffer_stats()
     });
     assert_eq!((stats.waiting, stats.deferred), (0, 1));
+    assert_eq!(stats.waiting_since, None);
+    assert_eq!(stats.returned, stats.limit as u64 + 1);
 }
 
 /// Defects caught: waiting receives reading out of order, a receive armed while others wait reading before
@@ -535,7 +541,8 @@ fn end_a_receive(hold: bool) -> Vec<Seen> {
     let mut seen = Vec::new();
     server.call(0, move |_t, cx| cx.cancel_recv(sock, 2));
     seen.extend([server.next(), server.next()]);
-    assert_eq!(server.call(0, |_t, cx| cx.buffer_stats().waiting), 0);
+    let canceled = server.call(0, |_t, cx| cx.buffer_stats());
+    assert_eq!((canceled.waiting, canceled.waiting_since), (0, None));
     server.call(0, move |_t, cx| cx.recv_vectored(sock, 3));
     wait_for_waiting(&server, waiting);
     server.call(0, move |_t, cx| {
@@ -549,6 +556,7 @@ fn end_a_receive(hold: bool) -> Vec<Seen> {
         cx.buffer_stats()
     });
     assert_eq!(stats.waiting, 0);
+    assert_eq!(stats.waiting_since, None);
     drop(client);
     seen
 }

@@ -276,6 +276,71 @@ fn without_a_timer_only_rounds_grow() {
     fixture.stop();
 }
 
+#[cfg(feature = "loop-profile")]
+#[test]
+fn a_profile_covers_finished_rounds_even_without_a_timer() {
+    use crate::common::{Seen, Server};
+    use std::io::{Read, Write};
+
+    let server = Server::start(1);
+    let (mut client, sock) = server.accept();
+    let before = server.call(0, move |t, cx| {
+        let snapshot = cx.loop_profile();
+        t.react = Some(Box::new(move |cx, token, data| {
+            assert_eq!((token, data), (1, true));
+            cx.send_static(sock, b"y", 2);
+        }));
+        cx.recv(sock, 1);
+        assert_eq!(snapshot, cx.loop_profile());
+        snapshot
+    });
+    client.write_all(b"x").unwrap();
+    assert!(matches!(server.next(), Seen::Recv(1, Ok(Some(_)), false)));
+    assert!(matches!(server.next(), Seen::Sent(2, Ok(1))));
+    let mut reply = [0];
+    client.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"y");
+    server.call(0, move |_, cx| {
+        let p = cx.loop_profile();
+        let stats = cx.loop_stats();
+        assert_eq!(cx.loop_profile(), p);
+        assert_eq!(p.rounds + 1, stats.rounds);
+        assert_eq!(stats.asleep, Duration::ZERO);
+        assert!(p.reads > before.reads && p.writes > before.writes);
+        assert!(p.handlers > before.handlers && p.completions > before.completions);
+        assert_eq!(p.timers, Duration::ZERO);
+        assert_eq!(p.reclamation, Duration::ZERO);
+        assert_eq!(
+            p.work,
+            p.reads + p.writes + p.handlers + p.completions + p.other
+        );
+    });
+}
+
+#[cfg(feature = "loop-profile")]
+#[test]
+fn a_slow_timer_callback_counts_as_handler_work() {
+    let fixture = start();
+    let (done, result) = mpsc::channel();
+    fixture.run(move |probe, cx| {
+        probe.on_timer = Some(Box::new(move |cx| {
+            let before = cx.loop_profile();
+            let started = Instant::now();
+            thread::sleep(TICK);
+            done.send((before, started.elapsed())).unwrap();
+        }));
+        cx.set_timer_after(TICK, 0);
+    });
+    let (before, elapsed) = result.recv_timeout(TIMEOUT).unwrap();
+    let after = fixture.run(|_, cx| cx.loop_profile());
+    assert!(after.handlers - before.handlers >= elapsed);
+    assert_eq!(
+        after.work,
+        after.reads + after.completions + after.handlers + after.timers + after.other
+    );
+    fixture.stop();
+}
+
 #[test]
 fn rounds_without_the_clock_leave_no_gap_in_longest_round() {
     const GAP: Duration = Duration::from_millis(100);

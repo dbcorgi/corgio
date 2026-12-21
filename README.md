@@ -317,6 +317,7 @@ There is a single crate, `corgio`, and no features are enabled by default. Witho
 | `openssl` | The OpenSSL engine, linked to the OpenSSL installed on the system (found with pkg-config, Homebrew, vcpkg, or `OPENSSL_DIR`). |
 | `openssl-vendored` | The OpenSSL engine with OpenSSL built from source and linked statically, including algorithms old peers may need (see "OpenSSL engine" below). Needs a C compiler, perl, and make. |
 | `logging` | rustls logging through the `log` crate. Does not enable the TLS module by itself. |
+| `loop-profile` | Measure how each thread spends its time outside Poll. Adds clock reads around I/O and callbacks. |
 
 Enable only one of the two rustls backend features. The reason is in "rustls and crypto backends" below.
 
@@ -735,7 +736,9 @@ The history is per socket. It clears after two consecutive successful reads of a
 
 - An accepted connection joins the read queue on its first read event (on Windows it can join at once), so a protocol where the server speaks first pays no empty read per connection on Unix. A receive armed in `Handler::accepted` can join the queue in the next round if the peer's bytes are already there.
 - Receives and `cx.alloc()` take buffers from the same pool. `cx.buffer_stats()` reports the thread's `held`, `limit`, `deferred` (times a receive went into the wait queue), `waiting` (receives waiting now) and `in_use` (buffers not free, whoever has them; a value that does not come back down when the thread is idle counts buffers the handler still holds or dropped without `release`).
-- A receive that finds no buffer, or only the last 4 buffers that receives leave to `cx.alloc()`, stays armed and waits in the thread's queue until buffers come back. Such a stall is noticed only from a timer, by reading `waiting` from `cx.buffer_stats()`. Buffers held with `cx.alloc()` can use up that reserve too, so to get out, release held buffers or close connections.
+- A receive that finds no buffer, or only the last 4 buffers that receives leave to `cx.alloc()`, stays armed and waits in the thread's queue until buffers come back. A thread with only waiting receives can sleep indefinitely. Use a repeating timer to check `cx.buffer_stats()` even when no data arrives.
+  - `waiting_since` is `Some(Instant)` from the first receive entering an empty wait queue until the queue empties. Use `since.elapsed()` on that instant. This is the age of the backlog, not the wait of the oldest socket: the head can change while other receives wait.
+  - `returned` counts buffers returned to the pool through `release`, including those taken with `alloc`. It excludes unused buffers offered to a read and memory returned to the OS. Subtract successive samples. If the queue stays nonempty while `returned` grows, buffers are circulating, but a particular socket may still be waiting.
 
 **Do not hold received buffers while waiting for the rest of a message.** Copy a large message into application memory and release each `Buf` right away. A handler that keeps its buffers empties the pool, and its receives wait; a `waiting` that stays above 0 shows this state. If the pool is too small for your messages, raise `buffer_memory`.
 
@@ -753,6 +756,10 @@ The history is per socket. It clears after two consecutive successful reads of a
 - average round = (interval - `asleep` difference) / `rounds` difference
 
 The statistics use only the clock reads around Poll, taken while a timer is pending or the buffer pool wants the clock to release memory. The separate clock checks for adaptive reads do not contribute to the statistics. In other rounds `rounds` still grows but `asleep` and `longest_round` do not advance; keep a repeating timer so that every round is measured.
+
+For a diagnostic build, enable `loop-profile` and take differences of `cx.loop_profile()` snapshots. Each snapshot covers completed rounds on this thread, even without timers. Reading it does not reset any counters. `work` is elapsed time after Poll, not CPU time. It includes time the OS scheduled the thread out.
+
+`work` is split into `reads`, `writes`, `completions` (queue and request bookkeeping), `handlers`, `timers`, `reclamation` (unused pool memory) and `other` (including readiness, accepting, messages and file results). A timer callback that sends data counts the socket write in `writes`, the rest of the callback in `handlers` and only the timer machinery in `timers`. The extra clock reads affect the timings even if you never read the profile. Leave the feature off for throughput measurements.
 
 ## Keeping connections in balance
 

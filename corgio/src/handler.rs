@@ -702,6 +702,14 @@ impl<M> Context<'_, M> {
         self.meter.take()
     }
 
+    /// A breakdown of work on this thread through the last completed round (`loop-profile` feature).
+    /// This does not reset any counters, including [`LoopStats::longest_round`]. No timer is needed.
+    /// Enabling the feature adds clock reads even when the profile is not queried.
+    #[cfg(feature = "loop-profile")]
+    pub fn loop_profile(&self) -> crate::LoopProfile {
+        self.meter.completed
+    }
+
     /// A handle for working with this thread's buffers outside callbacks.
     pub fn buffers(&self) -> Buffers {
         self.buffers.clone()

@@ -69,6 +69,7 @@ use std::collections::VecDeque;
 use std::io::{self, ErrorKind, IoSlice, IoSliceMut, Read, Write};
 use std::net::{Shutdown, SocketAddr};
 use std::rc::Rc;
+use std::time::Instant;
 
 // The maximum number of buffers one read fills: the upper bound of bytes read at once divided by the lower
 // bound of the buffer size (`buf::Sizes`).
@@ -243,6 +244,7 @@ struct WaitList {
     head: Option<Sock>,
     tail: Option<Sock>,
     len: usize,
+    since: Option<Instant>,
 }
 
 impl WaitList {
@@ -270,7 +272,10 @@ impl WaitList {
         });
         match self.tail {
             Some(tail) => Self::linked(table, tail).next = Some(sock),
-            None => self.head = Some(sock),
+            None => {
+                self.head = Some(sock);
+                self.since = Some(Instant::now());
+            }
         }
         self.tail = Some(sock);
         self.len += 1;
@@ -297,6 +302,9 @@ impl WaitList {
             None => self.tail = prev,
         }
         self.len -= 1;
+        if self.len == 0 {
+            self.since = None;
+        }
     }
 }
 
@@ -357,6 +365,8 @@ impl Reads {
 }
 
 pub(crate) struct Socks {
+    #[cfg(feature = "loop-profile")]
+    pub(super) profile: crate::LoopProfile,
     registry: Registry,
     table: Slab<Entry>,
     windows: Windows,
@@ -384,6 +394,8 @@ impl Socks {
     pub(crate) fn new(registry: Registry, pool: Rc<Pool>, policy: crate::ReadPolicy) -> Socks {
         let budget = send_budget(&pool.sizes());
         Socks {
+            #[cfg(feature = "loop-profile")]
+            profile: crate::LoopProfile::default(),
             registry,
             table: Slab::new(),
             windows: Windows::new(policy, pool.sizes()),
@@ -550,7 +562,7 @@ impl Socks {
         }
         let entry = self.table.get(sock.key()).expect("live socket");
         if entry.writable && entry.send.pending && !entry.send.finished {
-            self.write(sock);
+            profile!(self, writes, self.write(sock));
         }
         self.queue_read(sock);
     }
@@ -719,7 +731,7 @@ impl Socks {
         // and its `shutdown_write` until the peer reads.
         let empty = send.at == send.parts.len();
         if entry.writable || empty {
-            self.write(sock);
+            profile!(self, writes, self.write(sock));
         }
     }
 
@@ -963,7 +975,7 @@ impl Socks {
             Ok(0) => {
                 entry.full = false;
                 for &bid in bids {
-                    pool.give(bid);
+                    pool.unused(bid);
                 }
                 let recv = entry.recv.take().expect("pending receive");
                 push(finished, recv.token, Completion::Recv(Ok(None), false));
@@ -997,14 +1009,14 @@ impl Socks {
                         };
                         push(finished, token, Completion::Recv(Ok(Some(buf)), more));
                     } else {
-                        pool.give(bid);
+                        pool.unused(bid);
                     }
                 }
             }
             Err(error) => {
                 entry.full = false;
                 for &bid in bids {
-                    pool.give(bid);
+                    pool.unused(bid);
                 }
                 match error.kind() {
                     ErrorKind::WouldBlock => entry.readable = false,
@@ -1209,7 +1221,7 @@ impl Engine for Socks {
 
     #[inline]
     fn buffer_stats(&self) -> BufferStats {
-        self.pool.stats(self.waiting.len)
+        self.pool.stats(self.waiting.len, self.waiting.since)
     }
 }
 
@@ -1258,7 +1270,9 @@ mod tests {
         let mut table = Slab::new();
         let [a, b, c, d, e] = std::array::from_fn(|_| Sock::from_key(table.insert(None)));
         let mut list = WaitList::default();
-        for sock in [a, b, c, d, e] {
+        list.push_back(&mut table, a);
+        let since = list.since.unwrap();
+        for sock in [b, c, d, e] {
             list.push_back(&mut table, sock);
         }
         assert_eq!(order(&list, &mut table), [a, b, c, d, e]);
@@ -1283,6 +1297,7 @@ mod tests {
         assert_eq!(order(&list, &mut table), [d, c]);
         list.push_back(&mut table, e);
         assert_eq!(order(&list, &mut table), [d, c, e]);
+        assert_eq!(list.since, Some(since));
 
         // Emptied from both ends, it takes sockets again from the start.
         assert_eq!(list.pop_front(&mut table), Some(d));
@@ -1290,7 +1305,10 @@ mod tests {
         list.remove(&mut table, c);
         assert!(order(&list, &mut table).is_empty());
         assert_eq!(list.pop_front(&mut table), None);
+        assert_eq!(list.since, None);
+        let restart = Instant::now();
         list.push_back(&mut table, b);
+        assert!(list.since.unwrap() >= restart);
         assert_eq!(order(&list, &mut table), [b]);
     }
 
@@ -1402,9 +1420,11 @@ mod tests {
             }
             let w = socks.windows.get(sock.key()).unwrap();
             w.record(&Ok(64 << 10), 256 << 10, false);
+            let returned = socks.buffer_stats().returned;
             crate::poll::run::READS.take();
             socks.read_round();
             assert_eq!(crate::poll::run::READS.take(), [(expected, sizes.buffer)]);
+            assert_eq!(socks.buffer_stats().returned, returned);
             let Completion::Recv(Ok(Some(buf)), more) = socks.pop().unwrap().completion else {
                 panic!("expected a full buffer");
             };

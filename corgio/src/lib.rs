@@ -19,6 +19,7 @@
 //! - `openssl-vendored`: Enables the OpenSSL engine with OpenSSL built from source, including the algorithms old
 //!   peers may need.
 //! - `logging`: Enables `rustls` logging. It does not enable the TLS module.
+//! - `loop-profile`: Adds `Context::loop_profile` and clock reads around I/O and handler callbacks.
 //!
 //! # Model
 //!
@@ -185,6 +186,8 @@ mod engine;
 mod file;
 mod handle;
 mod handler;
+#[cfg(feature = "loop-profile")]
+mod loop_profile;
 mod loop_stats;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[allow(unsafe_code)]
@@ -205,6 +208,8 @@ pub use builder::{Balance, Builder, Numa, Placement, ReadPolicy};
 pub use file::{FileBusy, FileId, FileOptions};
 pub use handle::{Handle, SendError};
 pub use handler::{Completion, Context, Handler};
+#[cfg(feature = "loop-profile")]
+pub use loop_profile::LoopProfile;
 pub use loop_stats::LoopStats;
 pub use runtime::Runtime;
 pub use send_queue::SendQueue;
