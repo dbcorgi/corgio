@@ -290,16 +290,20 @@ fn a_profile_covers_finished_rounds_even_without_a_timer() {
             assert_eq!((token, data), (1, true));
             cx.send_static(sock, b"y", 2);
         }));
-        cx.recv(sock, 1);
         assert_eq!(snapshot, cx.loop_profile());
         snapshot
     });
-    client.write_all(b"x").unwrap();
-    assert!(matches!(server.next(), Seen::Recv(1, Ok(Some(_)), false)));
-    assert!(matches!(server.next(), Seen::Sent(2, Ok(1))));
-    let mut reply = [0];
-    client.read_exact(&mut reply).unwrap();
-    assert_eq!(&reply, b"y");
+    // Accumulate the short intervals between callbacks rather than relying on one queue pop
+    // to span a clock tick.
+    for _ in 0..64 {
+        server.post(0, move |_, cx| cx.recv(sock, 1));
+        client.write_all(b"x").unwrap();
+        assert!(matches!(server.next(), Seen::Recv(1, Ok(Some(_)), false)));
+        assert!(matches!(server.next(), Seen::Sent(2, Ok(1))));
+        let mut reply = [0];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"y");
+    }
     server.call(0, move |_, cx| {
         let p = cx.loop_profile();
         let stats = cx.loop_stats();
@@ -320,20 +324,33 @@ fn a_profile_covers_finished_rounds_even_without_a_timer() {
 #[cfg(feature = "loop-profile")]
 #[test]
 fn a_slow_timer_callback_counts_as_handler_work() {
+    const TIMERS: usize = 128;
     let fixture = start();
     let (done, result) = mpsc::channel();
     fixture.run(move |probe, cx| {
-        probe.on_timer = Some(Box::new(move |cx| {
-            let before = cx.loop_profile();
-            let started = Instant::now();
-            thread::sleep(TICK);
-            done.send((before, started.elapsed())).unwrap();
+        let before = cx.loop_profile();
+        let mut fired = 0;
+        let mut elapsed = Duration::ZERO;
+        probe.on_timer = Some(Box::new(move |_| {
+            fired += 1;
+            if fired == 1 {
+                let started = Instant::now();
+                thread::sleep(TICK);
+                elapsed = started.elapsed();
+            }
+            if fired == TIMERS {
+                done.send((before, elapsed)).unwrap();
+            }
         }));
-        cx.set_timer_after(TICK, 0);
+        let deadline = cx.now() + TICK;
+        for i in 0..TIMERS {
+            cx.set_timer(deadline, i);
+        }
     });
     let (before, elapsed) = result.recv_timeout(TIMEOUT).unwrap();
     let after = fixture.run(|_, cx| cx.loop_profile());
     assert!(after.handlers - before.handlers >= elapsed);
+    assert!(after.timers > before.timers);
     assert_eq!(
         after.work,
         after.reads + after.completions + after.handlers + after.timers + after.other

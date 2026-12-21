@@ -1046,6 +1046,7 @@ SEED, IDEA, and RC4 live in OpenSSL's legacy provider. Load it with `openssl::pr
 cargo build --workspace
 cargo test --workspace
 cargo test -p corgio
+cargo test -p corgio --features loop-profile
 cargo test -p corgio --features aws-lc-rs,logging
 cargo test -p corgio --features ring
 cargo test -p corgio --features aws-lc-rs,openssl-vendored
