@@ -15,8 +15,8 @@
 //!
 //! When the buffer pool wants the clock to release unused memory (`Pool::release_deadline`), the clock is read
 //! at the same place as when there are timers, and the wait is shortened to that time. Otherwise the clock is
-//! not read for the loop itself. Adaptive receives check idle time independently, and test builds
-//! log the time of every return from Poll.
+//! not read for the loop itself. Adaptive reads, a new buffer wait and optional profiling use independent
+//! clock reads. Test builds log the time of every return from Poll.
 
 use crate::buf::{Buffers, Sizes};
 use crate::file::Files;
@@ -287,6 +287,11 @@ impl<M> Prepared<M> {
             count_sources,
             now: Cell::new(None),
         });
+        // Writes in the factory do not belong to any round.
+        #[cfg(feature = "loop-profile")]
+        {
+            socks.profile = crate::LoopProfile::default();
+        }
         // Whether the message queue may still hold messages not yet taken out.
         let mut mail_pending = false;
         // Whether file results may be waiting to be collected: put in its queue by the file thread, or left over
@@ -313,6 +318,8 @@ impl<M> Prepared<M> {
             if state == STOPPED {
                 return Ok(());
             }
+            #[cfg(feature = "loop-profile")]
+            let round = socks.profile.start();
             if state == NOT_LISTENING && !listening.is_empty() {
                 close_listening(&mut listening, &mut timers, poll.registry());
             }
@@ -339,13 +346,19 @@ impl<M> Prepared<M> {
                 cx.now.set(Some(now));
                 cx.meter.clocked(before, now);
                 if release_at.is_some() {
-                    release::report(thread, pool.release_due(now));
+                    profile!(
+                        cx.socks,
+                        reclamation,
+                        release::report(thread, pool.release_due(now))
+                    );
                 }
+                #[cfg(feature = "loop-profile")]
+                let timers = cx.socks.profile.start();
                 cx.timers.collect_due(now);
                 while let Some((timer, owner)) = cx.timers.next_due() {
                     match owner {
                         Owner::Handler(data) => {
-                            handler.timer(&mut cx, timer, data);
+                            profile!(cx.socks, handlers, handler.timer(&mut cx, timer, data));
                             delivered = true;
                         }
                         Owner::ListenRetry(number) => {
@@ -357,6 +370,8 @@ impl<M> Prepared<M> {
                         }
                     }
                 }
+                #[cfg(feature = "loop-profile")]
+                cx.socks.profile.finish(timers, |p| &mut p.timers);
             } else {
                 cx.meter.unclocked();
             }
@@ -424,10 +439,12 @@ impl<M> Prepared<M> {
             let mut left = COMPLETION_BATCH;
             let mut more = true;
             while more {
-                more = cx.socks.read_next(&mut reads);
+                more = profile!(cx.socks, reads, cx.socks.read_next(&mut reads));
                 if more && !reads.full {
                     continue;
                 }
+                #[cfg(feature = "loop-profile")]
+                let batch = cx.socks.profile.start();
                 while left > 0 {
                     let Some(finished) = cx.socks.pop() else {
                         break;
@@ -435,15 +452,27 @@ impl<M> Prepared<M> {
                     if let Some(file) = finished.file {
                         cx.files.ended(file);
                     }
-                    handler.completed(&mut cx, finished.token, finished.completion);
+                    profile!(
+                        cx.socks,
+                        handlers,
+                        handler.completed(&mut cx, finished.token, finished.completion)
+                    );
                     delivered = true;
                     left -= 1;
                 }
+                #[cfg(feature = "loop-profile")]
+                cx.socks.profile.finish(batch, |p| &mut p.completions);
             }
             cx.socks.end_reads(reads);
 
             if delivered {
-                handler.after_completions(&mut cx);
+                profile!(cx.socks, handlers, handler.after_completions(&mut cx));
+            }
+            #[cfg(feature = "loop-profile")]
+            {
+                cx.socks.profile.finish(round, |p| &mut p.other);
+                cx.socks.profile.rounds += 1;
+                cx.meter.completed = cx.socks.profile;
             }
         }
     }
@@ -494,7 +523,7 @@ fn accept<H: Handler>(
         // `place` is called only for a listening socket with `Balance::Handler`.
         let place = |peer| {
             delivered = true;
-            handler.place(cx, index, peer)
+            profile!(cx.socks, handlers, handler.place(cx, index, peer))
         };
         match listening
             .listener
@@ -511,7 +540,7 @@ fn accept<H: Handler>(
             Accept::Failed(error) => {
                 let retry_at = Instant::now() + ACCEPT_RETRY_DELAY;
                 listening.retry = Some(cx.timers.set(Some(retry_at), Owner::ListenRetry(index)));
-                handler.accept_error(cx, index, error);
+                profile!(cx.socks, handlers, handler.accept_error(cx, index, error));
                 return true;
             }
         }
@@ -529,9 +558,13 @@ fn deliver<H: Handler>(
     stream: TcpStream,
 ) -> bool {
     match cx.adopt(stream) {
-        Ok(Some(sock)) => handler.accepted(cx, listener, sock),
+        Ok(Some(sock)) => profile!(cx.socks, handlers, handler.accepted(cx, listener, sock)),
         Ok(None) => return false,
-        Err(error) => handler.accept_error(cx, listener, error),
+        Err(error) => profile!(
+            cx.socks,
+            handlers,
+            handler.accept_error(cx, listener, error)
+        ),
     }
     true
 }
@@ -586,7 +619,7 @@ pub(crate) fn open_mail<H: Handler>(
                         again: true,
                     }),
                     Err(error) => {
-                        handler.accept_error(cx, number, error);
+                        profile!(cx.socks, handlers, handler.accept_error(cx, number, error));
                         opened = true;
                     }
                 }
@@ -597,7 +630,7 @@ pub(crate) fn open_mail<H: Handler>(
                 }
             }
             Ok(Mail::Message(message)) => {
-                handler.message(cx, message);
+                profile!(cx.socks, handlers, handler.message(cx, message));
                 opened = true;
             }
             // Empty. This thread's handle also holds a sending end, so the queue is never disconnected.

@@ -9,6 +9,18 @@
 //! - `run`: the loop of one thread (distributing accepts, timers, messages, stopping)
 //! - `wait`: a thread's seat (Poll, waker, message queue) and waiting in Poll
 
+// The expression can borrow the entire context, including the counters. Keep no borrow across it.
+macro_rules! profile {
+    ($socks:expr, $category:ident, $work:expr) => {{
+        #[cfg(feature = "loop-profile")]
+        let start = $socks.profile.start();
+        let result = $work;
+        #[cfg(feature = "loop-profile")]
+        $socks.profile.finish(start, |p| &mut p.$category);
+        result
+    }};
+}
+
 mod adaptive;
 pub(crate) mod listen;
 pub(crate) mod pool;

@@ -12,6 +12,7 @@ use std::io;
 use std::marker::PhantomData;
 use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::time::Instant;
 
 /// The default size of one buffer ([`Builder::buffer_size`](crate::Builder::buffer_size)).
 pub(crate) const DEFAULT_BUFFER_SIZE: usize = 16 * 1024;
@@ -285,6 +286,15 @@ pub struct BufferStats {
     /// handler holds the buffers those receives wait for, or dropped them without
     /// [`Context::release`](crate::Context::release).
     pub waiting: usize,
+    /// When the current uninterrupted wait for buffers began on this thread, or `None` if `waiting` is zero.
+    /// This measures how long the queue has been nonempty, not the wait of any one socket. Removing its head
+    /// does not restart the clock while another receive waits.
+    pub waiting_since: Option<Instant>,
+    /// Total buffers returned to this thread's pool through [`Buffers::release`] or
+    /// [`Context::release`](crate::Context::release), including buffers returned by the TLS and send helpers.
+    /// Does not count unused space offered to a read or memory released to the OS. Take differences between
+    /// snapshots to measure turnover; the same buffer can come back many times.
+    pub returned: u64,
     /// The number of the thread's buffers that are not free right now, whoever has them: handed out by a
     /// receive, taken with [`Context::alloc`](crate::Context::alloc), or being sent. It is the thread's buffer
     /// count minus the free count. A value that does not come back down when the thread is idle counts buffers

@@ -35,6 +35,7 @@ struct Inner {
     state: BufState,
     // Free buffers. Taken from the end and put at the end.
     free: FreeBufs,
+    returned: u64,
     // The accounting of receive buffers.
     recv_bufs: RecvBufs,
 }
@@ -56,6 +57,7 @@ impl Pool {
             inner: RefCell::new(Inner {
                 state: BufState::new(sizes.count),
                 free: FreeBufs::new(sizes, releases),
+                returned: 0,
                 recv_bufs: RecvBufs::new(sizes.count),
             }),
         })
@@ -84,7 +86,7 @@ impl Pool {
 
     /// Keep the snapshot inline so callers that read only one counter need not build the whole struct.
     #[inline]
-    pub(crate) fn stats(&self, waiting: usize) -> BufferStats {
+    pub(crate) fn stats(&self, waiting: usize, waiting_since: Option<Instant>) -> BufferStats {
         let inner = self.inner.borrow();
         let (held, deferred) = inner.recv_bufs.totals();
         let free = &inner.free;
@@ -93,6 +95,8 @@ impl Pool {
             limit: self.sizes.count,
             deferred,
             waiting,
+            waiting_since,
+            returned: inner.returned,
             in_use: self.sizes.count - free.len(),
             warm: free.warm(),
             keep: free.keep,
@@ -106,6 +110,22 @@ impl Pool {
 
     pub(crate) fn end_send(&self, bid: u16) {
         self.inner.borrow_mut().state.end_send(bid);
+    }
+
+    /// A buffer reserved for a read but never handed out as a `Buf` is not a return by a consumer.
+    pub(crate) fn unused(&self, bid: u16) {
+        self.put(bid, false);
+    }
+
+    fn put(&self, bid: u16, handed_out: bool) {
+        assert!(self.unborrowed(bid), "buffer {bid} released while borrowed");
+        let mut inner = self.inner.borrow_mut();
+        inner.state.give(bid);
+        if handed_out {
+            inner.recv_bufs.released(bid);
+            inner.returned += 1;
+        }
+        inner.free.push(bid);
     }
 
     /// Whether buffer `bid` is borrowed to write it (`Buffers::spare`, or the runtime reading into it).
@@ -135,12 +155,7 @@ impl BufferStore for Pool {
     }
 
     fn give(&self, bid: u16) {
-        // Returning a buffer while holding a borrow panics on the spot.
-        assert!(self.unborrowed(bid), "buffer {bid} released while borrowed");
-        let mut inner = self.inner.borrow_mut();
-        inner.state.give(bid);
-        inner.recv_bufs.released(bid);
-        inner.free.push(bid);
+        self.put(bid, true);
     }
 
     fn free(&self) -> usize {
