@@ -8,7 +8,7 @@
 
 use crate::common::{
     blocking_server, echo_until_closed, engines, matrix, Engine, Host, Job, Pki, Policy, Server,
-    Versions, CANCEL, NAME, TIMEOUT,
+    Versions, CANCEL, NAME, PLAIN, TIMEOUT,
 };
 use crate::migrate::{close, connected, echo};
 use corgio::tls::rustls::{self, Connection};
@@ -345,30 +345,39 @@ fn a_stream_with_a_send_in_flight_is_not_detached() {
 }
 
 // Defect this test catches: `detach` disarming a receive whose data the runtime already read and queued, so the
-// bytes would arrive for a dead socket, or leaving the stream without its receive after refusing. The stream holds
-// plaintext, so no receive is armed; more ciphertext waits in its socket. In one callback the handler reads the
-// plaintext, queues a completion with a `cancel_recv` that finds no receive (`Done(NotFound)`), and calls
-// `resume`, which arms the receive: that round reads the socket after the callback and queues the `Recv` behind
-// the `Done`. Inside the `Done`, `detach` must refuse. After `on_recv` the bytes are readable, and a second
-// `detach` succeeds.
+// bytes would arrive for a dead socket, or leaving the stream without its receive after refusing.
+// A peek sees the ciphertext before the runtime necessarily sees readability. While TLS holds the first
+// plaintext and has no receive armed, let a raw receive reach the buffer wait queue without reading any bytes.
+// Canceling it leaves the socket readable and queues Done. Returning the buffers and resuming TLS in the same
+// callback puts the TLS Recv behind Done. Inside Done, `detach` must refuse; after `on_recv` it must succeed.
 #[test]
 fn a_stream_whose_receive_completion_is_queued_is_not_detached() {
     let pki = Pki::new();
     for (engine, versions) in matrix() {
-        let (server, mut client, id) =
-            connected(Builder::new(), &pki, engine, versions, Policy::MANUAL);
+        let builder = Builder::new().buffer_memory(64 * 16 * 1024);
+        let (server, mut client, id) = connected(builder, &pki, engine, versions, Policy::MANUAL);
         client.write_all(b"first").unwrap();
         client.flush().unwrap();
         server.wait("the first plaintext", move |host| {
             let tls = host.conn(id).tls();
             tls.buffered_plaintext() == 5 && tls.in_flight() == 0
         });
+        server.call(move |host, cx| {
+            while let Some(buf) = cx.alloc() {
+                host.held.push(buf);
+            }
+            cx.recv(host.conn(id).sock, PLAIN);
+        });
         client.write_all(b"second").unwrap();
         client.flush().unwrap();
         let deadline = Instant::now() + TIMEOUT;
-        while server.call(move |host, cx| socket_empty(cx, host.conn(id).sock)) {
-            assert!(Instant::now() < deadline, "the second record never arrived");
-            thread::sleep(Duration::from_millis(1));
+        while server.call(move |host, cx| {
+            cx.buffer_stats().waiting == 0 || socket_empty(cx, host.conn(id).sock)
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "the raw receive never waited with data ready"
+            );
         }
         let (report, reported) = mpsc::channel();
         let first = server.call(move |host, cx| {
@@ -377,6 +386,8 @@ fn a_stream_whose_receive_completion_is_queued_is_not_detached() {
                 if token != id | CANCEL {
                     return true;
                 }
+                host.canceled.remove(&id).unwrap().unwrap();
+                assert_eq!(cx.buffer_stats().held, 1, "the TLS Recv was not queued");
                 report
                     .send(detach_to_thread_1(host, cx, id, Policy::ECHO).err())
                     .unwrap();
@@ -384,6 +395,9 @@ fn a_stream_whose_receive_completion_is_queued_is_not_detached() {
             }));
             let sock = host.conn(id).sock;
             cx.cancel_recv(sock, id | CANCEL);
+            for buf in host.held.drain(..) {
+                cx.release(buf);
+            }
             assert!(!host.conn(id).tls().resume(cx).unwrap().readable);
             first
         });
