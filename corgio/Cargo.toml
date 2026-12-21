@@ -113,4 +113,4 @@ required-features = ["rustls"]
 unused_dependencies = "allow"
 
 [package.metadata.docs.rs]
-features = ["aws-lc-rs", "openssl", "logging"]
+features = ["aws-lc-rs", "openssl", "logging", "loop-profile"]
