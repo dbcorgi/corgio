@@ -365,6 +365,8 @@ fn unused_buffer_memory_is_returned() {
         assert_eq!(stats.release, ReleaseStatus::Enabled);
         assert_eq!(stats.keep * buffer_size(cx), KEEP_MIN);
         assert_eq!(stats.warm, stats.keep);
+        #[cfg(feature = "loop-profile")]
+        assert!(cx.loop_profile().reclamation > Duration::ZERO);
         touch(cx, 2 * KEEP_MIN);
         let reused = cx.buffer_stats();
         assert_eq!(reused.warm * buffer_size(cx), 2 * KEEP_MIN);
