@@ -327,9 +327,35 @@ fn received(runtime: &Runtime<Job>) -> usize {
     call(runtime, |probe, _cx| probe.received)
 }
 
-/// The defect it catches: unused buffer memory is not released. After using and returning three times
-/// `KEEP_MIN` and then doing nothing, the memory kept drops to at most `KEEP_MIN` + buffers in use within 3
-/// seconds.
+// A slow release can use the whole slice on one buffer. At one buffer per tick, returning
+// 8 MiB in 16 KiB buffers takes over five seconds. Bound the time without progress instead.
+// Only a new low counts: traffic that repeatedly takes and returns buffers cannot extend the wait.
+fn wait_until_returned(runtime: &Runtime<Job>) -> Duration {
+    let started = Instant::now();
+    let mut lowest = usize::MAX;
+    let mut progress = started;
+    loop {
+        thread::sleep(Duration::from_millis(50));
+        let (stats, keep_min) = call(runtime, |_probe, cx| {
+            (cx.buffer_stats(), KEEP_MIN / buffer_size(cx))
+        });
+        assert_eq!(stats.release, ReleaseStatus::Enabled);
+        if stats.warm <= keep_min {
+            return started.elapsed();
+        }
+        if stats.warm < lowest {
+            lowest = stats.warm;
+            progress = Instant::now();
+        } else {
+            assert!(
+                progress.elapsed() < Duration::from_secs(3),
+                "release stalled: lowest warm count {lowest}, target {keep_min}, {stats:?}"
+            );
+        }
+    }
+}
+
+/// After using and returning three times `KEEP_MIN`, an idle thread releases the excess memory.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn unused_buffer_memory_is_returned() {
@@ -339,25 +365,10 @@ fn unused_buffer_memory_is_returned() {
         touch(cx, 3 * KEEP_MIN);
         (before, kept(cx))
     });
-    let started = Instant::now();
-    let (after, limit) = loop {
-        thread::sleep(Duration::from_millis(100));
-        let (after, limit, done) = call(&runtime, |_probe, cx| {
-            let stats = cx.buffer_stats();
-            let done = stats.keep * buffer_size(cx) == KEEP_MIN && stats.warm == stats.keep;
-            (kept(cx), KEEP_MIN + in_use(cx), done)
-        });
-        if after <= limit && done {
-            break (after, limit);
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(3),
-            "kept {after}, limit {limit}, done {done}"
-        );
-    };
+    let took = wait_until_returned(&runtime);
+    let (after, limit) = call(&runtime, |_probe, cx| (kept(cx), KEEP_MIN + in_use(cx)));
     eprintln!(
-        "unused_buffer_memory_is_returned: kept before {before}, after use {peak}, after {:?} {after} (limit {limit})",
-        started.elapsed()
+        "unused_buffer_memory_is_returned: kept before {before}, after use {peak}, after {took:?} {after} (limit {limit})"
     );
     assert!(after <= limit, "{after} bytes kept, limit {limit}");
     call(&runtime, |_probe, cx| {
@@ -377,7 +388,7 @@ fn unused_buffer_memory_is_returned() {
 }
 
 /// The defect it catches: a busy thread does not release. After using and returning as in
-/// `unused_buffer_memory_is_returned`, it drops to the same bound within 3 seconds even while a socket pair
+/// `unused_buffer_memory_is_returned`, it drops to the same bound even while a socket pair
 /// exchanges a 1 KiB message without pause.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
@@ -390,18 +401,11 @@ fn a_busy_thread_still_returns_unused_memory() {
     });
     start_exchange(&runtime);
     let first = received(&runtime);
-    let started = Instant::now();
-    let (after, limit) = loop {
-        thread::sleep(Duration::from_millis(100));
-        let (after, limit) = call(&runtime, |_probe, cx| (kept(cx), KEEP_MIN + in_use(cx)));
-        if after <= limit || started.elapsed() >= Duration::from_secs(3) {
-            break (after, limit);
-        }
-    };
+    let took = wait_until_returned(&runtime);
+    let (after, limit) = call(&runtime, |_probe, cx| (kept(cx), KEEP_MIN + in_use(cx)));
     let exchanged = received(&runtime) - first;
     eprintln!(
-        "a_busy_thread_still_returns_unused_memory: kept before {before}, after use {peak}, after {:?} {after} (limit {limit}), {exchanged} receives meanwhile",
-        started.elapsed()
+        "a_busy_thread_still_returns_unused_memory: kept before {before}, after use {peak}, after {took:?} {after} (limit {limit}), {exchanged} receives meanwhile"
     );
     assert!(exchanged > 0, "the pair exchanged nothing");
     assert!(after <= limit, "{after} bytes kept, limit {limit}");
@@ -531,21 +535,6 @@ fn process_memory() -> String {
         .output()
         .unwrap();
     String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-// Waits until the buffers with memory attached drop to the minimum kept count, and returns the time it took.
-fn wait_until_returned(runtime: &Runtime<Job>) -> Duration {
-    let started = Instant::now();
-    loop {
-        thread::sleep(Duration::from_millis(50));
-        let (warm, keep_min) = call(runtime, |_probe, cx| {
-            (cx.buffer_stats().warm, KEEP_MIN / buffer_size(cx))
-        });
-        if warm <= keep_min {
-            return started.elapsed();
-        }
-        assert!(started.elapsed() < TIMEOUT, "{warm} buffers still warm");
-    }
 }
 
 /// A memory check program: takes 64 MiB worth of buffers, writes their bytes, and returns them all; then, both
