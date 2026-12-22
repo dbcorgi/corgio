@@ -236,7 +236,10 @@ fn a_receive_waiting_for_buffers_is_disarmed() {
     });
     wait_for_waiting(&server, 1);
     let (disarmed, stats) = server.call(0, move |_t, cx| {
-        (kind(cx.disarm_recv(sock)), cx.buffer_stats())
+        assert!(cx.recv_waiting_since(sock).unwrap().is_some());
+        let result = kind(cx.disarm_recv(sock));
+        assert_eq!(cx.recv_waiting_since(sock).unwrap(), None);
+        (result, cx.buffer_stats())
     });
     assert_eq!(disarmed, Ok(()));
     assert_eq!((stats.waiting, stats.waiting_since), (0, None));

@@ -68,8 +68,9 @@ use std::cell::{Ref, RefMut};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind, IoSlice, IoSliceMut, Read, Write};
 use std::net::{Shutdown, SocketAddr};
+use std::num::NonZeroU64;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // The maximum number of buffers one read fills: the upper bound of bytes read at once divided by the lower
 // bound of the buffer size (`buf::Sizes`).
@@ -229,6 +230,9 @@ impl Waiter for Entry {
 struct Link {
     prev: Option<Sock>,
     next: Option<Sock>,
+    // The queue start stays fixed even when its head changes. Store nanoseconds from that start
+    // plus one so Option<Link> can use zero for None without growing every socket's entry.
+    offset: NonZeroU64,
 }
 
 /// A value of the socket table that can be in the wait queue: its place there, `None` when not in it.
@@ -248,6 +252,11 @@ struct WaitList {
 }
 
 impl WaitList {
+    fn joined(&self, link: &Link) -> Instant {
+        self.since.expect("a queued socket has a queue start")
+            + Duration::from_nanos(link.offset.get() - 1)
+    }
+
     fn link<T: Waiter>(table: &mut Slab<T>, sock: Sock) -> &mut Option<Link> {
         table
             .get_mut(sock.key())
@@ -263,19 +272,19 @@ impl WaitList {
     }
 
     /// Puts the live socket `sock`, not in the queue, at the back.
-    fn push_back<T: Waiter>(&mut self, table: &mut Slab<T>, sock: Sock) {
+    fn push_back<T: Waiter>(&mut self, table: &mut Slab<T>, sock: Sock, now: Instant) {
         let link = Self::link(table, sock);
         assert!(link.is_none(), "the socket is already waiting");
+        let start = *self.since.get_or_insert(now);
+        let nanos = now.saturating_duration_since(start).as_nanos();
         *link = Some(Link {
             prev: self.tail,
             next: None,
+            offset: NonZeroU64::new(u64::try_from(nanos + 1).unwrap_or(u64::MAX)).unwrap(),
         });
         match self.tail {
             Some(tail) => Self::linked(table, tail).next = Some(sock),
-            None => {
-                self.head = Some(sock);
-                self.since = Some(Instant::now());
-            }
+            None => self.head = Some(sock),
         }
         self.tail = Some(sock);
         self.len += 1;
@@ -290,7 +299,7 @@ impl WaitList {
 
     /// Takes the live socket `sock` out if it is in the queue.
     fn remove<T: Waiter>(&mut self, table: &mut Slab<T>, sock: Sock) {
-        let Some(Link { prev, next }) = Self::link(table, sock).take() else {
+        let Some(Link { prev, next, .. }) = Self::link(table, sock).take() else {
             return;
         };
         match prev {
@@ -847,7 +856,9 @@ impl Socks {
             // Sockets still wait only when no more than the reserve is free (or the round is full, ended above), so
             // this socket goes behind them whenever any wait.
             if self.pool.free() <= RESERVED_BUFS {
-                self.waiting.push_back(&mut self.table, sock);
+                // Read the clock only on entry to the buffer wait queue, not on ordinary reads.
+                self.waiting
+                    .push_back(&mut self.table, sock, Instant::now());
                 self.pool.recv_bufs().defer();
                 continue;
             }
@@ -1223,6 +1234,11 @@ impl Engine for Socks {
     fn buffer_stats(&self) -> BufferStats {
         self.pool.stats(self.waiting.len, self.waiting.since)
     }
+
+    fn recv_waiting_since(&self, sock: Sock) -> io::Result<Option<Instant>> {
+        let entry = self.table.get(sock.key()).ok_or_else(not_found)?;
+        Ok(entry.waiting.as_ref().map(|link| self.waiting.joined(link)))
+    }
 }
 
 #[cfg(test)]
@@ -1270,10 +1286,14 @@ mod tests {
         let mut table = Slab::new();
         let [a, b, c, d, e] = std::array::from_fn(|_| Sock::from_key(table.insert(None)));
         let mut list = WaitList::default();
-        list.push_back(&mut table, a);
+        assert_eq!(
+            std::mem::size_of::<Option<Link>>(),
+            3 * std::mem::size_of::<Sock>()
+        );
+        list.push_back(&mut table, a, Instant::now());
         let since = list.since.unwrap();
         for sock in [b, c, d, e] {
-            list.push_back(&mut table, sock);
+            list.push_back(&mut table, sock, since);
         }
         assert_eq!(order(&list, &mut table), [a, b, c, d, e]);
 
@@ -1289,15 +1309,19 @@ mod tests {
         assert_eq!(order(&list, &mut table), [b, d]);
 
         // A removed socket goes to the back again.
-        list.push_back(&mut table, c);
-        list.push_back(&mut table, a);
+        let later = since + Duration::from_secs(5);
+        list.push_back(&mut table, c, later);
+        list.push_back(&mut table, a, later);
+        assert_eq!(list.joined(WaitList::linked(&mut table, a)), later);
         assert_eq!(order(&list, &mut table), [b, d, c, a]);
         assert_eq!(list.pop_front(&mut table), Some(b));
         list.remove(&mut table, a);
         assert_eq!(order(&list, &mut table), [d, c]);
-        list.push_back(&mut table, e);
+        list.push_back(&mut table, e, later);
         assert_eq!(order(&list, &mut table), [d, c, e]);
         assert_eq!(list.since, Some(since));
+        assert_eq!(list.joined(WaitList::linked(&mut table, d)), since);
+        assert_eq!(list.joined(WaitList::linked(&mut table, c)), later);
 
         // Emptied from both ends, it takes sockets again from the start.
         assert_eq!(list.pop_front(&mut table), Some(d));
@@ -1307,7 +1331,7 @@ mod tests {
         assert_eq!(list.pop_front(&mut table), None);
         assert_eq!(list.since, None);
         let restart = Instant::now();
-        list.push_back(&mut table, b);
+        list.push_back(&mut table, b, restart);
         assert!(list.since.unwrap() >= restart);
         assert_eq!(order(&list, &mut table), [b]);
     }

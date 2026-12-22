@@ -7,6 +7,7 @@ use crate::sock::{Sock, SocketRef};
 use std::cell::{Ref, RefMut};
 use std::io;
 use std::net::SocketAddr;
+use std::time::Instant;
 
 /// How long a receive stays armed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +95,8 @@ pub(crate) trait Engine {
 
     /// The buffer metrics of the whole thread.
     fn buffer_stats(&self) -> BufferStats;
+
+    fn recv_waiting_since(&self, sock: Sock) -> io::Result<Option<Instant>>;
 }
 
 /// The store of a thread's buffers.
