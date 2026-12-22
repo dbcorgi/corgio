@@ -30,6 +30,10 @@ fn a_receive_without_buffers_waits_and_reads_once_buffers_come_back() {
     let stats = wait_for_waiting(&server, 1);
     assert_eq!(stats.deferred, 1);
     let since = stats.waiting_since.unwrap();
+    assert_eq!(
+        server.call(0, move |_, cx| cx.recv_waiting_since(sock).unwrap()),
+        Some(since)
+    );
     assert!(server.quiet(Duration::from_millis(100)).is_none());
 
     // Returning only the reserve does not wake it.
@@ -51,7 +55,8 @@ fn a_receive_without_buffers_waits_and_reads_once_buffers_come_back() {
         Seen::Recv(1, Ok(Some(bytes)), true) => assert_eq!(bytes, b"data"),
         other => panic!("{other:?}"),
     }
-    let stats = server.call(0, |t, cx| {
+    let stats = server.call(0, move |t, cx| {
+        assert_eq!(cx.recv_waiting_since(sock).unwrap(), None);
         for buf in t.held.drain(..) {
             cx.release(buf);
         }
@@ -535,18 +540,27 @@ fn end_a_receive(hold: bool) -> Vec<Seen> {
     let waiting = usize::from(hold);
     wait_for_waiting(&server, waiting);
     let detached = server.call(0, move |_t, cx| {
+        assert_eq!(cx.recv_waiting_since(sock).unwrap().is_some(), hold);
         cx.detach(sock).map(drop).map_err(|e| e.kind())
     });
     assert_eq!(detached, Err(ErrorKind::ResourceBusy));
     let mut seen = Vec::new();
     server.call(0, move |_t, cx| cx.cancel_recv(sock, 2));
     seen.extend([server.next(), server.next()]);
-    let canceled = server.call(0, |_t, cx| cx.buffer_stats());
+    let canceled = server.call(0, move |_t, cx| {
+        assert_eq!(cx.recv_waiting_since(sock).unwrap(), None);
+        cx.buffer_stats()
+    });
     assert_eq!((canceled.waiting, canceled.waiting_since), (0, None));
     server.call(0, move |_t, cx| cx.recv_vectored(sock, 3));
     wait_for_waiting(&server, waiting);
     server.call(0, move |_t, cx| {
+        assert_eq!(cx.recv_waiting_since(sock).unwrap().is_some(), hold);
         cx.close(sock, 4);
+        assert_eq!(
+            cx.recv_waiting_since(sock).unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
     });
     seen.extend([server.next(), server.next()]);
     let stats = server.call(0, |t, cx| {

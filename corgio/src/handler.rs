@@ -690,6 +690,22 @@ impl<M> Context<'_, M> {
         self.socks.buffer_stats()
     }
 
+    /// When this socket's current wait for receive buffers began, or `None` if it is not in the
+    /// buffer wait queue. Waiting for network data does not count. Leaving the queue does not
+    /// imply that data arrived: the read can still block, or the receive can be cancelled or
+    /// disarmed. Check [`Completion::Recv`] for the result.
+    ///
+    /// To avoid scanning sockets on a healthy thread, check [`BufferStats::waiting`] first.
+    /// The start can be later than this round's cached [`Self::now`]; use
+    /// `cx.now().saturating_duration_since(start)` to measure the wait.
+    ///
+    /// # Errors
+    ///
+    /// [`NotFound`](io::ErrorKind::NotFound) for a closed or detached socket.
+    pub fn recv_waiting_since(&self, sock: Sock) -> io::Result<Option<Instant>> {
+        self.socks.recv_waiting_since(sock)
+    }
+
     /// The statistics of this thread's event loop: rounds run (`rounds`), total time waited in Poll (`asleep`),
     /// and the longest time one round worked since the previous call (`longest_round`), which this call sets back
     /// to zero. `rounds` and `asleep` only grow; take differences over an interval. Share of the time working =
