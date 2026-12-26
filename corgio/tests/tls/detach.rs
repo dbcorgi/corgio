@@ -138,7 +138,7 @@ fn finish(server: &Server, id: u64, peer: Peer, echoed: usize) {
     assert_eq!(peer.join().unwrap().unwrap(), echoed);
 }
 
-// Defect this test catches: `detach` refusing an idle server-side stream, or the stream made from its parts on
+// Defect this test catches: `detach` refusing an idle server-side stream, or the stream attached on
 // another thread unable to receive or send. Thread 0 echoes, the stream moves in one call, thread 1 echoes and
 // closes, and the bytes on both sides are exact.
 #[test]
@@ -421,6 +421,29 @@ fn a_stream_whose_receive_completion_is_queued_is_not_detached() {
         close(&server, &mut client, id);
         let got = server.call_on(1, move |host, _cx| host.conn(id).got.clone());
         assert_eq!(got, b"after", "{engine:?} {versions:?}");
+        server.stop();
+    }
+}
+
+#[test]
+fn an_attached_stream_does_not_reopen_a_closed_write_side() {
+    let pki = Pki::new();
+    for (engine, versions) in matrix() {
+        let (server, mut client, id) =
+            connected(Builder::new(), &pki, engine, versions, Policy::MANUAL);
+        server.call(move |host, cx| host.conn(id).tls().close_write(cx).unwrap());
+        assert_eq!(client.read(&mut [0]).unwrap(), 0);
+        server.wait("write shutdown", move |host| host.conn(id).done.is_some());
+        let (id, _) = move_idle(&server, id, Policy::MANUAL);
+        server.call_on(1, move |host, cx| {
+            let tls = host.conn(id).tls();
+            assert_eq!(
+                tls.write(cx, b"x").unwrap_err().kind(),
+                ErrorKind::BrokenPipe
+            );
+            assert_eq!(tls.in_flight(), 1);
+        });
+        drop(client);
         server.stop();
     }
 }

@@ -1,6 +1,6 @@
 //! The TLS stream on runtime buffers, [`TlsStream`], and the progress reported to the handler, [`Progress`].
 
-use crate::engine::BufferStore;
+use crate::engine::{BufferStore, Detach};
 use crate::sock::{is_no_buffers, no_buffers, Sock};
 #[cfg(feature = "rustls")]
 use crate::tls::engine::tls_error;
@@ -406,13 +406,13 @@ impl TlsStream {
     /// ciphertext that the session had no room for: those bytes cannot go into a session again, so the stream
     /// cannot continue on another thread; release the buffers and close the socket.
     ///
-    /// Either way, on the other thread, attach the `TcpStream` with
+    /// For these raw parts only, on the other thread, attach the `TcpStream` with
     /// [`attach_nonblocking`](Context::attach_nonblocking) and pass its number as `sock` with the session.
     /// `token` is the new stream token.
     ///
     /// The session keeps everything it had: plaintext not yet read, ciphertext not yet sent, plaintext the
     /// OpenSSL engine holds back during a renegotiation, the peer's `close_notify` if it came, and the buffer limit.
-    /// `start` arms the receive and sends the ciphertext the session holds. When the handshake finished before
+    /// `start` sends pending ciphertext and arms a receive if the session wants input. When the handshake finished before
     /// the move, `start` does not report [`Progress::established_now`]; it reports [`Progress::readable`] when
     /// the session holds plaintext or the peer's `close_notify`.
     ///
@@ -818,9 +818,8 @@ impl TlsStream {
         (self.sock, self.session.into_session(), self.held.into())
     }
 
-    /// Takes an idle stream off this thread, in one call: disarms the stream's receive
-    /// ([`disarm_recv`](Context::disarm_recv)) if one is armed, splits the stream, and
-    /// [`detach`](Context::detach)es the socket. Send the [`DetachedTls`] to the other thread, call
+    /// Detaches an idle stream, taking back any armed receive only when the socket leaves this thread.
+    /// Send the [`DetachedTls`] to the other thread, call
     /// [`DetachedTls::attach`] there and then [`start`](TlsStream::start).
     ///
     /// Plaintext the session holds does not make it refuse: the session carries it, and the new stream's `start`
@@ -855,8 +854,8 @@ impl TlsStream {
     /// passed on ended the stream. The receive the stream arms after `on_recv` can complete before the next call,
     /// so with a peer that keeps sending, it may keep refusing.
     ///
-    /// [`DetachError::Retained`] gives back the stream on its original socket, with its receive restored
-    /// if it had one. Continue driving it with the same token; do not call `start` again.
+    /// [`DetachError::Retained`] keeps the original socket, receive and position in the buffer wait queue.
+    /// Continue driving it with the same token; do not call `start` again.
     ///
     /// [`DetachError::Closed`] means the number was already dead or the registration could not be restored.
     /// Either way the number is dead, and the stream and its session are dropped.
@@ -865,35 +864,30 @@ impl TlsStream {
     /// `on_recv`, the receive cannot be disarmed and `detach` gives `Busy`; after it, the stream has ended and
     /// `detach` gives `Ended`. A send in flight at the close ends the same way, through `on_sent`.
     pub fn detach<M>(self, cx: &mut Context<'_, M>) -> Result<DetachedTls, DetachError> {
-        // Both are checked before the receive is disarmed, so that a refusal leaves the stream with its receive. A
-        // receive error is recorded only with `recv_ended`, and a send error only with `send_failed`.
+        // A receive error is recorded only with `recv_ended`, and a send error only with `send_failed`.
         if self.recv_ended || self.send_failed {
             return Err(DetachError::Ended(Box::new(self)));
         }
         if self.out.is_some() || self.shutting || !self.held.is_empty() {
             return Err(DetachError::Busy(Box::new(self)));
         }
-        if self.receiving && cx.disarm_recv(self.sock).is_err() {
-            return Err(DetachError::Busy(Box::new(self)));
-        }
-        match cx.detach(self.sock) {
-            Ok(stream) => Ok(DetachedTls {
+        match cx.detach_inner(self.sock, self.receiving.then_some(self.token)) {
+            Detach::Detached(stream) => Ok(DetachedTls {
                 stream,
                 session: self.session,
                 plaintext: self.plaintext,
                 peer_closed: self.peer_closed,
                 sending: self.sending,
             }),
-            Err(crate::DetachError::Retained(error)) => {
-                if self.receiving {
-                    cx.recv_read(self.sock, self.token);
-                }
-                Err(DetachError::Retained {
-                    error,
-                    stream: Box::new(self),
-                })
-            }
-            Err(crate::DetachError::Closed(error)) => Err(DetachError::Closed(error)),
+            // A read has already ended but its last completion (possibly from close) is still queued.
+            Detach::Dead if self.receiving => Err(DetachError::Busy(Box::new(self))),
+            Detach::Dead => Err(DetachError::Closed(crate::sock::not_found())),
+            Detach::Busy => Err(DetachError::Busy(Box::new(self))),
+            Detach::Retained(error) => Err(DetachError::Retained {
+                error,
+                stream: Box::new(self),
+            }),
+            Detach::Closed(error) => Err(DetachError::Closed(error)),
         }
     }
 
