@@ -244,7 +244,11 @@ fn an_idle_server_stream_moves_with_detach() {
         let (server, mut client, id) =
             connected(Builder::new(), &pki, engine, versions, Policy::ECHO);
         echo(&mut client, b"before");
+        server.call(move |host, cx| assert!(host.conn(id).tls().recv_armed(cx)));
         let (id, _) = move_idle(&server, id, Policy::ECHO);
+        server.call_on(1, move |host, cx| {
+            assert!(host.conn(id).tls().recv_armed(cx))
+        });
         echo(&mut client, b"after");
         close(&server, &mut client, id);
         let got = server.call_on(1, move |host, _cx| host.conn(id).got.clone());
@@ -501,6 +505,7 @@ fn a_stream_whose_receive_completion_is_queued_is_not_detached() {
                 }
                 host.canceled.remove(&id).unwrap().unwrap();
                 assert_eq!(cx.buffer_stats().held, 1, "the TLS Recv was not queued");
+                assert!(!host.conn(id).tls().recv_armed(cx));
                 report
                     .send(detach_to_thread_1(host, cx, id, Policy::ECHO).err())
                     .unwrap();
@@ -528,6 +533,7 @@ fn a_stream_whose_receive_completion_is_queued_is_not_detached() {
             assert_eq!(read_all(host, id), b"second");
             assert!(!host.conn(id).tls().resume(cx).unwrap().readable);
             assert_eq!(host.conn(id).tls().in_flight(), 1);
+            assert!(host.conn(id).tls().recv_armed(cx));
             detach_to_thread_1(host, cx, id, Policy::ECHO).expect("the second detach refused")
         });
         let (id, _) = moved.recv_timeout(TIMEOUT).unwrap();
@@ -535,6 +541,61 @@ fn a_stream_whose_receive_completion_is_queued_is_not_detached() {
         close(&server, &mut client, id);
         let got = server.call_on(1, move |host, _cx| host.conn(id).got.clone());
         assert_eq!(got, b"after", "{engine:?} {versions:?}");
+        server.stop();
+    }
+}
+
+#[test]
+fn recv_armed_preserves_a_buffer_wait_and_ends_before_close_delivery() {
+    let pki = Pki::new();
+    for (engine, versions) in matrix() {
+        let builder = Builder::new().buffer_memory(64 * 16 * 1024);
+        let (server, mut client, id) = connected(builder, &pki, engine, versions, Policy::MANUAL);
+        server.wait("idle receive", move |host| {
+            host.conn(id).tls().in_flight() == 1
+        });
+        server.call(move |host, cx| {
+            while let Some(buf) = cx.alloc() {
+                host.held.push(buf);
+            }
+        });
+        client.write_all(b"waiting").unwrap();
+        client.flush().unwrap();
+        let deadline = Instant::now() + TIMEOUT;
+        while !server.call(move |host, cx| {
+            let tls = host.conn(id).tls();
+            let Some(since) = cx.recv_waiting_since(tls.sock()).unwrap() else {
+                return false;
+            };
+            assert!(tls.recv_armed(cx));
+            assert_eq!(cx.recv_waiting_since(tls.sock()).unwrap(), Some(since));
+            for buf in host.held.drain(..) {
+                cx.release(buf);
+            }
+            true
+        }) {
+            assert!(
+                Instant::now() < deadline,
+                "receive never waited for a buffer"
+            );
+            thread::yield_now();
+        }
+        server.wait("plaintext", move |host| {
+            host.conn(id).tls().buffered_plaintext() == 7
+        });
+        server.call(move |host, cx| {
+            assert!(!host.conn(id).tls().recv_armed(cx));
+            assert_eq!(read_all(host, id), b"waiting");
+            host.conn(id).tls().resume(cx).unwrap();
+            assert!(host.conn(id).tls().recv_armed(cx));
+            host.close(cx, id);
+            let tls = host.conn(id).tls();
+            assert_eq!(tls.in_flight(), 1);
+            assert!(!tls.recv_armed(cx));
+        });
+        server.wait("close and canceled receive", move |host| {
+            host.closed.contains_key(&id) && host.conn(id).tls().in_flight() == 0
+        });
         server.stop();
     }
 }
@@ -613,6 +674,7 @@ fn a_stream_whose_tcp_stream_ended_is_not_detached() {
         server.wait("the end of the TCP stream", move |host| {
             host.conn(id).tls().in_flight() == 0
         });
+        server.call(move |host, cx| assert!(!host.conn(id).tls().recv_armed(cx)));
         let read = refused_then_read(&server, id);
         assert_eq!(
             read,
@@ -640,6 +702,7 @@ fn a_stream_whose_receive_failed_is_not_detached() {
         server.wait("the receive error", move |host| {
             host.conn(id).tls().in_flight() == 0
         });
+        server.call(move |host, cx| assert!(!host.conn(id).tls().recv_armed(cx)));
         let read = refused_then_read(&server, id);
         assert_eq!(
             read,

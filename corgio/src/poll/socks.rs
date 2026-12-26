@@ -259,6 +259,13 @@ struct Entry {
 }
 
 impl Entry {
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
+    fn read_armed(&self, token: u64) -> bool {
+        self.recv
+            .as_ref()
+            .is_some_and(|recv| recv.arm == Arm::Read && recv.token == token)
+    }
+
     // Claims one place in the read queue. A socket waiting for a buffer already has a place of its own.
     fn queue_read(&mut self) -> bool {
         if self.recv.is_some() && self.readable && !self.queued && self.waiting.is_none() {
@@ -1152,11 +1159,12 @@ impl Engine for Socks {
         };
         // An armed TLS read has not produced any completions yet. Keep it and its place in the
         // buffer queue until the socket actually leaves: a failed move must not restart its wait.
-        let ready = match (&entry.recv, read) {
-            (None, None) => true,
+        let ready = match read {
+            None => entry.recv.is_none(),
             #[cfg(any(feature = "rustls", feature = "openssl"))]
-            (Some(recv), Some(token)) => recv.arm == Arm::Read && recv.token == token,
-            _ => false,
+            Some(token) => entry.read_armed(token),
+            #[cfg(not(any(feature = "rustls", feature = "openssl")))]
+            Some(_) => false,
         };
         if !ready || entry.send.pending || entry.connect.is_some() {
             return Detach::Busy;
@@ -1345,6 +1353,13 @@ impl Engine for Socks {
     fn recv_waiting_since(&self, sock: Sock) -> io::Result<Option<Instant>> {
         let entry = self.table.get(sock.key()).ok_or_else(not_found)?;
         Ok(entry.waiting.as_ref().map(|link| self.waiting.joined(link)))
+    }
+
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
+    fn read_armed(&self, sock: Sock, token: u64) -> bool {
+        self.table
+            .get(sock.key())
+            .is_some_and(|entry| entry.read_armed(token))
     }
 }
 
@@ -1613,12 +1628,18 @@ mod tests {
         let since = socks.recv_waiting_since(a).unwrap().unwrap();
         let before = socks.buffer_stats();
         assert_eq!(before.waiting, 2);
+        assert!(socks.read_armed(a, 11));
+        assert!(!socks.read_armed(a, 12));
+        assert!(socks.read_armed(b, 12));
+        assert_eq!(socks.recv_waiting_since(a).unwrap(), Some(since));
         FAIL.set(Some(Fail::Deregister));
         assert!(matches!(socks.detach(a, Some(11)), Detach::Retained(_)));
         assert_eq!(socks.recv_waiting_since(a).unwrap(), Some(since));
         assert_eq!(socks.buffer_stats().waiting_since, before.waiting_since);
         pool.give(held.pop().unwrap());
         socks.read_round();
+        assert!(!socks.read_armed(a, 11));
+        assert!(socks.read_armed(b, 12));
         let first = socks.pop().unwrap();
         assert_eq!(first.token, 11);
         assert_eq!(socks.buffer_stats().deferred, before.deferred);
@@ -1626,6 +1647,10 @@ mod tests {
             panic!("expected the first waiting TLS read");
         };
         assert!(matches!(socks.detach(b, Some(12)), Detach::Detached(_)));
+        assert!(!socks.read_armed(b, 12));
+        socks.recv(a, 11, Arm::Buffer);
+        assert!(!socks.read_armed(a, 11));
+        socks.disarm_recv(a).unwrap();
         assert_eq!(socks.buffer_stats().waiting, 0);
         pool.give(buf.bid);
         for bid in held {

@@ -774,6 +774,17 @@ impl TlsStream {
         usize::from(self.receiving) + usize::from(self.out.is_some()) + usize::from(self.shutting)
     }
 
+    /// Whether this stream's receive is still armed, including while it waits for a buffer.
+    /// Pass the context of the thread that owns the stream.
+    ///
+    /// Unlike [`in_flight`](Self::in_flight), this excludes a read whose completions are queued,
+    /// even if only part of the read has been delivered. It is also false after the socket closes.
+    /// This query leaves the receive and its place in the buffer queue unchanged. It does not check
+    /// for bytes in the OS socket or tell whether the connection is safe to reuse.
+    pub fn recv_armed<M>(&self, cx: &Context<'_, M>) -> bool {
+        self.receiving && cx.read_armed(self.sock, self.token)
+    }
+
     /// Whether the handshake has not finished yet.
     pub fn is_handshaking(&self) -> bool {
         self.session.is_handshaking()

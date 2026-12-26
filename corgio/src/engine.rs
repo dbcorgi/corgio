@@ -107,6 +107,9 @@ pub(crate) trait Engine {
     fn buffer_stats(&self) -> BufferStats;
 
     fn recv_waiting_since(&self, sock: Sock) -> io::Result<Option<Instant>>;
+
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
+    fn read_armed(&self, sock: Sock, token: u64) -> bool;
 }
 
 /// The store of a thread's buffers.

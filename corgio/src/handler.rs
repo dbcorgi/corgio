@@ -706,6 +706,11 @@ impl<M> Context<'_, M> {
         self.socks.recv_waiting_since(sock)
     }
 
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
+    pub(crate) fn read_armed(&self, sock: Sock, token: u64) -> bool {
+        self.socks.read_armed(sock, token)
+    }
+
     /// The statistics of this thread's event loop: rounds run (`rounds`), total time waited in Poll (`asleep`),
     /// and the longest time one round worked since the previous call (`longest_round`), which this call sets back
     /// to zero. `rounds` and `asleep` only grow; take differences over an interval. Share of the time working =

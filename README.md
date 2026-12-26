@@ -943,6 +943,7 @@ For full isolation, start one `Runtime` per class, each with its own listening s
 | `write(cx, buf)` / `flush(cx)` | Writes plaintext and sends the ciphertext. `write` returns `WouldBlock` when the session's pending ciphertext reaches the buffer limit (64 KiB by default, `set_buffer_limit`). |
 | `close_write(cx)` | Ends sending. TCP FIN goes out after the preceding ciphertext and `close_notify` (the TLS alert saying there is no more data to send) have all gone out; the result comes through `on_done`. |
 | `in_flight()` | Requests with the stream's token whose last completion has not come yet. |
+| `recv_armed(cx)` | Checks whether the owning thread still has this stream's receive armed, including while waiting for a buffer. False once the runtime has read data, EOF or an error for it, even before the last completion arrives. This does not consume input, disturb queue order or guarantee the peer is alive. |
 | `is_handshaking()` | Whether the handshake has not finished yet. |
 | `buffered_plaintext()` | Plaintext bytes the session has decrypted and `read` has not yet returned. |
 | `connection()` | The session, as `SessionRef::Rustls(&rustls::Connection)` or `SessionRef::Openssl(&SslRef)` (or with `.rustls()` / `.openssl()`). Read handshake results such as protocol version, cipher suite, ALPN, peer certificates, and SNI here. |
