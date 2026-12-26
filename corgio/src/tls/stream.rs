@@ -16,7 +16,7 @@ use crate::tls::rustls::pki_types::ServerName;
 use crate::tls::rustls::{ClientConfig, ClientConnection, ServerConfig, ServerConnection};
 #[cfg(feature = "rustls")]
 use crate::tls::DEFAULT_BUFFER_LIMIT;
-use crate::{Buf, Context};
+use crate::{AttachError, Buf, Context};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 #[cfg(feature = "rustls")]
@@ -199,6 +199,54 @@ pub struct TlsStream {
     send_failed: bool,
 }
 
+/// A socket and its TLS state in transit between threads. Created only by [`TlsStream::detach`].
+/// It owns no thread-local buffers. Dropping it closes the connection.
+#[derive(Debug)]
+pub struct DetachedTls {
+    stream: std::net::TcpStream,
+    session: Engine,
+    plaintext: usize,
+    peer_closed: bool,
+    sending: Sending,
+}
+
+impl DetachedTls {
+    /// Registers the connection and binds its TLS state to the new number and token. This neither
+    /// runs the TLS engine nor issues any I/O. Call [`TlsStream::start`] once ready to take over.
+    ///
+    /// # Errors
+    ///
+    /// [`AttachError::Rejected`] returns the entire connection, including unread plaintext and unsent
+    /// ciphertext, for another attach attempt. [`AttachError::Closed`] is final.
+    pub fn attach<M>(
+        self,
+        cx: &mut Context<'_, M>,
+        token: u64,
+    ) -> Result<TlsStream, AttachError<Box<Self>>> {
+        let sock = match cx.attach_nonblocking(self.stream) {
+            Ok(sock) => sock,
+            Err(AttachError::Rejected { error, stream }) => {
+                return Err(AttachError::Rejected {
+                    error,
+                    stream: Box::new(Self { stream, ..self }),
+                });
+            }
+            Err(AttachError::Closed(error)) => return Err(AttachError::Closed(error)),
+        };
+        let mut tls = TlsStream::unstarted(sock, self.session, token);
+        tls.plaintext = self.plaintext;
+        tls.peer_closed = self.peer_closed;
+        tls.sending = self.sending;
+        Ok(tls)
+    }
+
+    /// Splits the connection for use outside the runtime. For a move between runtime threads use
+    /// [`attach`](Self::attach) instead: the raw session does not carry the stream's write shutdown state.
+    pub fn into_parts(self) -> (std::net::TcpStream, Session) {
+        (self.stream, self.session.into_session())
+    }
+}
+
 impl TlsStream {
     /// Creates the TLS server side on the accepted connection `sock`. This call puts no requests on the socket.
     /// After creating it, call [`start`](TlsStream::start).
@@ -333,9 +381,8 @@ impl TlsStream {
     /// Makes a stream from a socket number and a session, to carry a connection to another thread. This call puts
     /// no requests on the socket. After it, call [`start`](TlsStream::start).
     ///
-    /// An idle stream is moved with [`detach`](TlsStream::detach) on the thread that has the stream: it returns
-    /// the `TcpStream` and the [`Session`] to send to the other thread in a message. When it refuses, pass on
-    /// the completions with the stream token as usual and call it again.
+    /// For idle streams use [`TlsStream::detach`] and [`DetachedTls::attach`] instead. They keep the socket and
+    /// session together on a rejected attach and do not reprocess the session.
     ///
     /// A stream that is not idle (it holds ciphertext the session had no room for, or its peer keeps sending) is
     /// moved with these steps, on the thread that has the stream:
@@ -395,15 +442,8 @@ impl TlsStream {
         TlsStream::new(sock, Engine::from_session(session), &[], token)
     }
 
-    // Builds the stream on `session` and feeds `prefix` to it. The session's buffer limit is left as it is: a new
-    // session comes with `DEFAULT_BUFFER_LIMIT`, and one from `from_parts` keeps its own.
-    fn new(
-        sock: Sock,
-        session: Engine,
-        prefix: &[u8],
-        token: u64,
-    ) -> Result<TlsStream, StartError> {
-        let mut stream = TlsStream {
+    fn unstarted(sock: Sock, session: Engine, token: u64) -> Self {
+        Self {
             sock,
             session,
             token,
@@ -419,7 +459,17 @@ impl TlsStream {
             recv_error: None,
             send_error: None,
             send_failed: false,
-        };
+        }
+    }
+
+    // A new session or raw parts need processing. A detached stream already carries the processed state.
+    fn new(
+        sock: Sock,
+        session: Engine,
+        prefix: &[u8],
+        token: u64,
+    ) -> Result<TlsStream, StartError> {
+        let mut stream = Self::unstarted(sock, session, token);
         // The session takes only a little at a time, so this feeds and processes until everything is in.
         let mut rest = prefix;
         while !rest.is_empty() {
@@ -770,9 +820,8 @@ impl TlsStream {
 
     /// Takes an idle stream off this thread, in one call: disarms the stream's receive
     /// ([`disarm_recv`](Context::disarm_recv)) if one is armed, splits the stream, and
-    /// [`detach`](Context::detach)es the socket. Returns the standard library connection and the session. On
-    /// another thread, attach the connection with [`attach_nonblocking`](Context::attach_nonblocking), make the
-    /// stream with [`from_parts`](TlsStream::from_parts), and call [`start`](TlsStream::start).
+    /// [`detach`](Context::detach)es the socket. Send the [`DetachedTls`] to the other thread, call
+    /// [`DetachedTls::attach`] there and then [`start`](TlsStream::start).
     ///
     /// Plaintext the session holds does not make it refuse: the session carries it, and the new stream's `start`
     /// reports [`Progress::readable`]. A stream whose session does not want to read has no receive armed and is
@@ -806,16 +855,16 @@ impl TlsStream {
     /// passed on ended the stream. The receive the stream arms after `on_recv` can complete before the next call,
     /// so with a peer that keeps sending, it may keep refusing.
     ///
-    /// [`DetachError::Closed`] when [`Context::detach`] fails: the number was already dead, or the socket could not
-    /// be deregistered and was closed. Either way the number is dead, and the stream and its session are dropped.
+    /// [`DetachError::Retained`] gives back the stream on its original socket, with its receive restored
+    /// if it had one. Continue driving it with the same token; do not call `start` again.
+    ///
+    /// [`DetachError::Closed`] means the number was already dead or the registration could not be restored.
+    /// Either way the number is dead, and the stream and its session are dropped.
     /// A dead number gives `Closed` only when the handler closed the socket while nothing of the stream was armed.
     /// If its receive was armed, the close ends that receive with `ECANCELED`: until that completion is passed to
     /// `on_recv`, the receive cannot be disarmed and `detach` gives `Busy`; after it, the stream has ended and
     /// `detach` gives `Ended`. A send in flight at the close ends the same way, through `on_sent`.
-    pub fn detach<M>(
-        self,
-        cx: &mut Context<'_, M>,
-    ) -> Result<(std::net::TcpStream, Session), DetachError> {
+    pub fn detach<M>(self, cx: &mut Context<'_, M>) -> Result<DetachedTls, DetachError> {
         // Both are checked before the receive is disarmed, so that a refusal leaves the stream with its receive. A
         // receive error is recorded only with `recv_ended`, and a send error only with `send_failed`.
         if self.recv_ended || self.send_failed {
@@ -828,8 +877,23 @@ impl TlsStream {
             return Err(DetachError::Busy(Box::new(self)));
         }
         match cx.detach(self.sock) {
-            Ok(stream) => Ok((stream, self.session.into_session())),
-            Err(error) => Err(DetachError::Closed(error)),
+            Ok(stream) => Ok(DetachedTls {
+                stream,
+                session: self.session,
+                plaintext: self.plaintext,
+                peer_closed: self.peer_closed,
+                sending: self.sending,
+            }),
+            Err(crate::DetachError::Retained(error)) => {
+                if self.receiving {
+                    cx.recv_read(self.sock, self.token);
+                }
+                Err(DetachError::Retained {
+                    error,
+                    stream: Box::new(self),
+                })
+            }
+            Err(crate::DetachError::Closed(error)) => Err(DetachError::Closed(error)),
         }
     }
 
@@ -1184,6 +1248,8 @@ mod tests {
         // A reply was sent and `resume` deferred. When `Sent` comes, this becomes `acked`.
         acking: bool,
         acked: bool,
+        // Leave plaintext in the engine during a move.
+        pause_reads: bool,
         // Read more on the next turn.
         more: bool,
     }
@@ -1191,7 +1257,8 @@ mod tests {
     impl Probe {
         fn apply(&mut self, cx: &mut Context<'_, Job>, progress: Progress) {
             assert!(!progress.needs_buffers, "the pool never runs dry here");
-            if (progress.established_now || progress.readable) && !self.acking {
+            if (progress.established_now || progress.readable) && !self.acking && !self.pause_reads
+            {
                 self.pump(cx);
             }
         }
@@ -1288,6 +1355,7 @@ mod tests {
                 end: None,
                 acking: false,
                 acked: false,
+                pause_reads: false,
                 more: false,
             })
             .unwrap()
@@ -1326,6 +1394,75 @@ mod tests {
             stream.conn.complete_io(&mut stream.sock).unwrap();
         }
         stream
+    }
+
+    #[test]
+    fn rejected_tls_handoff_restores_the_receive_and_returns_unread_plaintext() {
+        use crate::poll::socks::{Fail, FAIL};
+        use std::io::Read;
+
+        for version in versions() {
+            for (accept, config) in configs(version) {
+                let source = start(accept.clone(), 1024, false, 16 << 10);
+                let destination = start(accept, 1024, false, 16 << 10);
+                let mut peer = client(source.local_addrs()[0], config);
+                wait_for(&source, |probe| {
+                    probe.tls.as_ref().is_some_and(|tls| {
+                        !tls.is_handshaking() && tls.receiving && tls.out.is_none()
+                    })
+                });
+                call(&source, |probe, cx| {
+                    let tls = probe.tls.take().unwrap();
+                    let old = tls.sock();
+                    FAIL.set(Some(Fail::Deregister));
+                    let Err(DetachError::Retained { stream, .. }) = tls.detach(cx) else {
+                        panic!("failed to retain original TLS connection");
+                    };
+                    assert_eq!(stream.sock(), old);
+                    probe.tls = Some(*stream);
+                    probe.pause_reads = true;
+                });
+                peer.write_all(b"a").unwrap();
+                peer.flush().unwrap();
+                wait_for(&source, |probe| {
+                    let tls = probe.tls.as_ref().unwrap();
+                    tls.buffered_plaintext() == 1 && tls.in_flight() == 0
+                });
+                let stream = call(&source, |probe, cx| {
+                    probe.tls.take().unwrap().detach(cx).unwrap()
+                });
+                let returned = call(&destination, move |_, cx| {
+                    FAIL.set(Some(Fail::Register));
+                    let Err(AttachError::Rejected { stream, .. }) = stream.attach(cx, TOKEN + 1)
+                    else {
+                        panic!("rejected attach lost the TLS session");
+                    };
+                    stream
+                });
+                call(&source, move |probe, cx| {
+                    let mut tls = returned.attach(cx, TOKEN).unwrap();
+                    let progress = tls.start(cx).unwrap();
+                    assert!(progress.readable);
+                    probe.tls = Some(tls);
+                    probe.pause_reads = false;
+                    probe.apply(cx, progress);
+                });
+                peer.write_all(b"b").unwrap();
+                peer.flush().unwrap();
+                wait_for(&source, |probe| probe.got.len() >= 2);
+                call(&source, |probe, cx| {
+                    assert_eq!(probe.got, b"ab");
+                    assert_eq!(probe.tls.as_mut().unwrap().write(cx, b"y").unwrap(), 1);
+                });
+                let mut reply = [0];
+                peer.read_exact(&mut reply).unwrap();
+                assert_eq!(&reply, b"y");
+                source.stop();
+                destination.stop();
+                source.join().unwrap();
+                destination.join().unwrap();
+            }
+        }
     }
 
     fn payload(len: usize) -> Vec<u8> {

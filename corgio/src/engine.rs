@@ -3,7 +3,7 @@
 //! one exception: `Context::adopt`, which only the loop calls, puts an accepted connection in the socket table.
 
 use crate::buf::{Buf, BufferStats, Sizes};
-use crate::sock::{Sock, SocketRef};
+use crate::sock::{AttachError, DetachError, Sock, SocketRef};
 use std::cell::{Ref, RefMut};
 use std::io;
 use std::net::SocketAddr;
@@ -32,10 +32,10 @@ pub(crate) trait Engine {
 
     /// Puts a standard library connection in the table and returns its number, first switching it to
     /// non-blocking if `switch`. Returns the error if it cannot switch the connection or cannot put it in.
-    fn attach(&mut self, stream: std::net::TcpStream, switch: bool) -> io::Result<Sock>;
+    fn attach(&mut self, stream: std::net::TcpStream, switch: bool) -> Result<Sock, AttachError>;
 
     /// Detaches the socket. The second value tells whether its slot was removed from the table.
-    fn detach(&mut self, sock: Sock) -> (io::Result<std::net::TcpStream>, bool);
+    fn detach(&mut self, sock: Sock) -> (Result<std::net::TcpStream, DetachError>, bool);
 
     /// Arms a receive on the socket. Each received buffer arrives as `Recv`; `arm` tells when the receive ends.
     /// Without buffers to read into, it waits for them. For a dead number it is `Recv(Err(NotFound), false)`.

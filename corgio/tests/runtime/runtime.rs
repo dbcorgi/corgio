@@ -65,7 +65,10 @@ fn a_detached_socket_is_attached_on_another_thread() {
     // A socket with a receive armed cannot be detached.
     let busy = server.call(owner, move |_t, cx| {
         cx.recv_vectored(sock, 1);
-        cx.detach(sock).unwrap_err().kind()
+        let Err(corgio::DetachError::Retained(error)) = cx.detach(sock) else {
+            panic!("busy socket was not retained");
+        };
+        error.kind()
     });
     assert_eq!(busy, ErrorKind::ResourceBusy);
     server.post(owner, move |_t, cx| cx.cancel_recv(sock, 2));

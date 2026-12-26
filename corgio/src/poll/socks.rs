@@ -59,7 +59,8 @@ use crate::poll::pool::Pool;
 use crate::poll::run::COMPLETION_BATCH;
 use crate::slab::Slab;
 use crate::sock::{
-    buffer_borrowed, canceled, is_no_buffers, not_found, Sock, SocketRef, MAX_SEND_BUFS,
+    buffer_borrowed, canceled, is_no_buffers, not_found, AttachError, DetachError, Sock, SocketRef,
+    MAX_SEND_BUFS,
 };
 use mio::event::Event;
 use mio::net::TcpStream;
@@ -75,6 +76,54 @@ use std::time::{Duration, Instant};
 // The maximum number of buffers one read fills: the upper bound of bytes read at once divided by the lower
 // bound of the buffer size (`buf::Sizes`).
 pub(crate) const MAX_READ_BUFS: usize = MAX_BUFFER_SIZE / MIN_BUFFER_SIZE;
+
+const INTERESTS: Interest = Interest::READABLE.add(Interest::WRITABLE);
+
+// Fail after the real OS operation, not before it: a rollback that just hands back the
+// stream would leave a registration behind or a live socket without a working poller.
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Fail {
+    Register,
+    Deregister,
+    Cleanup,
+    Restore,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL: std::cell::Cell<Option<Fail>> = const { std::cell::Cell::new(None) };
+}
+
+fn rollback_failed(error: io::Error, rollback: io::Error) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        format!("{error}; rollback failed: {rollback}"),
+    )
+}
+
+// A failed deregistration need not have left both filters in place. The same source stays
+// on the same registry. kqueue's EV_ADD also repairs an existing filter. On epoll a failed
+// DEL can leave the watch in place: confirm its token and interests with MOD in that case.
+fn restore(registry: &Registry, stream: &mut TcpStream, sock: Sock) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL.take() == Some(Fail::Restore) {
+        return Err(io::Error::other("restore"));
+    }
+    let result = registry.register(stream, sock.token(), INTERESTS);
+    #[cfg(target_os = "linux")]
+    if matches!(&result, Err(e) if e.raw_os_error() == Some(libc::EEXIST)) {
+        return registry.reregister(stream, sock.token(), INTERESTS);
+    }
+    result
+}
+
+// Accepted and newly connected sockets have no previous owner waiting for them.
+fn discard(error: AttachError) -> io::Error {
+    match error {
+        AttachError::Rejected { error, .. } | AttachError::Closed(error) => error,
+    }
+}
 
 /// One completion to deliver to the handler.
 pub(crate) struct Finished {
@@ -482,7 +531,7 @@ impl Socks {
         readable: bool,
         writable: bool,
         connect: Option<u64>,
-    ) -> io::Result<Sock> {
+    ) -> Result<Sock, AttachError> {
         let key = self.table.insert(Entry {
             stream,
             readable,
@@ -498,16 +547,42 @@ impl Socks {
         self.windows.insert(key);
         let sock = Sock::from_key(key);
         let entry = self.table.get_mut(key).expect("just inserted");
-        let registered = self.registry.register(
-            &mut entry.stream,
-            sock.token(),
-            Interest::READABLE | Interest::WRITABLE,
-        );
-        if let Err(error) = registered {
-            self.table.remove(key);
-            return Err(error);
+        let result = self
+            .registry
+            .register(&mut entry.stream, sock.token(), INTERESTS);
+        // kqueue installs read and write filters separately. Remove both before returning
+        // the fd. epoll ADD is atomic; on Windows mio drops its internal state on error.
+        let cleanup = cfg!(not(any(target_os = "linux", windows)));
+        #[cfg(test)]
+        let (result, cleanup) =
+            if result.is_ok() && matches!(FAIL.get(), Some(Fail::Register | Fail::Cleanup)) {
+                (Err(io::Error::other("register")), true)
+            } else {
+                (result, cleanup)
+            };
+        let Err(error) = result else { return Ok(sock) };
+        let mut stream = self.table.remove(key).expect("just inserted").stream;
+        // An unexpected existing epoll watch does not belong to this new slot.
+        #[cfg(target_os = "linux")]
+        if error.raw_os_error() == Some(libc::EEXIST) {
+            return Err(AttachError::Closed(error));
         }
-        Ok(sock)
+        if cleanup {
+            #[cfg(test)]
+            if FAIL.take() == Some(Fail::Cleanup) {
+                return Err(AttachError::Closed(rollback_failed(
+                    error,
+                    io::Error::other("cleanup"),
+                )));
+            }
+            if let Err(rollback) = self.registry.deregister(&mut stream) {
+                return Err(AttachError::Closed(rollback_failed(error, rollback)));
+            }
+        }
+        Err(AttachError::Rejected {
+            error,
+            stream: stream.into(),
+        })
     }
 
     /// Adds an accepted connection and turns on `TCP_NODELAY`. Writing counts as worth trying. Reading does not,
@@ -528,7 +603,9 @@ impl Socks {
                 Ok(None) | Err(_) => Err(error),
             };
         }
-        self.insert(stream, cfg!(windows), true, None).map(Some)
+        self.insert(stream, cfg!(windows), true, None)
+            .map(Some)
+            .map_err(discard)
     }
 
     /// Sets the flags from a readiness event on the socket, and advances the waiting requests (connect, send,
@@ -1048,7 +1125,10 @@ impl Engine for Socks {
     /// the refusal looked like a different error.
     fn connect(&mut self, addr: SocketAddr, token: u64) -> (Sock, bool) {
         let started = TcpStream::connect(addr);
-        match started.and_then(|stream| self.insert(stream, false, false, Some(token))) {
+        match started.and_then(|stream| {
+            self.insert(stream, false, false, Some(token))
+                .map_err(discard)
+        }) {
             Ok(sock) => (sock, true),
             Err(error) => {
                 self.push(token, Completion::Done(Err(error)));
@@ -1057,28 +1137,47 @@ impl Engine for Socks {
         }
     }
 
-    fn attach(&mut self, stream: std::net::TcpStream, switch: bool) -> io::Result<Sock> {
+    fn attach(&mut self, stream: std::net::TcpStream, switch: bool) -> Result<Sock, AttachError> {
         if switch {
-            stream.set_nonblocking(true)?;
+            if let Err(error) = stream.set_nonblocking(true) {
+                return Err(AttachError::Rejected { error, stream });
+            }
         }
         self.insert(TcpStream::from_std(stream), true, true, None)
     }
 
-    fn detach(&mut self, sock: Sock) -> (io::Result<std::net::TcpStream>, bool) {
-        let Some(entry) = self.table.get(sock.key()) else {
-            return (Err(not_found()), false);
+    fn detach(&mut self, sock: Sock) -> (Result<std::net::TcpStream, DetachError>, bool) {
+        let Some(entry) = self.table.get_mut(sock.key()) else {
+            return (Err(DetachError::Closed(not_found())), false);
         };
         // A waiting receive is a pending receive.
         if entry.recv.is_some() || entry.send.pending || entry.connect.is_some() {
             let busy = io::Error::new(ErrorKind::ResourceBusy, "socket has a pending request");
-            return (Err(busy), false);
+            return (Err(DetachError::Retained(busy)), false);
         }
-        let mut entry = self.table.remove(sock.key()).expect("live socket");
-        let detached = self
-            .registry
-            .deregister(&mut entry.stream)
-            .map(|()| entry.stream.into());
-        (detached, true)
+        let result = self.registry.deregister(&mut entry.stream);
+        #[cfg(test)]
+        let result =
+            if result.is_ok() && matches!(FAIL.get(), Some(Fail::Deregister | Fail::Restore)) {
+                Err(io::Error::other("deregister"))
+            } else {
+                result
+            };
+        if let Err(error) = result {
+            if let Err(rollback) = restore(&self.registry, &mut entry.stream, sock) {
+                self.table.remove(sock.key());
+                return (
+                    Err(DetachError::Closed(rollback_failed(error, rollback))),
+                    true,
+                );
+            }
+            // Do not rely on an edge that could have arrived while the filters were missing.
+            entry.readable = true;
+            entry.writable = true;
+            return (Err(DetachError::Retained(error)), false);
+        }
+        let entry = self.table.remove(sock.key()).expect("live socket");
+        (Ok(entry.stream.into()), true)
     }
 
     fn recv(&mut self, sock: Sock, token: u64, arm: Arm) {

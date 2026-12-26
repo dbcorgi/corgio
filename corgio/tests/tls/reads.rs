@@ -340,7 +340,7 @@ fn detach_refuses_while_buffers_of_a_read_are_still_to_come() {
             let mut conn = host.conns.remove(&id).unwrap();
             assert!(conn.failed.is_none(), "{:?}", conn.failed);
             let (_stream, session) = match conn.tls.take().unwrap().detach(cx) {
-                Ok(parts) => parts,
+                Ok(stream) => stream.into_parts(),
                 Err(error) => panic!("detach after the read: {error:?}"),
             };
             (conn.got, unread_plaintext(session))

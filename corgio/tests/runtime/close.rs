@@ -118,7 +118,10 @@ fn every_request_on_a_dead_sock_ends_with_not_found() {
         [
             cx.peer_addr(sock).unwrap_err().kind(),
             cx.local_addr(sock).unwrap_err().kind(),
-            cx.detach(sock).unwrap_err().kind(),
+            match cx.detach(sock) {
+                Err(corgio::DetachError::Closed(error)) => error.kind(),
+                other => panic!("a dead number gave {other:?}"),
+            },
         ]
     });
     assert_eq!(sync, [ErrorKind::NotFound; 3]);

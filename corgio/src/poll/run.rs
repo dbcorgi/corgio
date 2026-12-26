@@ -1200,6 +1200,94 @@ mod tests {
     }
 
     #[test]
+    fn handoff_rejections_preserve_the_connection_and_its_single_owner() {
+        use crate::poll::socks::{Fail, FAIL};
+        use crate::{AttachError, DetachError};
+
+        let (runtime, seen) = start(
+            Builder::new()
+                .threads(2)
+                .balance(Balance::FewestSources)
+                .listen("127.0.0.1:0".parse().unwrap()),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        let old = call(&runtime, 0, move |_, cx| {
+            let sock = cx.attach(stream).unwrap();
+            FAIL.set(Some(Fail::Deregister));
+            assert!(matches!(cx.detach(sock), Err(DetachError::Retained(_))));
+            cx.recv(sock, 1);
+            sock
+        });
+        assert_eq!(counts(&runtime), [1, 0]);
+        peer.write_all(b"a").unwrap();
+        assert_eq!(seen.recv_timeout(TIMEOUT).unwrap(), b"a");
+
+        let stream = call(&runtime, 0, move |_, cx| cx.detach(old).unwrap());
+        peer.write_all(b"b").unwrap();
+        let stream = call(&runtime, 1, move |_, cx| {
+            FAIL.set(Some(Fail::Register));
+            let Err(AttachError::Rejected { stream, .. }) = cx.attach_nonblocking(stream) else {
+                panic!("destination did not return the socket");
+            };
+            stream
+        });
+        assert_eq!(counts(&runtime), [0, 0]);
+        let new = call(&runtime, 0, move |_, cx| {
+            let new = cx.attach_nonblocking(stream).unwrap();
+            assert_ne!(old, new);
+            assert!(cx.peer_addr(old).is_err());
+            cx.recv(new, 2);
+            cx.send_static(new, b"c", 3);
+            new
+        });
+        assert_eq!(counts(&runtime), [1, 0]);
+        assert_eq!(seen.recv_timeout(TIMEOUT).unwrap(), b"b");
+        let mut reply = [0];
+        peer.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"c");
+        call(&runtime, 0, move |_, cx| cx.close(new, 4));
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+
+    #[test]
+    fn failed_handoff_rollback_closes_and_leaves_no_source() {
+        use crate::poll::socks::{Fail, FAIL};
+        use crate::{AttachError, DetachError};
+
+        let (runtime, _seen) = start(
+            Builder::new()
+                .threads(1)
+                .balance(Balance::FewestSources)
+                .listen("127.0.0.1:0".parse().unwrap()),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for fault in [Fail::Restore, Fail::Cleanup] {
+            let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            peer.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let (stream, _) = listener.accept().unwrap();
+            call(&runtime, 0, move |_, cx| {
+                if fault == Fail::Cleanup {
+                    FAIL.set(Some(fault));
+                    assert!(matches!(cx.attach(stream), Err(AttachError::Closed(_))));
+                } else {
+                    let sock = cx.attach(stream).unwrap();
+                    FAIL.set(Some(fault));
+                    assert!(matches!(cx.detach(sock), Err(DetachError::Closed(_))));
+                    assert!(cx.peer_addr(sock).is_err());
+                }
+            });
+            assert_eq!(counts(&runtime), [0]);
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        }
+        runtime.stop();
+        runtime.join().unwrap();
+    }
+
+    #[test]
     fn fewest_sources_counts_sockets_as_they_take_and_leave_a_slot() {
         let (runtime, _seen) = start(
             Builder::new()

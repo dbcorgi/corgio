@@ -281,7 +281,7 @@ pub use engine::{Session, SessionRef};
 pub use error::{DetachError, StartError};
 #[cfg(feature = "openssl")]
 pub use openssl_engine::OpensslSession;
-pub use stream::{Progress, TlsStream};
+pub use stream::{DetachedTls, Progress, TlsStream};
 
 /// The buffer limit a new TLS session starts with (64 KiB). Change it with [`TlsStream::set_buffer_limit`]. A
 /// stream made with [`TlsStream::from_parts`] keeps the limit its session had.

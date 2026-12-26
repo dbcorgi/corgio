@@ -6,7 +6,7 @@ use crate::file::{FileBusy, FileId, FileOptions, Files};
 use crate::handle::Handle;
 use crate::loop_stats::{LoopMeter, LoopStats};
 use crate::poll::socks::Socks;
-use crate::sock::{check_token, Sock, SocketRef};
+use crate::sock::{check_token, AttachError, DetachError, Sock, SocketRef};
 use crate::timers::{Owner, TimerId, Timers};
 use std::cell::{Cell, Ref, RefMut};
 use std::fmt;
@@ -774,10 +774,10 @@ impl<M> Context<'_, M> {
     ///
     /// # Errors
     ///
-    /// [`NotFound`](io::ErrorKind::NotFound) for a dead number, and
-    /// [`ResourceBusy`](io::ErrorKind::ResourceBusy) if requests are armed (receive, including one waiting for
-    /// buffers, send, a connection being established); nothing is changed. If deregistration fails, the socket is
-    /// closed, the number dies, and that error is returned.
+    /// [`DetachError::Retained`] leaves `sock` live: a request is armed (receive, including one waiting for
+    /// buffers, send, or connect: [`ResourceBusy`](io::ErrorKind::ResourceBusy)), or deregistration failed
+    /// and the registration was restored. [`DetachError::Closed`] means the number was dead already
+    /// ([`NotFound`](io::ErrorKind::NotFound)) or the runtime could not restore the registration and closed it.
     ///
     /// [`disarm_recv`](Context::disarm_recv) and [`cancel_recv`](Context::cancel_recv) disarm the receive on the
     /// spot, and [`shutdown_write`](Context::shutdown_write) leaves nothing armed, so the socket can be detached
@@ -785,7 +785,7 @@ impl<M> Context<'_, M> {
     /// `cancel_recv` ended still arrive after the detach, with that receive's token, for the dead number. A
     /// handler that moves the connection therefore uses `disarm_recv`, which refuses when the runtime already
     /// read something for the receive, or waits for the cancel's `Done`, which comes after them.
-    pub fn detach(&mut self, sock: Sock) -> io::Result<std::net::TcpStream> {
+    pub fn detach(&mut self, sock: Sock) -> Result<std::net::TcpStream, DetachError> {
         let (detached, removed) = self.socks.detach(sock);
         if removed {
             self.remove_source();
@@ -798,8 +798,9 @@ impl<M> Context<'_, M> {
     ///
     /// # Errors
     ///
-    /// Returns the error if it cannot switch to non-blocking or cannot register. The socket is then closed.
-    pub fn attach(&mut self, stream: std::net::TcpStream) -> io::Result<Sock> {
+    /// [`AttachError::Rejected`] returns the connection if switching or registering failed. Its mode may
+    /// already have changed. [`AttachError::Closed`] means registration could not be cleaned up safely.
+    pub fn attach(&mut self, stream: std::net::TcpStream) -> Result<Sock, AttachError> {
         self.attach_stream(stream, true)
     }
 
@@ -814,13 +815,19 @@ impl<M> Context<'_, M> {
     ///
     /// # Errors
     ///
-    /// Returns the error if it cannot register. The socket is then closed.
-    pub fn attach_nonblocking(&mut self, stream: std::net::TcpStream) -> io::Result<Sock> {
+    /// [`AttachError::Rejected`] returns the connection without reading or writing it. It can be sent
+    /// back to the original thread, which must attach it again under a new number. That can fail too.
+    /// [`AttachError::Closed`] means registration could not be cleaned up safely.
+    pub fn attach_nonblocking(&mut self, stream: std::net::TcpStream) -> Result<Sock, AttachError> {
         self.attach_stream(stream, false)
     }
 
     // `attach` and `attach_nonblocking`: the same path, switching the connection to non-blocking if `switch`.
-    fn attach_stream(&mut self, stream: std::net::TcpStream, switch: bool) -> io::Result<Sock> {
+    fn attach_stream(
+        &mut self,
+        stream: std::net::TcpStream,
+        switch: bool,
+    ) -> Result<Sock, AttachError> {
         let sock = self.socks.attach(stream, switch)?;
         self.add_source();
         Ok(sock)
