@@ -541,7 +541,7 @@ fn end_a_receive(hold: bool) -> Vec<Seen> {
     wait_for_waiting(&server, waiting);
     let detached = server.call(0, move |_t, cx| {
         assert_eq!(cx.recv_waiting_since(sock).unwrap().is_some(), hold);
-        cx.detach(sock).map(drop).map_err(|e| e.kind())
+        cx.detach(sock).map(drop).map_err(|e| e.error().kind())
     });
     assert_eq!(detached, Err(ErrorKind::ResourceBusy));
     let mut seen = Vec::new();

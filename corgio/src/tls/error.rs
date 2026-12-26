@@ -81,9 +81,14 @@ pub enum DetachError {
     /// again will not succeed: [`read`](TlsStream::read) (or [`write`](TlsStream::write) /
     /// [`flush`](TlsStream::flush) for a send error) reports what happened, and the handler closes the socket.
     Ended(Box<TlsStream>),
-    /// [`Context::detach`](crate::Context::detach) failed with this error: the number was already dead
-    /// ([`NotFound`](io::ErrorKind::NotFound)), or the socket could not be deregistered and was closed. Either way
-    /// the number is dead.
+    /// The socket remains registered on this thread. Any receive disarmed for the move is armed again.
+    Retained {
+        /// Why the socket could not be detached.
+        error: io::Error,
+        /// The stream to continue driving with its original token.
+        stream: Box<TlsStream>,
+    },
+    /// The number was dead already or restoring the registration failed and the socket was closed.
     Closed(io::Error),
 }
 
@@ -92,7 +97,7 @@ impl fmt::Display for DetachError {
         match self {
             DetachError::Busy(_) => f.write_str("the TLS stream is not idle"),
             DetachError::Ended(_) => f.write_str("the TLS stream has ended"),
-            DetachError::Closed(error) => error.fmt(f),
+            DetachError::Retained { error, .. } | DetachError::Closed(error) => error.fmt(f),
         }
     }
 }
@@ -101,7 +106,7 @@ impl Error for DetachError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             DetachError::Busy(_) | DetachError::Ended(_) => None,
-            DetachError::Closed(error) => Some(error),
+            DetachError::Retained { error, .. } | DetachError::Closed(error) => Some(error),
         }
     }
 }

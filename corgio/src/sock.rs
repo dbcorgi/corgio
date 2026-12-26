@@ -1,6 +1,7 @@
 //! [`Sock`], the number of a socket the runtime owns, user tokens, and the errors carried in completions.
 
 use crate::slab::Key;
+use std::fmt;
 use std::io;
 use std::num::NonZeroU64;
 #[cfg(unix)]
@@ -14,6 +15,72 @@ pub const MAX_TOKEN: u64 = (1 << 48) - 1;
 /// The most buffers one [`Context::send_vectored`](crate::Context::send_vectored) takes: the most buffers one
 /// read can deliver (the largest `read_size` divided by the smallest `buffer_size`).
 pub const MAX_SEND_BUFS: usize = crate::poll::socks::MAX_READ_BUFS;
+
+/// Failure to attach a connection. Match on ownership, not the OS error number.
+/// Dropping a rejection closes the returned connection.
+#[derive(Debug)]
+pub enum AttachError<T = std::net::TcpStream> {
+    /// No registration remains on this thread. The caller owns the connection again.
+    Rejected {
+        /// Why the runtime rejected the connection.
+        error: io::Error,
+        /// The connection to return or retry.
+        stream: T,
+    },
+    /// The runtime could not rule out a partial registration and closed the connection.
+    Closed(io::Error),
+}
+
+impl<T> AttachError<T> {
+    /// The reason the connection could not be attached.
+    pub fn error(&self) -> &io::Error {
+        match self {
+            Self::Rejected { error, .. } | Self::Closed(error) => error,
+        }
+    }
+}
+
+impl<T> fmt::Display for AttachError<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error().fmt(f)
+    }
+}
+
+impl<T: fmt::Debug> std::error::Error for AttachError<T> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error())
+    }
+}
+
+/// Failure to detach a TCP socket from its owning thread.
+#[derive(Debug)]
+pub enum DetachError {
+    /// The same number is still live on this thread. Pending requests stay armed.
+    Retained(io::Error),
+    /// The number was dead already, or restoring the registration failed and the socket was closed.
+    Closed(io::Error),
+}
+
+impl DetachError {
+    /// The reason the socket could not be detached.
+    pub fn error(&self) -> &io::Error {
+        match self {
+            Self::Retained(error) | Self::Closed(error) => error,
+        }
+    }
+}
+
+impl fmt::Display for DetachError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.error().fmt(f)
+    }
+}
+
+impl std::error::Error for DetachError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.error())
+    }
+}
 
 /// A number that refers to one TCP socket the runtime owns.
 ///

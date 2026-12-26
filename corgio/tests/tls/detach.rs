@@ -1,5 +1,5 @@
-//! Moving an idle stream with `TlsStream::detach`: in one callback on thread 0, the `TcpStream` and the `Session`
-//! in a message, `attach_nonblocking`, `from_parts` and `start` on thread 1. Server-side streams have a blocking
+//! Moving an idle stream with `TlsStream::detach`: in one callback on thread 0, `DetachedTls` in a message,
+//! `attach` and `start` on thread 1. Server-side streams have a blocking
 //! rustls client as their peer, client-side streams a blocking rustls server.
 //!
 //! A refusal is checked inside the callback where the state it names holds: a send is in flight right after
@@ -12,7 +12,7 @@ use crate::common::{
 };
 use crate::migrate::{close, connected, echo};
 use corgio::tls::rustls::{self, Connection};
-use corgio::tls::{DetachError, Progress, TlsStream};
+use corgio::tls::{DetachError, Progress};
 use corgio::{Builder, Context, Sock};
 use socket2::SockRef;
 use std::io::{self, ErrorKind, Read, Write};
@@ -39,7 +39,7 @@ enum Refused {
 type Peer = thread::JoinHandle<io::Result<usize>>;
 
 /// Detaches the stream of connection `id` inside the current callback. On success the connection leaves `host`
-/// and goes to thread 1, which attaches the socket, makes the stream with `from_parts`, runs it with `policy`,
+/// and goes to thread 1, which attaches the stream, runs it with `policy`,
 /// and sends its key and the progress `start` reported. On `Busy` or `Ended` the stream goes back to its
 /// connection and this returns which.
 fn detach_to_thread_1(
@@ -50,14 +50,13 @@ fn detach_to_thread_1(
 ) -> Result<Moved, Refused> {
     let tls = host.conn(id).tls.take().expect("the stream exists");
     match tls.detach(cx) {
-        Ok((stream, session)) => {
+        Ok(stream) => {
             host.conns.remove(&id);
             let (reply, moved) = mpsc::channel();
             let job = Job(Box::new(
                 move |host: &mut Host, cx: &mut Context<'_, Job>| {
-                    let sock = cx.attach_nonblocking(stream).unwrap();
                     let id = host.take_id();
-                    let tls = TlsStream::from_parts(sock, session, id).unwrap();
+                    let tls = stream.attach(cx, id).unwrap();
                     let progress = host.run(cx, id, tls, policy);
                     reply.send((id, progress)).unwrap();
                 },
@@ -73,7 +72,7 @@ fn detach_to_thread_1(
             host.conn(id).tls = Some(*tls);
             Err(Refused::Ended)
         }
-        Err(DetachError::Closed(error)) => panic!("the socket could not be detached: {error}"),
+        Err(error) => panic!("the socket could not be detached: {error}"),
     }
 }
 

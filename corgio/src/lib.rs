@@ -213,7 +213,7 @@ pub use loop_profile::LoopProfile;
 pub use loop_stats::LoopStats;
 pub use runtime::Runtime;
 pub use send_queue::SendQueue;
-pub use sock::{Sock, SocketRef, MAX_SEND_BUFS, MAX_TOKEN};
+pub use sock::{AttachError, DetachError, Sock, SocketRef, MAX_SEND_BUFS, MAX_TOKEN};
 pub use timers::TimerId;
 
 // Compiles and runs the README examples as doctests so they do not drift from the code.
