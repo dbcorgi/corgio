@@ -211,6 +211,22 @@ pub struct DetachedTls {
 }
 
 impl DetachedTls {
+    /// Peeks at the non-blocking TCP socket without consuming bytes or running the TLS engine.
+    /// Like [`TcpStream::peek`](std::net::TcpStream::peek), this returns the number of bytes copied
+    /// into `buf`. With a nonempty buffer, `Ok(0)` means TCP EOF.
+    ///
+    /// These are wire bytes, not plaintext. They may be part of a record, a session ticket, a key
+    /// update or `close_notify`. Only TLS processing after [`attach`](Self::attach) can tell. This
+    /// does not report data already held by the session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WouldBlock`](ErrorKind::WouldBlock) if no bytes or EOF are available now, or the
+    /// socket error. `WouldBlock` does not guarantee that the connection will stay open.
+    pub fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.peek(buf)
+    }
+
     /// Registers the connection and binds its TLS state to the new number and token. This neither
     /// runs the TLS engine nor issues any I/O. Call [`TlsStream::start`] once ready to take over.
     ///

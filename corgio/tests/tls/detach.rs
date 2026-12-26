@@ -12,7 +12,7 @@ use crate::common::{
 };
 use crate::migrate::{close, connected, echo};
 use corgio::tls::rustls::{self, Connection};
-use corgio::tls::{DetachError, Progress};
+use corgio::tls::{DetachError, DetachedTls, Progress};
 use corgio::{Builder, Context, Sock};
 use socket2::SockRef;
 use std::io::{self, ErrorKind, Read, Write};
@@ -82,6 +82,102 @@ fn move_idle(server: &Server, id: u64, policy: Policy) -> (u64, Progress) {
         detach_to_thread_1(host, cx, id, policy).expect("detach refused an idle stream")
     });
     moved.recv_timeout(TIMEOUT).unwrap()
+}
+
+fn take_idle(server: &Server, id: u64) -> DetachedTls {
+    server.wait("only the receive in flight", move |host| {
+        host.conn(id).tls().in_flight() == 1
+    });
+    server.call(move |host, cx| {
+        host.conns
+            .remove(&id)
+            .unwrap()
+            .tls
+            .unwrap()
+            .detach(cx)
+            .unwrap()
+    })
+}
+
+fn attach_on_thread_1(server: &Server, detached: DetachedTls, policy: Policy) -> u64 {
+    server.call_on(1, move |host, cx| {
+        let id = host.take_id();
+        let tls = detached.attach(cx, id).unwrap();
+        host.run(cx, id, tls, policy);
+        id
+    })
+}
+
+// Wait for the peer's byte or FIN on the test thread, without driving the TLS engine.
+fn peek_ready(detached: &DetachedTls) -> Option<u8> {
+    let deadline = Instant::now() + TIMEOUT;
+    let mut byte = [0];
+    loop {
+        match detached.peek(&mut byte) {
+            Ok(0) => return None,
+            Ok(1) => return Some(byte[0]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                assert!(Instant::now() < deadline, "no TCP input or EOF");
+                thread::yield_now();
+            }
+            other => panic!("peek: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn peek_leaves_the_record_for_the_receiving_thread() {
+    let pki = Pki::new();
+    for (engine, versions) in matrix() {
+        let (server, mut client, id) =
+            connected(Builder::new(), &pki, engine, versions, Policy::ECHO);
+        let detached = take_idle(&server, id);
+        assert_eq!(
+            detached.peek(&mut [0]).unwrap_err().kind(),
+            ErrorKind::WouldBlock
+        );
+        client.write_all(b"moving").unwrap();
+        client.flush().unwrap();
+        // TLS application data record, not the first byte of the plaintext.
+        assert_eq!(peek_ready(&detached), Some(23));
+        assert_eq!(peek_ready(&detached), Some(23));
+        let id = attach_on_thread_1(&server, detached, Policy::ECHO);
+        let mut reply = [0; 6];
+        client.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"moving");
+        close(&server, &mut client, id);
+        server.stop();
+    }
+}
+
+#[test]
+fn peek_distinguishes_tcp_eof_from_a_queued_close_notify() {
+    let pki = Pki::new();
+    for (engine, versions) in matrix() {
+        for notify in [false, true] {
+            let (server, mut client, id) =
+                connected(Builder::new(), &pki, engine, versions, Policy::MANUAL);
+            let detached = take_idle(&server, id);
+            if notify {
+                client.conn.send_close_notify();
+                client.flush().unwrap();
+            }
+            client.sock.shutdown(Shutdown::Write).unwrap();
+            if notify {
+                assert!(peek_ready(&detached).is_some());
+                let id = attach_on_thread_1(&server, detached, Policy::MANUAL);
+                server.wait_on(1, "close_notify", move |host| {
+                    host.conn(id).tls().in_flight() == 0
+                });
+                server.call_on(1, move |host, _| {
+                    assert_eq!(host.conn(id).tls().read(&mut [0]).unwrap(), 0)
+                });
+            } else {
+                assert_eq!(peek_ready(&detached), None);
+            }
+            server.stop();
+        }
+    }
 }
 
 /// Reads the plaintext the stream of connection `id` holds, until `WouldBlock`.
@@ -246,6 +342,24 @@ fn dial_until_tickets(
             "{engine:?}: the tickets never came"
         );
         thread::sleep(Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn peek_does_not_consume_a_key_update_in_transit() {
+    let pki = Pki::new();
+    for engine in engines() {
+        let (addr, peer, readied, go) = quiet_server(&pki, true);
+        let server = Server::with(Builder::new().threads(2), None);
+        let id = dial_until_tickets(&server, &pki, engine, addr, &readied);
+        let detached = take_idle(&server, id);
+        go.send(()).unwrap();
+        readied.recv_timeout(TIMEOUT).unwrap();
+        assert!(peek_ready(&detached).is_some());
+        let id = attach_on_thread_1(&server, detached, Policy::COLLECT);
+        request(&server, 1, id, b"still usable");
+        finish(&server, id, peer, b"still usable".len());
+        server.stop();
     }
 }
 
