@@ -318,6 +318,7 @@ fn detach_refuses_while_buffers_of_a_read_are_still_to_come() {
                 if cx.buffer_stats().held == 0 {
                     return true;
                 }
+                assert!(!host.conn(id).tls().recv_armed(cx));
                 match host.conn(id).tls.take().unwrap().detach(cx) {
                     Err(DetachError::Busy(tls)) => host.conn(id).tls = Some(*tls),
                     Ok(_) => panic!("detached while buffers of the read were still to come"),
