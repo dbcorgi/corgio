@@ -541,9 +541,12 @@ fn end_a_receive(hold: bool) -> Vec<Seen> {
     wait_for_waiting(&server, waiting);
     let detached = server.call(0, move |_t, cx| {
         assert_eq!(cx.recv_waiting_since(sock).unwrap().is_some(), hold);
-        cx.detach(sock).map(drop).map_err(|e| e.error().kind())
+        match cx.detach(sock) {
+            Err(corgio::DetachError::Retained(error)) => error.kind(),
+            other => panic!("pending receive was not retained: {other:?}"),
+        }
     });
-    assert_eq!(detached, Err(ErrorKind::ResourceBusy));
+    assert_eq!(detached, ErrorKind::ResourceBusy);
     let mut seen = Vec::new();
     server.call(0, move |_t, cx| cx.cancel_recv(sock, 2));
     seen.extend([server.next(), server.next()]);

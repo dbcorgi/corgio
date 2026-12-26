@@ -50,7 +50,7 @@
 //! ends with a partial `Sent`, as a blocked write does, and the handler sends the rest.
 
 use crate::buf::{Buf, BufferStats, Sizes, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE, RESERVED_BUFS};
-use crate::engine::{Arm, BufferStore, Engine};
+use crate::engine::{Arm, BufferStore, Detach, Engine};
 use crate::file::FileId;
 use crate::handler::Completion;
 use crate::poll::adaptive::{Window, Windows};
@@ -59,7 +59,7 @@ use crate::poll::pool::Pool;
 use crate::poll::run::COMPLETION_BATCH;
 use crate::slab::Slab;
 use crate::sock::{
-    buffer_borrowed, canceled, is_no_buffers, not_found, AttachError, DetachError, Sock, SocketRef,
+    buffer_borrowed, canceled, is_no_buffers, not_found, AttachError, Sock, SocketRef,
     MAX_SEND_BUFS,
 };
 use mio::event::Event;
@@ -552,7 +552,12 @@ impl Socks {
             .register(&mut entry.stream, sock.token(), INTERESTS);
         // kqueue installs read and write filters separately. Remove both before returning
         // the fd. epoll ADD is atomic; on Windows mio drops its internal state on error.
-        let cleanup = cfg!(not(any(target_os = "linux", windows)));
+        // A clone can keep the watch of a closed, recycled fd alive on this same epoll.
+        // The current owner of the fd can remove it; no other live slot can own that fd.
+        #[cfg(target_os = "linux")]
+        let cleanup = matches!(&result, Err(e) if e.raw_os_error() == Some(libc::EEXIST));
+        #[cfg(not(target_os = "linux"))]
+        let cleanup = !cfg!(windows);
         #[cfg(test)]
         let (result, cleanup) =
             if result.is_ok() && matches!(FAIL.get(), Some(Fail::Register | Fail::Cleanup)) {
@@ -562,11 +567,6 @@ impl Socks {
             };
         let Err(error) = result else { return Ok(sock) };
         let mut stream = self.table.remove(key).expect("just inserted").stream;
-        // An unexpected existing epoll watch does not belong to this new slot.
-        #[cfg(target_os = "linux")]
-        if error.raw_os_error() == Some(libc::EEXIST) {
-            return Err(AttachError::Closed(error));
-        }
         if cleanup {
             #[cfg(test)]
             if FAIL.take() == Some(Fail::Cleanup) {
@@ -1146,14 +1146,20 @@ impl Engine for Socks {
         self.insert(TcpStream::from_std(stream), true, true, None)
     }
 
-    fn detach(&mut self, sock: Sock) -> (Result<std::net::TcpStream, DetachError>, bool) {
+    fn detach(&mut self, sock: Sock, read: Option<u64>) -> Detach {
         let Some(entry) = self.table.get_mut(sock.key()) else {
-            return (Err(DetachError::Closed(not_found())), false);
+            return Detach::Dead;
         };
-        // A waiting receive is a pending receive.
-        if entry.recv.is_some() || entry.send.pending || entry.connect.is_some() {
-            let busy = io::Error::new(ErrorKind::ResourceBusy, "socket has a pending request");
-            return (Err(DetachError::Retained(busy)), false);
+        // An armed TLS read has not produced any completions yet. Keep it and its place in the
+        // buffer queue until the socket actually leaves: a failed move must not restart its wait.
+        let ready = match (&entry.recv, read) {
+            (None, None) => true,
+            #[cfg(any(feature = "rustls", feature = "openssl"))]
+            (Some(recv), Some(token)) => recv.arm == Arm::Read && recv.token == token,
+            _ => false,
+        };
+        if !ready || entry.send.pending || entry.connect.is_some() {
+            return Detach::Busy;
         }
         let result = self.registry.deregister(&mut entry.stream);
         #[cfg(test)]
@@ -1165,19 +1171,21 @@ impl Engine for Socks {
             };
         if let Err(error) = result {
             if let Err(rollback) = restore(&self.registry, &mut entry.stream, sock) {
+                self.waiting.remove(&mut self.table, sock);
                 self.table.remove(sock.key());
-                return (
-                    Err(DetachError::Closed(rollback_failed(error, rollback))),
-                    true,
-                );
+                return Detach::Closed(rollback_failed(error, rollback));
             }
             // Do not rely on an edge that could have arrived while the filters were missing.
             entry.readable = true;
             entry.writable = true;
-            return (Err(DetachError::Retained(error)), false);
+            if entry.queue_read() {
+                self.reads.push_back(sock);
+            }
+            return Detach::Retained(error);
         }
+        self.waiting.remove(&mut self.table, sock);
         let entry = self.table.remove(sock.key()).expect("live socket");
-        (Ok(entry.stream.into()), true)
+        Detach::Detached(entry.stream.into())
     }
 
     fn recv(&mut self, sock: Sock, token: u64, arm: Arm) {
@@ -1509,6 +1517,120 @@ mod tests {
         }
         stream.set_nonblocking(true).unwrap();
         (peer, mio::net::TcpStream::from_std(stream))
+    }
+
+    // A stale watch is not observable through the slab: its old token would simply be ignored.
+    // Check the rejecting poller itself while the returned connection is still open and readable.
+    #[cfg(unix)]
+    #[test]
+    fn rejected_attach_leaves_no_watch_on_the_destination() {
+        use super::{Fail, FAIL};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sizes = Sizes::new(16 << 10, 64 << 10, 1 << 20).unwrap();
+        let mut poll = mio::Poll::new().unwrap();
+        let pool = Rc::new(Pool::new(sizes).unwrap());
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            pool,
+            crate::ReadPolicy::default(),
+        );
+        let (_peer, stream) = socket_with(&listener, 1);
+        FAIL.set(Some(Fail::Register));
+        let Err(crate::AttachError::Rejected { stream, .. }) = socks.attach(stream.into(), false)
+        else {
+            panic!("expected the rejected stream");
+        };
+        let (_other, control) = socket_with(&listener, 1);
+        let control = socks.insert(control, true, true, None).unwrap();
+        let mut events = mio::Events::with_capacity(8);
+        poll.poll(&mut events, Some(Duration::from_secs(5)))
+            .unwrap();
+        assert!(events
+            .iter()
+            .any(|e| e.token() == control.token() && e.is_readable()));
+        assert!(events.iter().all(|e| e.token() == control.token()));
+        let sock = socks.attach(stream, false).unwrap();
+        socks.recv(sock, 1, Arm::Buffer);
+        socks.read_round();
+        let Completion::Recv(Ok(Some(buf)), false) = socks.pop().unwrap().completion else {
+            panic!("the rejected stream lost input");
+        };
+        assert_eq!(buf.len(), 1);
+        socks.pool.give(buf.bid);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_existing_epoll_watch_is_removed_before_returning_the_stream() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sizes = Sizes::new(16 << 10, 64 << 10, 1 << 20).unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let pool = Rc::new(Pool::new(sizes).unwrap());
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            pool,
+            crate::ReadPolicy::default(),
+        );
+        let (_peer, mut stream) = socket_with(&listener, 1);
+        // Reproduce the kernel state left by a duplicated fd without racing other tests for fd reuse.
+        poll.registry()
+            .register(&mut stream, mio::Token(1), super::INTERESTS)
+            .unwrap();
+        let Err(crate::AttachError::Rejected { stream, error }) =
+            socks.attach(stream.into(), false)
+        else {
+            panic!("an old watch must not close the connection");
+        };
+        assert_eq!(error.raw_os_error(), Some(libc::EEXIST));
+        let sock = socks.attach(stream, false).unwrap();
+        assert!(socks.peer_addr(sock).is_ok());
+    }
+
+    #[cfg(any(feature = "rustls", feature = "openssl"))]
+    #[test]
+    fn a_retained_tls_read_keeps_its_wait_time_and_turn() {
+        use super::{Detach, Fail, FAIL};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sizes = Sizes::new(16 << 10, 64 << 10, 1 << 20).unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let pool = Rc::new(Pool::new(sizes).unwrap());
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            Rc::clone(&pool),
+            crate::ReadPolicy::default(),
+        );
+        let (_first, a) = socket_with(&listener, 1);
+        let (_second, b) = socket_with(&listener, 1);
+        let a = socks.insert(a, true, true, None).unwrap();
+        let b = socks.insert(b, true, true, None).unwrap();
+        let mut held = Vec::new();
+        while pool.free() > RESERVED_BUFS {
+            held.push(pool.take().unwrap());
+        }
+        socks.recv(a, 11, Arm::Read);
+        socks.recv(b, 12, Arm::Read);
+        socks.read_round();
+        let since = socks.recv_waiting_since(a).unwrap().unwrap();
+        let before = socks.buffer_stats();
+        assert_eq!(before.waiting, 2);
+        FAIL.set(Some(Fail::Deregister));
+        assert!(matches!(socks.detach(a, Some(11)), Detach::Retained(_)));
+        assert_eq!(socks.recv_waiting_since(a).unwrap(), Some(since));
+        assert_eq!(socks.buffer_stats().waiting_since, before.waiting_since);
+        pool.give(held.pop().unwrap());
+        socks.read_round();
+        let first = socks.pop().unwrap();
+        assert_eq!(first.token, 11);
+        assert_eq!(socks.buffer_stats().deferred, before.deferred);
+        let Completion::Recv(Ok(Some(buf)), false) = first.completion else {
+            panic!("expected the first waiting TLS read");
+        };
+        assert!(matches!(socks.detach(b, Some(12)), Detach::Detached(_)));
+        assert_eq!(socks.buffer_stats().waiting, 0);
+        pool.give(buf.bid);
+        for bid in held {
+            pool.give(bid);
+        }
     }
 
     // A full one-shot read and a read forced down to one buffer by the pool must both

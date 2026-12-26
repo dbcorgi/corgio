@@ -1,7 +1,7 @@
 //! [`Handler`], the [`Context`] through which the handler makes requests, and a request's result, [`Completion`].
 
 use crate::buf::{Buf, BufferStats, Buffers};
-use crate::engine::{Arm, Engine};
+use crate::engine::{Arm, Detach, Engine};
 use crate::file::{FileBusy, FileId, FileOptions, Files};
 use crate::handle::Handle;
 use crate::loop_stats::{LoopMeter, LoopStats};
@@ -786,8 +786,21 @@ impl<M> Context<'_, M> {
     /// handler that moves the connection therefore uses `disarm_recv`, which refuses when the runtime already
     /// read something for the receive, or waits for the cancel's `Done`, which comes after them.
     pub fn detach(&mut self, sock: Sock) -> Result<std::net::TcpStream, DetachError> {
-        let (detached, removed) = self.socks.detach(sock);
-        if removed {
+        match self.detach_inner(sock, None) {
+            Detach::Detached(stream) => Ok(stream),
+            Detach::Dead => Err(DetachError::Closed(crate::sock::not_found())),
+            Detach::Busy => Err(DetachError::Retained(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "socket has a pending request",
+            ))),
+            Detach::Retained(error) => Err(DetachError::Retained(error)),
+            Detach::Closed(error) => Err(DetachError::Closed(error)),
+        }
+    }
+
+    pub(crate) fn detach_inner(&mut self, sock: Sock, read: Option<u64>) -> Detach {
+        let detached = self.socks.detach(sock, read);
+        if matches!(detached, Detach::Detached(_) | Detach::Closed(_)) {
             self.remove_source();
         }
         detached

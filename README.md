@@ -965,8 +965,8 @@ In 0.8, `TlsStream::detach` returns one `DetachedTls` instead of a `(TcpStream, 
 If `detach` fails, match `corgio::tls::DetachError`:
 
 - `Busy(stream)`: pass on pending completions, drain held ciphertext with `read` and `resume`, then try again. A peer that keeps sending may keep the stream busy.
-- `Retained { stream, error }`: keep using the original number and token. The runtime restored any receive disarmed for the move. Do not call `start` again.
-- `Ended(stream)`: finish processing completions and any earlier plaintext, then close the socket. Retrying the move cannot recover a stream that saw EOF or failed.
+- `Retained { stream, error }`: keep using the original number and token. The receive keeps its place in the buffer wait queue. Do not call `start` again.
+- `Ended(stream)`: do not wait for pending I/O before closing. Close the socket with a separate token and keep passing on completions as described above. The stream can still yield earlier plaintext.
 - `Closed(error)`: the number was already dead or the runtime could not restore the registration and closed the socket.
 
 A stream that is not idle (it holds ciphertext, or its peer keeps sending) can be moved with these steps:
@@ -981,7 +981,7 @@ While the peer keeps sending, steps 1 to 3 repeat, so move a stream when its pee
 
 After these steps `into_parts` returns no held ciphertext. If it does, those bytes cannot go into a session again and the stream cannot continue on another thread: release the buffers and close the socket.
 
-Either way, the session keeps its unread plaintext, unsent ciphertext, and buffer limit, and `start` sends what is pending and arms the receive. A receive or send error the old stream was holding to report (such as the cancellation) is not carried over. Do not move a stream after `close_write`: it cannot send again. The end of the TCP stream and a TLS error stay in the session: a rustls session that saw the TCP stream end is accepted and its `read` returns `UnexpectedEof` after its plaintext, while an OpenSSL session that saw it, or any session that failed with a TLS error, makes `from_parts` return `InvalidData`. Either way the handler closes the socket.
+Use `DetachedTls::into_parts` only if you need the raw socket and session outside the runtime. Unlike `DetachedTls::attach`, rebuilding from raw parts with `from_parts` loses deferred I/O errors and the stream's write shutdown state. Do not use that path after `close_write`. The session keeps its unread plaintext, unsent ciphertext, and buffer limit. A rustls session that saw TCP EOF without `close_notify` is accepted and its `read` returns `UnexpectedEof` after its plaintext, while an OpenSSL session that saw that EOF, or any session that failed with a TLS error, makes `from_parts` return `InvalidData`. In these cases the handler closes the socket.
 
 TLS errors come wrapped in an `io::Error` of kind `InvalidData`, and can be extracted with `downcast_ref::<rustls::Error>()` or `downcast_ref::<openssl::ssl::Error>()`, depending on the engine. If received bytes cause a TLS error, the stream tries once to send the alert the engine queued, and `on_recv` or `resume` returns the error right away; the socket stays open, so the handler closes it. Receive-side errors (a receive error, a TCP end without `close_notify` as `UnexpectedEof`) are reported by `read` after all the plaintext before them. Bytes that come after the peer's `close_notify` are discarded (RFC 8446 6.1), and `read` ends with `Ok(0)`. Send-side errors are reported by the next `write`, `flush`, or `close_write`, never by `read`, so the plaintext and `close_notify` the peer sent before closing can be read first.
 

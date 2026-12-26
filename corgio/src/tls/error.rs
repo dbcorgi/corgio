@@ -81,7 +81,7 @@ pub enum DetachError {
     /// again will not succeed: [`read`](TlsStream::read) (or [`write`](TlsStream::write) /
     /// [`flush`](TlsStream::flush) for a send error) reports what happened, and the handler closes the socket.
     Ended(Box<TlsStream>),
-    /// The socket remains registered on this thread. Any receive disarmed for the move is armed again.
+    /// The socket remains registered on this thread. Its receive keeps its place in the buffer queue.
     Retained {
         /// Why the socket could not be detached.
         error: io::Error,

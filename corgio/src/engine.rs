@@ -3,7 +3,7 @@
 //! one exception: `Context::adopt`, which only the loop calls, puts an accepted connection in the socket table.
 
 use crate::buf::{Buf, BufferStats, Sizes};
-use crate::sock::{AttachError, DetachError, Sock, SocketRef};
+use crate::sock::{AttachError, Sock, SocketRef};
 use std::cell::{Ref, RefMut};
 use std::io;
 use std::net::SocketAddr;
@@ -22,6 +22,16 @@ pub(crate) enum Arm {
     Read,
 }
 
+/// Only `Detached` and `Closed` remove a live slot. Keep preflight refusals distinct from OS errors,
+/// which can have the same error kinds even when restoring the registration failed.
+pub(crate) enum Detach {
+    Detached(std::net::TcpStream),
+    Dead,
+    Busy,
+    Retained(io::Error),
+    Closed(io::Error),
+}
+
 /// The requests a handler makes on its thread's sockets. `connect`, `recv`, `cancel_recv`, `send`,
 /// `send_vectored`, `shutdown_write` and `close` end with a completion delivered later; the other methods answer
 /// on return.
@@ -34,8 +44,8 @@ pub(crate) trait Engine {
     /// non-blocking if `switch`. Returns the error if it cannot switch the connection or cannot put it in.
     fn attach(&mut self, stream: std::net::TcpStream, switch: bool) -> Result<Sock, AttachError>;
 
-    /// Detaches the socket. The second value tells whether its slot was removed from the table.
-    fn detach(&mut self, sock: Sock) -> (Result<std::net::TcpStream, DetachError>, bool);
+    /// An expected TLS read must still be armed: otherwise its completion is already queued.
+    fn detach(&mut self, sock: Sock, read: Option<u64>) -> Detach;
 
     /// Arms a receive on the socket. Each received buffer arrives as `Recv`; `arm` tells when the receive ends.
     /// Without buffers to read into, it waits for them. For a dead number it is `Recv(Err(NotFound), false)`.
