@@ -962,6 +962,8 @@ To finish, close the socket with a token other than the stream's. Keep passing o
 
 In 0.8, `TlsStream::detach` returns one `DetachedTls` instead of a `(TcpStream, Session)` pair. On the destination thread `detached.attach(cx, token)` registers the socket without starting I/O. `AttachError::Rejected { stream, .. }` returns the whole `Box<DetachedTls>` for another attempt, including unread plaintext and unsent ciphertext. `AttachError::Closed` is final. On success, call `start` once: it can send immediately and may report `readable` for buffered plaintext or a peer's `close_notify` instead of arming a receive. After the plaintext, `read` returns `Ok(0)` for `close_notify`.
 
+Before attaching an idle connection, `detached.peek(&mut [0; 1])` checks the non-blocking TCP socket without consuming input. `Ok(0)` means TCP EOF, `WouldBlock` means nothing is ready right now, and `Ok(1)` means wire data is waiting. It might be a TLS control record rather than application data. Attach the connection and let TLS process it before deciding whether to reuse it. `peek` cannot see plaintext or `close_notify` already held by the session.
+
 If `detach` fails, match `corgio::tls::DetachError`:
 
 - `Busy(stream)`: pass on pending completions, drain held ciphertext with `read` and `resume`, then try again. A peer that keeps sending may keep the stream busy.
