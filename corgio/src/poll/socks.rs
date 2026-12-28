@@ -1005,26 +1005,34 @@ impl Socks {
         window: Option<&mut Window>,
     ) {
         let sizes = pool.sizes();
-        let one = entry.recv.as_ref().expect("pending receive").arm == Arm::Buffer;
-        let mut window = window.filter(|_| !one);
-        let target = if let Some(w) = &mut window {
+        let bound = match entry.recv.as_ref().expect("pending receive").arm {
+            Arm::Buffer => Some(sizes.buffer),
+            Arm::Batch(n) => Some(n as usize),
+            _ => None,
+        };
+        let mut window = window.filter(|_| bound.is_none());
+        let target = if let Some(bytes) = bound {
+            bytes.div_ceil(sizes.buffer).min(sizes.read_bufs)
+        } else if let Some(w) = &mut window {
             w.target(sizes)
-        } else if entry.full && !one {
+        } else if entry.full {
             sizes.read_bufs
         } else {
             1
         };
         let want = target.min(pool.free() - RESERVED_BUFS);
+        let capacity = want * sizes.buffer;
+        let offered = bound.map_or(capacity, |n| n.min(capacity));
         let finish = |entry: &mut Entry, bids: &[u16], read: io::Result<usize>| {
             if let Some(w) = window {
                 w.record(&read, want * sizes.buffer, want < target);
             }
-            Self::received(entry, pool, finished, bids, sizes.buffer, read);
+            Self::received(entry, pool, finished, bids, sizes.buffer, offered, read);
         };
         let first = pool.take().expect("a free buffer above the reserve");
         if want == 1 {
             // The borrow of the buffer lives only during the read.
-            let read = (&entry.stream).read(&mut pool.whole_mut(first));
+            let read = (&entry.stream).read(&mut pool.whole_mut(first)[..offered]);
             return finish(entry, &[first], read);
         }
         let mut bids = [0u16; MAX_READ_BUFS];
@@ -1039,8 +1047,11 @@ impl Socks {
                 std::array::from_fn(|_| None);
             let mut slices: [IoSliceMut<'_>; MAX_READ_BUFS] =
                 std::array::from_fn(|_| IoSliceMut::new(&mut []));
+            let mut left = offered;
             for ((held, slice), &bid) in storage.iter_mut().zip(&mut slices).zip(bids) {
-                *slice = IoSliceMut::new(held.insert(pool.whole_mut(bid)));
+                let n = left.min(sizes.buffer);
+                *slice = IoSliceMut::new(&mut held.insert(pool.whole_mut(bid))[..n]);
+                left -= n;
             }
             (&entry.stream).read_vectored(&mut slices[..want])
         };
@@ -1056,6 +1067,7 @@ impl Socks {
         finished: &mut VecDeque<Finished>,
         bids: &[u16],
         buffer: usize,
+        offered: usize,
         read: io::Result<usize>,
     ) {
         let want = bids.len();
@@ -1080,7 +1092,7 @@ impl Socks {
                 // must report EOF, so the flag is kept. On Windows `mio` turns events back on only after
                 // `WouldBlock`, so the flag is kept even after a short read and cleared at the next read's
                 // `WouldBlock`.
-                if n < total && !entry.read_closed && !cfg!(windows) {
+                if n < offered && !entry.read_closed && !cfg!(windows) {
                     entry.readable = false;
                 }
                 entry.full = n == total;
@@ -1098,6 +1110,7 @@ impl Socks {
                         let more = match arm {
                             Arm::Continuing => true,
                             Arm::Buffer => false,
+                            Arm::Batch(_) => start + buffer < n,
                             // The last buffer the read filled ends the receive.
                             #[cfg(any(feature = "rustls", feature = "openssl"))]
                             Arm::Read => start + buffer < n,
@@ -1658,6 +1671,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bounded_read_ends_on_a_partial_buffer_and_keeps_the_suffix_ready() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let sizes = Sizes::new(16 << 10, 64 << 10, 1 << 20).unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let pool = Rc::new(Pool::new(sizes).unwrap());
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            Rc::clone(&pool),
+            crate::ReadPolicy::AfterFull,
+        );
+        let (_peer, stream) = socket_with(&listener, sizes.buffer + 10);
+        let sock = socks.insert(stream, true, true, None).unwrap();
+        for (arm, expected) in [
+            (
+                Arm::Batch(sizes.buffer as u32 + 7),
+                vec![(sizes.buffer, true), (7, false)],
+            ),
+            (Arm::Batch(1), vec![(1, false)]),
+            (Arm::Buffer, vec![(2, false)]),
+        ] {
+            socks.recv(sock, 5, arm);
+            socks.read_round();
+            for (n, more) in expected {
+                let Completion::Recv(Ok(Some(buf)), actual) = socks.pop().unwrap().completion
+                else {
+                    panic!("expected a batch completion")
+                };
+                assert_eq!((buf.len(), actual), (n, more));
+                pool.give(buf.bid);
+            }
+            assert!(socks.pop().is_none());
+            assert_eq!(pool.free(), sizes.count);
+        }
+    }
+
     // A full one-shot read and a read forced down to one buffer by the pool must both
     // leave the 64 KiB resume target in place. The latter also exercises the wait list.
     #[test]
@@ -1668,6 +1717,8 @@ mod tests {
         let pool = Rc::new(Pool::new(sizes).unwrap());
         for (arm, limited, expected) in [
             (Arm::Buffer, false, 1),
+            (Arm::Batch(32768), false, 2),
+            (Arm::Batch(49152), true, 1),
             (Arm::Continuing, true, 1),
             (Arm::Continuing, false, 4),
         ] {

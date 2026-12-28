@@ -797,3 +797,113 @@ fn fixed_upload_preserves_the_next_request_and_partial_reads() {
     expect_ok(&mut client);
     done(rt);
 }
+
+#[test]
+fn serial_client_reuses_only_complete_persistent_connections() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let origin = Origin::new(l.local_addr().unwrap(), "origin.test").unwrap();
+    let t = thread::spawn(move || {
+        let mut a = accept(&l);
+        assert!(read_head(&mut a).starts_with("GET /one "));
+        a.write_all(OK).unwrap();
+        assert!(read_head(&mut a).starts_with("GET /two "));
+        a.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        let mut b = accept(&l);
+        assert!(read_head(&mut b).starts_with("GET /bad "));
+        b.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nx")
+            .unwrap();
+        drop(b);
+        let mut c = accept(&l);
+        assert!(read_head(&mut c).starts_with("GET /again "));
+        c.write_all(OK).unwrap();
+    });
+    let mut client = corgio_http::Client::new(origin, Limits::default()).unwrap();
+    assert!(client.get("invalid").is_err());
+    assert_eq!(client.get("/one").unwrap().body, b"web\n");
+    assert!(client.get("/two").unwrap().close);
+    assert!(client.get("/bad").is_err());
+    assert_eq!(client.get("/again").unwrap().body, b"web\n");
+    drop(client);
+    t.join().unwrap();
+}
+
+#[test]
+fn client_without_idle_pool_recovers_after_timeout() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let origin = Origin::new(l.local_addr().unwrap(), "origin.test").unwrap();
+    let t = thread::spawn(move || {
+        let mut stalled = accept(&l);
+        assert!(read_head(&mut stalled).starts_with("GET /stall "));
+        for _ in 0..2 {
+            let mut s = accept(&l);
+            assert!(read_head(&mut s).starts_with("GET /ok "));
+            s.write_all(OK).unwrap();
+            assert_eq!(s.read(&mut [0]).unwrap(), 0);
+        }
+    });
+    let mut c = corgio_http::Client::new(
+        origin,
+        Limits {
+            idle: 0,
+            exchange_timeout: Duration::from_millis(300),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        c.get("/stall").unwrap_err().kind(),
+        std::io::ErrorKind::TimedOut
+    );
+    for _ in 0..2 {
+        assert_eq!(c.get("/ok").unwrap().body, b"web\n");
+    }
+    t.join().unwrap();
+}
+
+#[test]
+fn large_fixed_body_followed_by_pipeline_survives_short_final_batch() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.set_nonblocking(true).unwrap();
+    let origin = Origin::new(l.local_addr().unwrap(), "origin.test").unwrap();
+    let rt = serve(
+        builder().read_size(65536),
+        Limits::default(),
+        Some(origin),
+        || |_| Action::Forward,
+    )
+    .unwrap();
+    let mut down = socket(rt.local_addrs()[0]);
+    let data: Vec<_> = (0..148001).map(|i| (i % 211) as u8).collect();
+    write!(
+        down,
+        "POST /bulk HTTP/1.1\r\nHost: a\r\nContent-Length: {}\r\n\r\n",
+        data.len()
+    )
+    .unwrap();
+    let mut up = accept(&l);
+    assert!(read_head(&mut up).starts_with("POST /bulk "));
+    let mut body = data.clone();
+    body.extend_from_slice(b"GET /tail HTTP/1.1\r\nHost: a\r\n\r\n");
+    down.write_all(&body).unwrap();
+    let mut actual = vec![0; data.len()];
+    up.read_exact(&mut actual).unwrap();
+    assert!(actual == data);
+    write!(
+        up,
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+        data.len()
+    )
+    .unwrap();
+    assert!(read_head(&mut down).starts_with("HTTP/1.1 200 "));
+    up.write_all(&data).unwrap();
+    actual.fill(0);
+    down.read_exact(&mut actual).unwrap();
+    assert!(actual == data);
+    assert!(read_head(&mut up).starts_with("GET /tail "));
+    up.write_all(OK).unwrap();
+    expect_ok(&mut down);
+    done(rt);
+}

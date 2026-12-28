@@ -16,6 +16,8 @@ pub(crate) enum Arm {
     Continuing,
     /// For one buffer, which comes with `more = false`.
     Buffer,
+    /// One bounded read, with a completion per buffer and more=false on the last.
+    Batch(u32),
     /// For one read, which fills as many buffers as a read of a continuing receive would. Every buffer of the
     /// read comes with `more = true`, except the last. Only the TLS stream arms it.
     #[cfg(any(feature = "rustls", feature = "openssl"))]

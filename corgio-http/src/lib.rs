@@ -3,6 +3,8 @@
 pub mod h1;
 
 mod budget;
+mod client;
+pub use client::Client;
 mod driver;
 mod inspection;
 #[cfg(feature = "rustls")]
@@ -217,11 +219,7 @@ where
 pub fn get(origin: Origin, path: &str, mut limits: Limits) -> io::Result<Response> {
     limits.check()?;
     limits.idle = 0;
-    let invalid = |_| io::Error::new(io::ErrorKind::InvalidInput, "invalid GET");
-    let data = Request::get(path, origin.authority.as_str())
-        .map_err(invalid)?
-        .forward(&origin.authority)
-        .map_err(invalid)?;
+    let data = client::encode(&origin, path)?;
     let (tx, rx) = std::sync::mpsc::channel();
     let timeout = limits.connect_timeout + limits.exchange_timeout + Duration::from_secs(1);
     let runtime = Builder::new().threads(1).start(move |cx| {

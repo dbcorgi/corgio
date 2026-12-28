@@ -24,11 +24,31 @@ The client should print a 200 response and the text `web`. The last two proxy ar
 
 - `serve` accepts a Corgio builder, per-worker limits, an optional fixed origin, and a service factory. Each worker creates its own synchronous callback. Return `Action::Respond` or `Action::Forward`. Do not block the worker.
 - `get` starts a single worker without listeners, returns one response or error and joins that worker. It is a blocking convenience function for the caller. Forwarding uses the existing worker and its own pool.
+- `Client::new` keeps one worker for serial GETs on a single plaintext origin. Call `Client::get` from a blocking thread. With a nonzero idle limit the worker can reuse one connection after a complete, self-delimited response. A close indication, timeout, malformed response or unexpected EOF retires it. A peer may close an idle socket at any time. Failed requests are never automatically retried.
 - `h1` exposes the codec for incremental input and comparison against other transports. Discard a decoder and its connection after an error. EOF before a full message is a failure.
 - Every worker has a single immutable upstream destination. Use separate runtimes for different origins or trust boundaries. No DNS resolution or automatic replay occurs.
 - Each worker uses nonrepeating socket IDs with separate operation tags. Closing retains the wire and submitted buffers through the last completion. A complete, untransformed piece of a fixed-length body may move directly from a one-shot receive into an idle send queue. Fragmented metadata and mixed input are copied and the receive buffer is returned before waiting for more input. The driver uses SendQueue for ordered partial writes.
 - A downstream exchange leases an origin exclusively. Clean responses may release their origin independently of downstream persistence. Observe idle connections using one-shot reads and disarm before leasing. Close on ambiguous completion, extra bytes, EOF or timeout. A peer can still close after checkout. Failed writes are never retried.
 - Scratch storage defaults to 32 MiB per worker. It covers retained decoder bytes, queued requests and deferred writes. It excludes header objects, temporary encoding, application data, Corgio buffers and kernel memory. A failed scratch reservation can close the connection.
+
+## Repeated GET requests
+
+```rust,no_run
+use corgio_http::{Client, Limits, Origin};
+let origin = Origin::new("127.0.0.1:9000".parse().unwrap(), "origin.test").unwrap();
+let mut client = Client::new(origin, Limits::default())?;
+for path in ["/first", "/second"] {
+    let response = client.get(path)?;
+    println!("{}", response.status);
+}
+# Ok::<(), std::io::Error>(())
+```
+
+Set `Limits { idle: 0, ..Limits::default() }` to reuse only the runtime. The response body limit is 32 KiB. Dropping the client joins its worker. If the outer wait for the worker itself times out, construct a new client.
+
+## Worker placement
+
+Listeners inherit the supplied Corgio builder. With a dedicated CPU set, compare `Builder::placement(corgio::Placement::Cpus(ids))` with unpinned workers. The number of IDs must match the worker count. For connections with uneven lifetimes, `Builder::balance(corgio::Balance::FewestSources)` counts registered sockets, including origin sockets. It adds accounting work and does not migrate existing connections. The default remains round robin.
 
 ## Bounded inspection
 
@@ -59,7 +79,7 @@ Only the first result in an empty queue requests a remote turn. The worker moves
 
 Enable the `rustls` feature and configure a crypto provider through the runtime. Pass a shared `Arc<rustls::ServerConfig>` to `serve_tls` for streaming or `serve_inspected_tls` for bounded inspection, before the factory argument. Both use the same service factories as their plaintext equivalents. Configure the certificate for the listener. ALPN can be empty or HTTP/1.1 only. Early data is rejected at startup. The listener decrypts on the worker owning the socket, keeps one HTTP output frame until its encrypted output flushes, and sends close_notify on successful HTTP close. Timeouts and errors can abort the connection.
 
-TLS session memory is separate from the scratch limit. Configure the connection count and handshake deadline (the header timeout includes the handshake) accordingly. The upstream leg is plaintext. This feature does not add TLS to `get`.
+TLS session memory is separate from the scratch limit. Configure the connection count and handshake deadline (the header timeout includes the handshake) accordingly. The upstream leg is plaintext. This feature does not add TLS to `get` or `Client`.
 
 ```sh
 cargo test -p corgio-http --locked --features rustls
@@ -67,7 +87,7 @@ cargo test -p corgio-http --locked --features rustls
 
 ## Streaming and backpressure
 
-`Action::Forward` streams uploads and responses independently. The proxy can send an already buffered fixed-length prefix with its head without waiting for more data. It can also pass a receive buffer of up to 32 KiB directly to the plaintext writer when all bytes belong to the same fixed-length body. An outstanding write pauses the one-shot read on its source. The last matching send completion makes that direction writable again. When buffers are scarce, the driver defers one frame per destination, charges it to the worker budget and retries in FIFO order after completions. A stalled upload still permits reading an early response. The upstream socket is retired on early final responses, incomplete messages, unread extra bytes and EOF.
+`Action::Forward` streams uploads and responses independently. The proxy can send an already buffered fixed-length prefix with its head without waiting for more data. On a plaintext leg, the proxy can read multiple buffers in one call and submit them together when the entire read belongs to a fixed-length body. It caps the read at the remaining length, 64 KiB, the runtime read size and the available pool capacity. A chunked stream still goes through the parser and takes up to 32 KiB per batch. Short reads progress immediately. The default runtime buffer stays at 16 KiB. Use `Builder::read_size(16384)` with that buffer size to restrict each read to one buffer. An outstanding write pauses the one-shot read on its source. The last matching send completion makes that direction writable again. When buffers are scarce, the driver defers one frame per destination, charges it to the worker budget and retries in FIFO order after completions. A stalled upload still permits reading an early response. The upstream socket is retired on early final responses, incomplete messages, unread extra bytes and EOF.
 
 The service callback receives the request head. A local response to a request with an unread body closes the connection. Both the local `Response` encoder and standalone `get` collector use a 32 KiB body limit. For a different transport, feed the public codec up to 16 KiB per read and drive it as follows.
 

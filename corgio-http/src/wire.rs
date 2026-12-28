@@ -27,6 +27,7 @@ pub(crate) struct Wire {
     pub closing: bool,
     pub connecting: bool,
     pub send: SendQueue,
+    pub prefix: Vec<corgio::Buf>,
     #[cfg(feature = "rustls")]
     pub tls: Option<Box<crate::secure::Secure>>,
     deferred: Option<(Vec<u8>, Credit)>,
@@ -41,6 +42,7 @@ impl Wire {
             closing: false,
             connecting,
             send: SendQueue::new(),
+            prefix: Vec::new(),
             #[cfg(feature = "rustls")]
             tls: None,
             deferred: None,
@@ -56,6 +58,16 @@ impl Wire {
             }
             cx.recv(self.sock, self.id << 2 | IO);
             self.reading = true;
+        }
+    }
+    // Never cross a known message boundary in a multi-buffer read. When the
+    // remaining body fits one buffer, the parser handles any pipelined suffix.
+    pub fn arm_body(&mut self, cx: &mut Cx, bound: usize) {
+        if !self.reading && self.plaintext() && bound > 16 * 1024 {
+            cx.recv_batch(self.sock, self.id << 2 | IO, bound);
+            self.reading = true;
+        } else {
+            self.arm(cx);
         }
     }
     pub fn disarm(&mut self, cx: &mut Cx) -> bool {
@@ -74,8 +86,11 @@ impl Wire {
         self.clear(cx);
         self.timer = Some(cx.set_timer_after(d, self.id as usize));
     }
-    pub fn forward(&mut self, cx: &mut Cx, buf: corgio::Buf) {
+    pub fn forward(&mut self, cx: &mut Cx, prefix: &mut Vec<corgio::Buf>, buf: corgio::Buf) {
         debug_assert!(!self.closing && !self.writing());
+        for part in prefix.drain(..) {
+            self.send.push(part);
+        }
         self.send.push(buf);
         self.flush(cx)
     }
@@ -172,6 +187,9 @@ impl Wire {
     pub fn close(&mut self, cx: &mut Cx) {
         if !self.closing {
             self.closing = true;
+            for part in self.prefix.drain(..) {
+                cx.release(part);
+            }
             self.clear(cx);
             self.abandon(cx);
             cx.close(self.sock, self.id << 2 | CLOSE);

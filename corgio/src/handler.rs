@@ -330,6 +330,25 @@ impl<M> Context<'_, M> {
         self.socks.recv(sock, token, Arm::Buffer);
     }
 
+    /// Arms one read, up to `bytes` or the configured read size, whichever is
+    /// smaller. Short reads and pool pressure can return fewer bytes. This
+    /// overrides the adaptive window for one read without training it.
+    ///
+    /// One [`Completion::Recv`] arrives per filled buffer in order. Only the
+    /// last one has `more` false. EOF and errors work as for [`Self::recv`].
+    /// Release or forward every buffer, including those delivered after close.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` is zero or a receive is already armed.
+    pub fn recv_batch(&mut self, sock: Sock, token: u64, bytes: usize) {
+        check_token(token);
+        assert!(bytes > 0);
+        // Even the largest configured read fits in u32.
+        self.socks
+            .recv(sock, token, Arm::Batch(bytes.min(u32::MAX as usize) as u32));
+    }
+
     /// Arms a receive that ends after one read. The read fills as many buffers as a read of
     /// [`recv_vectored`](Context::recv_vectored) would (one, or up to `read_size` by the read policy), and each
     /// arrives as `Recv(Ok(Some(buf)), more)` with `more` true on all but the last. EOF and errors end it as they

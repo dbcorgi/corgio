@@ -249,6 +249,13 @@ impl Requests {
         }
         Ok(r)
     }
+    pub(crate) fn read_bound(&self) -> usize {
+        if self.buffered() == 0 {
+            self.1.read_bound()
+        } else {
+            0
+        }
+    }
     pub(crate) fn direct(&mut self, n: usize) -> bool {
         self.buffered() == 0 && self.1.direct(n)
     }
@@ -301,9 +308,11 @@ impl Requests {
         let Some(end) = self.0.end()? else {
             return Ok(None);
         };
-        let mut storage = [httparse::EMPTY_HEADER; FIELDS];
-        let mut req = httparse::Request::new(&mut storage);
-        let parsed = req.parse(&self.0.bytes[..end]).map_err(parse_error)?;
+        let mut storage = [std::mem::MaybeUninit::uninit(); FIELDS];
+        let mut req = httparse::Request::new(&mut []);
+        let parsed = req
+            .parse_with_uninit_headers(&self.0.bytes[..end], &mut storage)
+            .map_err(parse_error)?;
         if parsed != httparse::Status::Complete(end) || req.version != Some(1) {
             return Err(Error::Invalid);
         }

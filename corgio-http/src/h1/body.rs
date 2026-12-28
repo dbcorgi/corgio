@@ -100,13 +100,22 @@ impl Body {
     pub fn done(&self) -> bool {
         matches!(self.phase, Phase::Done)
     }
+    // Chunk framing passes through the parser, leaving room for trailers and
+    // pipelined bytes. Only fixed-length input can bypass it.
+    pub fn read_bound(&self) -> usize {
+        match self.phase {
+            Phase::Data(n) if !self.chunked => n.min(super::MAX_WIRE),
+            _ if self.chunked && !self.done() => super::MAX_BODY,
+            _ => 0,
+        }
+    }
     // Advance only when the entire receive belongs to this fixed-size body.
     // Mixed input must pass through the ordinary parser to preserve the suffix.
     pub fn direct(&mut self, n: usize) -> bool {
         let Phase::Data(left) = self.phase else {
             return false;
         };
-        if self.chunked || n == 0 || n > left || n > super::MAX_BODY {
+        if self.chunked || n == 0 || n > left || n > super::MAX_WIRE {
             return false;
         }
         self.remaining -= n;
@@ -132,8 +141,15 @@ impl Body {
         let mut first = None;
         let mut rest = Vec::new();
         let mut payload_len = 0;
+        // Aggregate a full batch in one output. Keep the usual per-frame
+        // budget on partial reads and when a response head shares the frame.
+        let piece = if self.chunked && relay && out.is_empty() && input.len() >= super::MAX_BODY {
+            super::MAX_BODY
+        } else {
+            PIECE
+        };
         let mut parts = 0;
-        while pos < input.len() && payload_len < PIECE && parts < 256 {
+        while pos < input.len() && payload_len < piece && parts < 256 {
             let bytes = &input[pos..];
             match self.phase {
                 Phase::Done => break,
@@ -199,7 +215,7 @@ impl Body {
                         Phase::Data(n) => n,
                         _ => usize::MAX,
                     };
-                    let n = remaining.min(bytes.len()).min(PIECE - payload_len);
+                    let n = remaining.min(bytes.len()).min(piece - payload_len);
                     self.remaining = self.remaining.checked_sub(n).ok_or(Error::BodyLimit)?;
                     if self.chunked && relay {
                         let span = pos..pos + n;

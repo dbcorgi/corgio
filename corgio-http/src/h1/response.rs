@@ -8,9 +8,12 @@ fn parse(head: &mut Head) -> Result<Option<Parsed>, Error> {
     let Some(end) = head.end()? else {
         return Ok(None);
     };
-    let mut storage = [httparse::EMPTY_HEADER; FIELDS];
-    let mut res = httparse::Response::new(&mut storage);
-    if res.parse(&head.bytes[..end]).map_err(parse_error)? != httparse::Status::Complete(end)
+    let mut storage = [std::mem::MaybeUninit::uninit(); FIELDS];
+    let mut res = httparse::Response::new(&mut []);
+    if httparse::ParserConfig::default()
+        .parse_response_with_uninit_headers(&mut res, &head.bytes[..end], &mut storage)
+        .map_err(parse_error)?
+        != httparse::Status::Complete(end)
         || res.version != Some(1)
     {
         return Err(Error::Invalid);
@@ -86,6 +89,13 @@ pub struct ReplyStream {
 impl ReplyStream {
     pub fn buffered(&self) -> usize {
         self.head.bytes.len()
+    }
+    pub(crate) fn read_bound(&self) -> usize {
+        if self.buffered() == 0 {
+            self.body.read_bound()
+        } else {
+            0
+        }
     }
     pub(crate) fn direct(&mut self, n: usize) -> Option<bool> {
         if self.started && self.buffered() == 0 && self.body.direct(n) {
@@ -174,6 +184,7 @@ impl ReplyStream {
 pub struct Responses {
     head: Head,
     pending: Option<Response>,
+    retire: bool,
     body: Body,
     interim: u8,
 }
@@ -193,6 +204,7 @@ impl Responses {
             let Some(p) = parse(&mut self.head)? else {
                 return if eof { Err(Error::Invalid) } else { Ok(None) };
             };
+            self.retire |= p.meta.close;
             if p.status.is_informational() {
                 self.interim += 1;
                 if self.interim > 8 {
@@ -207,7 +219,7 @@ impl Responses {
                 fields: p.meta.fields,
                 body: Vec::new(),
                 trailers: vec![],
-                close: p.meta.close || f == Framing::UntilEof,
+                close: self.retire || f == Framing::UntilEof,
             });
         }
         let r = self.pending.as_mut().unwrap();
@@ -228,6 +240,7 @@ impl Responses {
             return Err(Error::Invalid);
         }
         self.interim = 0;
+        self.retire = false;
         Ok(self.pending.take())
     }
 }

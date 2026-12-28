@@ -55,6 +55,7 @@ struct Up {
 }
 
 pub(crate) struct Driver<S> {
+    pub calls: Option<std::sync::mpsc::Receiver<crate::client::Call>>,
     limits: Limits,
     origin: Option<Origin>,
     service: S,
@@ -85,6 +86,7 @@ impl<S: FnMut(&Request, &[u8]) -> Inspection> Driver<S> {
         service: S,
     ) -> Self {
         Self {
+            calls: None,
             scratch: Budget::new(limits.scratch_bytes),
             limits,
             origin,
@@ -130,7 +132,7 @@ impl<S: FnMut(&Request, &[u8]) -> Inspection> Driver<S> {
                 Ok(Event::Wait) => (),
                 Ok(Event::Read(buf)) => {
                     w.reading = false;
-                    self.received(cx, id, buf)
+                    self.received(cx, id, &mut Vec::new(), buf)
                 }
                 Ok(Event::Written) => self.written(cx, id),
                 Ok(Event::Short) => self.tls_starved.push(id),
@@ -375,7 +377,15 @@ impl<S: FnMut(&Request, &[u8]) -> Inspection> Driver<S> {
             }
         }
     }
-    fn received(&mut self, cx: &mut Cx, id: Id, buf: corgio::Buf) {
+    fn release_read(cx: &mut Cx, prefix: &mut Vec<corgio::Buf>, buf: corgio::Buf) {
+        for part in prefix.drain(..) {
+            cx.release(part);
+        }
+        cx.release(buf);
+    }
+
+    fn received(&mut self, cx: &mut Cx, id: Id, prefix: &mut Vec<corgio::Buf>, buf: corgio::Buf) {
+        let n = buf.len() + prefix.iter().map(corgio::Buf::len).sum::<usize>();
         let room = || {
             let stats = cx.buffer_stats();
             self.paused.is_empty() && stats.in_use <= stats.limit / 2
@@ -387,18 +397,21 @@ impl<S: FnMut(&Request, &[u8]) -> Inspection> Driver<S> {
                     && !w.writing()
                     && !self.active[&up].committed
                     && room()
-                    && d.input.direct(buf.len())
+                    && d.input.direct(n)
                 {
-                    w.forward(cx, buf);
+                    w.forward(cx, prefix, buf);
                     return;
                 }
             }
-            if !d.credit.append(d.input.buffered(), buf.len()) {
-                cx.release(buf);
+            if !d.credit.append(d.input.buffered(), n) {
+                Self::release_read(cx, prefix, buf);
                 return self.disconnect(cx, id);
             }
-            let result = d.input.push(&cx.bytes(&buf));
-            cx.release(buf);
+            let result = prefix
+                .iter()
+                .chain([&buf])
+                .try_for_each(|part| d.input.push(&cx.bytes(part)));
+            Self::release_read(cx, prefix, buf);
             if result.is_err() {
                 self.disconnect(cx, id)
             } else if matches!(d.state, State::Head) {
@@ -411,15 +424,15 @@ impl<S: FnMut(&Request, &[u8]) -> Inspection> Driver<S> {
         } else if let Some(up) = self.active.get_mut(&id) {
             if matches!(up.to, Recipient::Client(_)) {
                 let result = up.input.feed(&cx.bytes(&buf));
-                cx.release(buf);
+                Self::release_read(cx, prefix, buf);
                 self.collect(cx, id, result);
                 return;
             }
             if let Recipient::Down(d) = up.to {
                 let w = self.wires.get_mut(&d).unwrap();
                 if up.committed && w.plaintext() && !w.writing() && room() {
-                    if let Some(complete) = up.reply.direct(buf.len()) {
-                        w.forward(cx, buf);
+                    if let Some(complete) = up.reply.direct(n) {
+                        w.forward(cx, prefix, buf);
                         if complete {
                             let reusable = up.reply.reusable();
                             self.down.get_mut(&d).unwrap().state = State::Writing;
@@ -430,15 +443,18 @@ impl<S: FnMut(&Request, &[u8]) -> Inspection> Driver<S> {
                     }
                 }
             }
-            let result = up.credit.append(up.reply.buffered(), buf.len())
-                && up.reply.push(&cx.bytes(&buf)).is_ok();
-            cx.release(buf);
+            let result = up.credit.append(up.reply.buffered(), n)
+                && prefix
+                    .iter()
+                    .chain([&buf])
+                    .all(|part| up.reply.push(&cx.bytes(part)).is_ok());
+            Self::release_read(cx, prefix, buf);
             if !result {
                 return self.fail(cx, id, io::ErrorKind::InvalidData);
             }
             self.download(cx, id, false)
         } else {
-            cx.release(buf);
+            Self::release_read(cx, prefix, buf);
             self.retire_idle(cx, id);
         }
     }
@@ -446,6 +462,11 @@ impl<S: FnMut(&Request, &[u8]) -> Inspection> Driver<S> {
     fn collect(&mut self, cx: &mut Cx, id: Id, result: Result<Option<Response>, h1::Error>) {
         match result {
             Ok(None) => self.wires.get_mut(&id).unwrap().arm(cx),
+            Ok(Some(r)) if self.calls.is_some() => {
+                let up = self.active.remove(&id).unwrap();
+                self.release_origin(cx, id, !r.close);
+                self.deliver(cx, up.to, Ok(r));
+            }
             Ok(Some(r)) => self.finish(cx, id, Ok(r)),
             Err(_) => self.fail(cx, id, io::ErrorKind::InvalidData),
         }
@@ -478,7 +499,10 @@ impl<S: FnMut(&Request, &[u8]) -> Inspection> Driver<S> {
             }
             Ok(None) => {
                 if !down.input.body_done() || down.input.buffered() == 0 {
-                    self.wires.get_mut(&d).unwrap().arm(cx)
+                    self.wires
+                        .get_mut(&d)
+                        .unwrap()
+                        .arm_body(cx, down.input.read_bound())
                 }
             }
             Err(e) => {
@@ -505,7 +529,12 @@ impl<S: FnMut(&Request, &[u8]) -> Inspection> Driver<S> {
         let frame = match up.reply.next_frame(down.head_only, down.close, early, eof) {
             Ok(Some(frame)) => frame,
             Ok(None) => {
-                self.wires.get_mut(&id).unwrap().arm(cx);
+                let bound = if self.wires[&d].plaintext() {
+                    up.reply.read_bound()
+                } else {
+                    0
+                };
+                self.wires.get_mut(&id).unwrap().arm_body(cx, bound);
                 return;
             }
             Err(_) => return self.fail(cx, id, io::ErrorKind::InvalidData),
@@ -779,11 +808,20 @@ impl<S: FnMut(&Request, &[u8]) -> Inspection> Handler for Driver<S> {
                 }
             }
             Completion::Recv(result, more) => {
-                debug_assert!(!more);
                 w.reading = more;
                 match result {
                     Ok(Some(buf)) if w.closing => cx.release(buf),
-                    Ok(Some(buf)) => self.received(cx, id, buf),
+                    Ok(Some(buf)) if more => w.prefix.push(buf),
+                    Ok(Some(buf)) if w.prefix.is_empty() => {
+                        self.received(cx, id, &mut Vec::new(), buf)
+                    }
+                    Ok(Some(buf)) => {
+                        let mut prefix = std::mem::take(&mut w.prefix);
+                        self.received(cx, id, &mut prefix, buf);
+                        if let Some(w) = self.wires.get_mut(&id) {
+                            w.prefix = prefix;
+                        }
+                    }
                     _ if w.closing => (),
                     Ok(None) => self.eof(cx, id),
                     Err(e) => self.fail(cx, id, e.kind()),
@@ -810,6 +848,11 @@ impl<S: FnMut(&Request, &[u8]) -> Inspection> Handler for Driver<S> {
         }
     }
     fn after_completions(&mut self, cx: &mut Cx) {
+        if let Some(calls) = &self.calls {
+            if let Ok((data, tx)) = calls.try_recv() {
+                self.client(cx, data, tx);
+            }
+        }
         if let Some(limits) = self.inspection {
             if self.inbox.drain(&mut self.ready, limits.resumes_per_turn) {
                 cx.request_turn()
