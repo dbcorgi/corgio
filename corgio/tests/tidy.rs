@@ -27,7 +27,7 @@ fn is_hangul(c: char) -> bool {
 fn no_file_contains_hangul() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let mut files = Vec::new();
-    for dir in ["corgio", "examples", ".github"] {
+    for dir in ["corgio", "corgio-http", "examples", ".github"] {
         collect(&root.join(dir), &mut files);
     }
     for entry in fs::read_dir(root).unwrap() {

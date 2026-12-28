@@ -217,3 +217,64 @@ fn mail_sent_as_the_thread_goes_back_to_sleep_is_never_left_in_the_queue() {
         panic!("round {round}: {arrived} of {expected} messages arrived");
     }
 }
+
+// The application owns the work counter. A turn is a signal to drain it, and
+// must not synthesize a message or depend on another socket or timer wake.
+#[test]
+fn remote_turns_wake_the_right_worker_and_rearm_under_contention() {
+    struct Drain {
+        pending: Arc<[AtomicUsize; 2]>,
+        report: mpsc::Sender<(usize, usize)>,
+    }
+    impl Handler for Drain {
+        type Message = ();
+        fn accepted(&mut self, _: &mut Context<'_, ()>, _: usize, _: Sock) {
+            unreachable!()
+        }
+        fn completed(&mut self, _: &mut Context<'_, ()>, _: u64, _: Completion) {
+            unreachable!()
+        }
+        fn message(&mut self, _: &mut Context<'_, ()>, _: ()) {
+            panic!("unexpected message")
+        }
+        fn after_completions(&mut self, cx: &mut Context<'_, ()>) {
+            let n = self.pending[cx.thread()].swap(0, std::sync::atomic::Ordering::AcqRel);
+            if n != 0 {
+                self.report.send((cx.thread(), n)).unwrap();
+            }
+        }
+    }
+    let pending = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let (report, rx) = mpsc::channel();
+    let work = pending.clone();
+    let runtime = Builder::new()
+        .threads(2)
+        .start(move |_| Drain {
+            pending: work.clone(),
+            report: report.clone(),
+        })
+        .unwrap();
+    for worker in [1, 0, 1] {
+        thread::scope(|scope| {
+            for _ in 0..4 {
+                let pending = pending.clone();
+                let handle = runtime.handle().clone();
+                scope.spawn(move || {
+                    for _ in 0..500 {
+                        pending[worker].fetch_add(1, std::sync::atomic::Ordering::Release);
+                        handle.request_turn(worker).unwrap();
+                    }
+                });
+            }
+        });
+        let mut total = 0;
+        while total < 2000 {
+            let (id, count) = rx.recv_timeout(TIMEOUT).unwrap();
+            assert_eq!(id, worker);
+            total += count;
+        }
+        assert_eq!(total, 2000);
+    }
+    runtime.stop();
+    runtime.join_timeout(TIMEOUT).unwrap();
+}

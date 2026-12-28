@@ -65,6 +65,8 @@ pub(crate) struct Remote<M> {
     mail_state: AtomicU8,
     // What the file result queue needs from the loop thread ([`IDLE`], [`CHECK`], or [`RETRY`]).
     files_state: AtomicU8,
+    // A coalesced turn for an application-owned queue.
+    turn_state: AtomicU8,
 }
 
 impl<M> Remote<M> {
@@ -74,6 +76,7 @@ impl<M> Remote<M> {
             waker,
             mail_state: AtomicU8::new(IDLE),
             files_state: AtomicU8::new(IDLE),
+            turn_state: AtomicU8::new(IDLE),
         }
     }
 }
@@ -161,6 +164,30 @@ impl<M> Handle<M> {
             return Err(SendError(message));
         }
         Ok(())
+    }
+
+    /// Request an `after_completions` callback on a worker without posting a message.
+    /// Concurrent requests may share one callback. Publish the work before calling
+    /// this method and drain it in the callback, requesting a local turn for leftovers.
+    /// Stopping the runtime can preempt delivery even after a successful wake.
+    ///
+    /// Returns an error for an invalid index, a stopped runtime or a failed OS wake.
+    pub fn request_turn(&self, thread: usize) -> io::Result<()> {
+        let remote = self
+            .shared
+            .remotes
+            .get(thread)
+            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
+        if self.is_stopped() {
+            return Err(io::ErrorKind::BrokenPipe.into());
+        }
+        self.notify(thread, &remote.turn_state)
+    }
+
+    pub(crate) fn take_remote_turn(&self, thread: usize) -> bool {
+        let state = &self.shared.remotes[thread].turn_state;
+        // Only this worker clears the flag. Avoid a cache-line write on ordinary mail wakes.
+        state.load(Ordering::Acquire) != IDLE && state.swap(IDLE, Ordering::AcqRel) != IDLE
     }
 
     /// Tells every thread to stop. It may be called more than once.
@@ -559,6 +586,25 @@ mod tests {
     #[test]
     fn handle_is_send_and_sync() {
         assert_send_sync::<Handle<std::net::TcpStream>>();
+    }
+
+    #[test]
+    fn remote_turns_coalesce_retry_and_rearm() {
+        let (h, _seat) = one_thread_handle();
+        assert!(h.request_turn(1).is_err());
+        WAKE_FAULTS.with(|faults| faults.set(1));
+        assert!(h.request_turn(0).is_err());
+        let before = h.wakes();
+        h.request_turn(0).unwrap();
+        h.request_turn(0).unwrap();
+        assert_eq!(h.wakes(), before + 1);
+        assert!(h.take_remote_turn(0));
+        assert!(!h.take_remote_turn(0));
+        h.request_turn(0).unwrap();
+        assert_eq!(h.wakes(), before + 2);
+        assert!(!h.opening_mail(0));
+        h.stop();
+        assert!(h.request_turn(0).is_err());
     }
 
     // The run state only moves forward: asking to stop listening again keeps it, and asking after stop does not

@@ -410,6 +410,10 @@ impl<M> Prepared<M> {
                 }
             }
 
+            if woken {
+                // Clear before dispatch. Work published later must cause a fresh wake.
+                delivered |= cx.handle.take_remote_turn(thread);
+            }
             if woken || mail_pending {
                 let (pending, opened) = open_mail(
                     &inbox,

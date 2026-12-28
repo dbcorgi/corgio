@@ -1,0 +1,21 @@
+[package]
+name = "corgio-http"
+version = "0.1.0"
+edition = "2021"
+license.workspace = true
+rust-version.workspace = true
+publish = false
+description = "HTTP/1.1 server, client and streaming reverse proxy for Corgio"
+
+[dependencies]
+corgio = { path = "../corgio", version = "0.8.2" }
+httparse = "1.10.1"
+http = "1"
+
+[features]
+default = []
+rustls = ["corgio/rustls"]
+
+[dev-dependencies]
+rcgen = { version = "0.14.10", default-features = false, features = ["aws_lc_rs"] }
+corgio = { path = "../corgio", features = ["aws-lc-rs"] }

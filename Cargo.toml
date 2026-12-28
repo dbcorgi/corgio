@@ -1,5 +1,5 @@
 [workspace]
-members = ["corgio", "examples"]
+members = ["corgio", "corgio-http", "examples"]
 resolver = "2"
 
 # The dependencies (time, rcgen, zeroize) and the Windows code (`is_multiple_of`, `as_chunks`) require 1.88.

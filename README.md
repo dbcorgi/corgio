@@ -26,7 +26,7 @@ The runtime never moves a connection off the thread it was handed to. Between th
 |---|---|
 | **Execution model** | The event-loop thread count is fixed at startup, and each thread has its own mio Poll. A thread that makes a file request also starts one file thread for the blocking file calls |
 | **Programming model** | The handler puts requests into its `Context`; the runtime does the I/O and calls the user's `Handler` with each completion on the thread that owns the socket |
-| **Contents** | A single crate, `corgio`, with connection accept and thread placement, runtime-owned buffers, timers, messages between threads, file requests that do not block the loop, and CPU pinning with automatic NUMA placement. TLS (`corgio::tls`) is an optional feature (see "Features" below) |
+| **Contents** | The `corgio` runtime with connection accept and thread placement, runtime-owned buffers, timers, messages between threads, file requests that do not block the loop, and CPU pinning with automatic NUMA placement. TLS (`corgio::tls`) is an optional feature (see "Features" below) |
 | **Dependencies** | mio, plus `libc` (Unix) and `windows-sys` (Windows) called directly for CPU pinning, for buffer memory on Linux and macOS, and for `O_NONBLOCK` in file opens on Unix (both the same versions mio uses). The TLS features add [rustls](https://github.com/rustls/rustls) (`rustls`, `aws-lc-rs`, `ring`) or the [openssl](https://github.com/rust-openssl/rust-openssl) crate (`openssl`, `openssl-vendored`) |
 | **Safety** | `unsafe` appears only in the two OS-call modules for CPU pinning and reading the CPU layout (`affinity`, `topology`), and in the Linux and macOS buffer memory (`mem`: mmap, `madvise`). `corgio::tls` uses `#![forbid(unsafe_code)]` |
 | **Status** | The public API may change |
@@ -302,12 +302,17 @@ The runtime reads and writes the sockets itself, so the Windows rule against spi
 ```text
 corgio/          Runtime crate. src/tls/ (tls module) is enabled by features
 corgio/tests/    Integration tests: runtime/ and tls/ (one binary each), accept_retry.rs and signal.rs (separate binaries), bench.rs and bench_wake.rs (ignored measurements), tidy.rs (repository text rules)
+corgio-http/     Experimental HTTP/1.1 server, client and streaming fixed-origin proxy (unpublished)
 examples/        Examples built only on the public API (redis_relay: a Redis relay server)
 ```
 
+Use `Handle::request_turn` to signal application-owned queues from outside a worker. Concurrent signals can share a single `after_completions` call. Use `Handle::send` when each item needs its own message callback.
+
+See the [HTTP milestone and loopback examples](corgio-http/README.md) for supported messages and limits.
+
 ## Features
 
-There is a single crate, `corgio`, and no features are enabled by default. Without features you get only the core runtime used through handlers. Enable what you need in the `corgio` dependency in `Cargo.toml`, as in `features = ["aws-lc-rs", "logging"]`. `corgio::tls` exists when at least one TLS engine is enabled; the rustls and OpenSSL engines can be enabled together.
+The `corgio` runtime has no features enabled by default. Without features you get only the core runtime used through handlers. Enable what you need in the `corgio` dependency in `Cargo.toml`, as in `features = ["aws-lc-rs", "logging"]`. `corgio::tls` exists when at least one TLS engine is enabled; the rustls and OpenSSL engines can be enabled together.
 
 | Feature | Enables |
 |---|---|

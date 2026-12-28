@@ -166,7 +166,7 @@ pub(crate) fn no_buffers() -> io::Error {
 }
 
 /// Whether the error is the OS's lack of buffer memory (`ENOBUFS`, `WSAENOBUFS` on Windows).
-pub(crate) fn is_no_buffers(error: &io::Error) -> bool {
+pub fn is_no_buffers(error: &io::Error) -> bool {
     matches!(errno::NO_BUFFERS, Some(code) if error.raw_os_error() == Some(code))
 }
 
