@@ -1,6 +1,6 @@
 [package]
 name = "corgio"
-version = "0.8.2"
+version = "0.8.3"
 edition = "2021"
 license.workspace = true
 rust-version.workspace = true
@@ -44,7 +44,8 @@ openssl = { version = "0.10.82", optional = true }
 socket2 = "0.6"
 
 # The two crates below are used for OS calls. Both are the same versions mio already uses, so no new crate enters
-# the dependency graph. libc: on Linux src/affinity.rs pins threads to CPUs and src/topology.rs reads the CPU
+# the dependency graph. libc: on Linux src/fds.rs grows the file descriptor table,
+# src/affinity.rs pins threads to CPUs and src/topology.rs reads the CPU
 # layout with it, on Linux and macOS src/mem.rs gets the buffer memory with it (mmap, madvise), and on every Unix
 # src/file.rs takes `O_NONBLOCK` from it. windows-sys's Win32_Foundation is there for the HANDLE type
 # GetCurrentThread returns and for ERROR_INSUFFICIENT_BUFFER.
