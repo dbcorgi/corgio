@@ -27,8 +27,8 @@ The runtime never moves a connection off the thread it was handed to. Between th
 | **Execution model** | The event-loop thread count is fixed at startup, and each thread has its own mio Poll. A thread that makes a file request also starts one file thread for the blocking file calls |
 | **Programming model** | The handler puts requests into its `Context`; the runtime does the I/O and calls the user's `Handler` with each completion on the thread that owns the socket |
 | **Contents** | A single crate, `corgio`, with connection accept and thread placement, runtime-owned buffers, timers, messages between threads, file requests that do not block the loop, and CPU pinning with automatic NUMA placement. TLS (`corgio::tls`) is an optional feature (see "Features" below) |
-| **Dependencies** | mio, plus `libc` (Unix) and `windows-sys` (Windows) called directly for CPU pinning, for buffer memory on Linux and macOS, and for `O_NONBLOCK` in file opens on Unix (both the same versions mio uses). The TLS features add [rustls](https://github.com/rustls/rustls) (`rustls`, `aws-lc-rs`, `ring`) or the [openssl](https://github.com/rust-openssl/rust-openssl) crate (`openssl`, `openssl-vendored`) |
-| **Safety** | `unsafe` appears only in the two OS-call modules for CPU pinning and reading the CPU layout (`affinity`, `topology`), and in the Linux and macOS buffer memory (`mem`: mmap, `madvise`). `corgio::tls` uses `#![forbid(unsafe_code)]` |
+| **Dependencies** | mio, plus `libc` (Unix) and `windows-sys` (Windows) called directly for CPU pinning, Linux descriptor table growth, buffer memory on Linux and macOS, and `O_NONBLOCK` in file opens on Unix (both the same versions mio uses). The TLS features add [rustls](https://github.com/rustls/rustls) (`rustls`, `aws-lc-rs`, `ring`) or the [openssl](https://github.com/rust-openssl/rust-openssl) crate (`openssl`, `openssl-vendored`) |
+| **Safety** | `unsafe` is confined to OS calls for CPU placement and topology (`affinity`, `topology`), Linux descriptor table growth (`fds`), and buffer memory (`mem`: mmap, `madvise`). `corgio::tls` uses `#![forbid(unsafe_code)]` |
 | **Status** | The public API may change |
 
 ## Design
@@ -195,6 +195,7 @@ flowchart TB
 | `sock` | `Sock`, the user token limit (`MAX_TOKEN`), and the errors carried in completions |
 | `slab` | The slots of the socket table, looked up by a number that carries a slot and a generation |
 | `affinity` | Pins a thread to one CPU (OS calls) |
+| `fds` | Optional Linux file descriptor table preallocation before starting threads |
 | `topology` | Reads the CPU layout (NUMA nodes, physical cores) and orders the CPUs for `Placement::Auto` (OS calls) |
 | `tls` | Handles TLS on top of a runtime-owned socket with rustls or OpenSSL, chosen per connection. Uses an internal receive that ends after one socket read |
 
@@ -322,6 +323,8 @@ There is a single crate, `corgio`, and no features are enabled by default. Witho
 Enable only one of the two rustls backend features. The reason is in "rustls and crypto backends" below.
 
 ## Usage
+
+On Linux, optionally call `corgio::preallocate_fds(65_535)?` once before starting any threads to move descriptor table growth out of the event loop. Count all descriptors across runtimes, not just connections. This example targets slot 65,534 and requires a soft `RLIMIT_NOFILE` of at least 65,535. The function does not raise the limit or reserve slots. Zero does nothing; nonzero requests outside Linux return `Unsupported`.
 
 Implement `Handler` and start it with `Builder`. There is one handler per thread, created on that thread and called only on that thread. The runtime owns the sockets; the handler holds their numbers (`Sock`), puts requests into `Context`, and receives each result as a `Completion` in `Handler::completed`.
 

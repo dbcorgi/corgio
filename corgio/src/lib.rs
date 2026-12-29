@@ -170,8 +170,8 @@
 //!   Linux and Windows. On macOS the threads run unpinned. How CPUs are numbered also differs by OS
 //!   ([`Placement`]). [`Placement::Auto`] reads the CPU layout from sysfs (`/sys/devices/system`) on Linux and
 //!   with `GetLogicalProcessorInformationEx` on Windows. In this crate `unsafe` code appears only in the OS calls
-//!   for pinning and reading the CPU layout, and in the Linux and macOS buffer memory (`src/mem.rs`: mmap,
-//!   `madvise`).
+//!   for pinning, reading the CPU layout and growing the Linux descriptor table, and in the Linux and
+//!   macOS buffer memory (`src/mem.rs`: mmap, `madvise`).
 
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
@@ -183,6 +183,7 @@ mod affinity;
 mod buf;
 mod builder;
 mod engine;
+mod fds;
 mod file;
 mod handle;
 mod handler;
@@ -205,6 +206,7 @@ mod topology;
 
 pub use buf::{Buf, BufferStats, Buffers, ReleaseStatus};
 pub use builder::{Balance, Builder, Numa, Placement, ReadPolicy};
+pub use fds::preallocate_fds;
 pub use file::{FileBusy, FileId, FileOptions};
 pub use handle::{Handle, SendError};
 pub use handler::{Completion, Context, Handler};
