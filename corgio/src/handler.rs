@@ -66,9 +66,8 @@ pub enum Completion {
 /// - Every request gets exactly one final completion: a [`Completion::Recv`] with `more` false, or a
 ///   [`Completion::Sent`], [`Completion::Opened`], [`Completion::Written`], [`Completion::Read`],
 ///   [`Completion::Synced`], [`Completion::Stat`], or [`Completion::Done`]. A file request refused with
-///   [`FileBusy`] was not made and gets none. A receive taken back with [`Context::disarm_recv`] gets none
-///   either, and neither does a request still open when the runtime stops: a thread delivers nothing once it
-///   has seen the stop.
+///   [`FileBusy`] was not made and gets none. A successful [`Context::disarm_recv`] or [`Context::finish_recv`]
+///   ends a receive without a final completion. A thread delivers nothing once it has seen the runtime stop.
 /// - Completions are delivered after the request method returns. The handler is never called again from inside
 ///   a request method.
 /// - One round of the loop delivers at most 256 completions; the rest are delivered in order from the next round
@@ -300,10 +299,10 @@ impl<M> Context<'_, M> {
     }
 
     /// Arms a continuous receive whose reads can fill several buffers at once, the receiving counterpart of
-    /// [`send_vectored`](Context::send_vectored). Each receive delivers `Recv(Ok(Some(buf)), true)`, and it ends
-    /// when a completion with `more` false arrives (`Recv(Ok(None), false)` for EOF, an error, a cancel). The
-    /// runtime reads a socket at most once per round, with one completion per received buffer. By default
-    /// only a full read enables a multi-buffer read next time. See
+    /// [`send_vectored`](Context::send_vectored). Each buffer arrives as `Recv(Ok(Some(buf)), true)`.
+    /// EOF, an error or cancellation ends the receive with `more` false. A successful [`Context::finish_recv`]
+    /// ends it without another completion. The runtime reads a socket at most once per round, with one
+    /// completion per received buffer. By default only a full read enables a multi-buffer read next time. See
     /// [`Builder::read_policy`](crate::Builder::read_policy).
     ///
     /// If no buffers are left for receives at read time, the receive stays armed and waits for buffers
@@ -388,6 +387,24 @@ impl<M> Context<'_, M> {
     ///   delivery, so it has no "nothing was read" answer; [`cancel_recv`](Context::cancel_recv) ends it.
     pub fn disarm_recv(&mut self, sock: Sock) -> io::Result<()> {
         self.socks.disarm_recv(sock)
+    }
+
+    /// Ends the current [`recv_vectored`](Context::recv_vectored) on the spot if the socket is idle and
+    /// `token` matches. On `true` no further completion arrives for that receive, not even a final one.
+    /// The caller can rearm immediately and still owns any buffers already delivered.
+    ///
+    /// Returns `false` without changing anything if there is no match, this thread's completion queue is
+    /// nonempty (even for unrelated work), or the socket has known read readiness, a read shutdown, a full
+    /// last read, a queued read, a buffer wait, a pending send or a pending connect. On Windows a short read
+    /// can still count as readable until the next read would block.
+    ///
+    /// Use this only at a protocol boundary established by the caller. No system call checks for unread
+    /// bytes or a peer shutdown. Reusing a token on the same socket cannot distinguish successive receives.
+    /// On `false`, use [`Context::cancel_recv`] only if you intend to cancel whatever receive is armed:
+    /// its token identifies the cancellation request, not the receive.
+    #[must_use]
+    pub fn finish_recv(&mut self, sock: Sock, token: u64) -> bool {
+        self.socks.finish_recv(sock, token)
     }
 
     /// Sends the used range of `buf`. The number sent arrives as [`Completion::Sent`] (it can send less; the rest
@@ -788,8 +805,9 @@ impl<M> Context<'_, M> {
     /// spot, and [`shutdown_write`](Context::shutdown_write) leaves nothing armed, so the socket can be detached
     /// right after any of them. But buffers, EOF, or an error the runtime already read for a receive that
     /// `cancel_recv` ended still arrive after the detach, with that receive's token, for the dead number. A
-    /// handler that moves the connection therefore uses `disarm_recv`, which refuses when the runtime already
-    /// read something for the receive, or waits for the cancel's `Done`, which comes after them.
+    /// handler that moves the connection can wait for the cancel's `Done`, which comes after them. Alternatively,
+    /// it can detach after `disarm_recv` succeeds for a one-shot receive or [`Context::finish_recv`] succeeds
+    /// for a continuous receive.
     pub fn detach(&mut self, sock: Sock) -> Result<std::net::TcpStream, DetachError> {
         match self.detach_inner(sock, None) {
             Detach::Detached(stream) => Ok(stream),

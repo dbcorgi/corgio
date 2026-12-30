@@ -12,7 +12,7 @@ use std::time::Instant;
 /// How long a receive stays armed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Arm {
-    /// Until it is cancelled or ends with EOF or an error. Every received buffer comes with `more = true`.
+    /// Until finished, cancelled, or ended by EOF or an error. Every buffer comes with `more = true`.
     Continuing,
     /// For one buffer, which comes with `more = false`.
     Buffer,
@@ -33,8 +33,8 @@ pub(crate) enum Detach {
 }
 
 /// The requests a handler makes on its thread's sockets. `connect`, `recv`, `cancel_recv`, `send`,
-/// `send_vectored`, `shutdown_write` and `close` end with a completion delivered later; the other methods answer
-/// on return.
+/// `send_vectored`, `shutdown_write` and `close` produce completions later unless a receive is disarmed or
+/// finished synchronously. The other methods answer on return.
 pub(crate) trait Engine {
     /// Starts a connection. Also returns `true` if the socket was put in the table. If it fails on the spot, the
     /// result is a dead number and `Done(Err)`.
@@ -61,6 +61,10 @@ pub(crate) trait Engine {
     /// without a completion. `NotFound` for a dead number or when no receive is pending, `InvalidInput` when the
     /// pending receive is a continuing one; then nothing is changed.
     fn disarm_recv(&mut self, sock: Sock) -> io::Result<()>;
+
+    /// Ends the matching continuing receive without a final completion only when no delivery is pending
+    /// and the socket is idle. A refusal changes nothing.
+    fn finish_recv(&mut self, sock: Sock, token: u64) -> bool;
 
     /// Sends the used range of `buf`. The result arrives as `Sent`, and until then the buffer is sending. For a
     /// dead number it is `Sent(Err(NotFound), None)` and the buffer does not become sending. Panics if a send is already

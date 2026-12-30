@@ -31,7 +31,10 @@ fn a_receive_without_buffers_waits_and_reads_once_buffers_come_back() {
     assert_eq!(stats.deferred, 1);
     let since = stats.waiting_since.unwrap();
     assert_eq!(
-        server.call(0, move |_, cx| cx.recv_waiting_since(sock).unwrap()),
+        server.call(0, move |_, cx| {
+            assert!(!cx.finish_recv(sock, 1));
+            cx.recv_waiting_since(sock).unwrap()
+        }),
         Some(since)
     );
     assert!(server.quiet(Duration::from_millis(100)).is_none());
@@ -127,6 +130,34 @@ fn waiting_receives_read_in_order_and_a_new_receive_does_not_overtake_them() {
 }
 
 #[test]
+fn finish_recv_allows_immediate_rearm_without_an_old_final_completion() {
+    let server = Server::start(1);
+    let (mut client, sock) = server.accept();
+    server.post(0, move |_, cx| cx.recv_vectored(sock, 1));
+    client.write_all(b"x").unwrap();
+    match server.next() {
+        Seen::Recv(1, Ok(Some(bytes)), true) => assert_eq!(bytes, b"x"),
+        other => panic!("{other:?}"),
+    }
+    // Wait past the next read phase (WouldBlock on Windows). Two messages can run in one round.
+    server.post(0, |_, cx| {
+        cx.set_timer_after(Duration::ZERO, 3);
+    });
+    assert!(matches!(server.next(), Seen::Timer(3)));
+    server.call(0, move |_, cx| {
+        assert!(!cx.finish_recv(sock, 2));
+        assert!(cx.finish_recv(sock, 1));
+        cx.recv_vectored(sock, 2);
+    });
+    client.write_all(b"next").unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    let (bytes, last) = server.drain_recv(2);
+    assert_eq!(bytes, b"next");
+    assert!(matches!(last, Ok(None)));
+    assert!(!server.call(0, move |_, cx| cx.finish_recv(sock, 2)));
+}
+
+#[test]
 fn data_followed_by_a_shutdown_ends_with_eof() {
     let server = Server::start(1);
     let (mut client, sock) = server.accept();
@@ -152,6 +183,7 @@ fn data_followed_by_a_reset_ends_with_an_error() {
     server.post(0, move |_t, cx| cx.recv_vectored(sock, 1));
     let (_bytes, last) = server.drain_recv(1);
     assert!(last.is_err(), "{last:?}");
+    assert!(!server.call(0, move |_, cx| cx.finish_recv(sock, 1)));
 }
 
 #[test]

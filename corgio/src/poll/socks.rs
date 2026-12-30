@@ -1243,6 +1243,30 @@ impl Engine for Socks {
         }
     }
 
+    fn finish_recv(&mut self, sock: Sock, token: u64) -> bool {
+        // A queued buffer carries a user token, not a unique receive ID.
+        if !self.finished.is_empty() {
+            return false;
+        }
+        let Some(entry) = self.table.get_mut(sock.key()) else {
+            return false;
+        };
+        if entry.readable
+            || entry.read_closed
+            || entry.queued
+            || entry.waiting.is_some()
+            || entry.full
+            || entry.send.pending
+            || entry.connect.is_some()
+        {
+            return false;
+        }
+        entry
+            .recv
+            .take_if(|r| r.arm == Arm::Continuing && r.token == token)
+            .is_some()
+    }
+
     fn send(&mut self, sock: Sock, buf: &Buf, token: u64) {
         self.start_send(sock, std::slice::from_ref(buf), None, token);
     }
@@ -1381,6 +1405,100 @@ mod tests {
         fn link(&mut self) -> &mut Option<Link> {
             self
         }
+    }
+
+    #[test]
+    fn finish_recv_requires_delivery_and_an_idle_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let sizes = Sizes::new(16 << 10, 64 << 10, 1 << 20).unwrap();
+        let pool = Rc::new(Pool::new(sizes).unwrap());
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            Rc::clone(&pool),
+            crate::ReadPolicy::default(),
+        );
+        let (_peer, stream) = socket_with(&listener, 1);
+        let sock = socks.insert(stream, true, true, None).unwrap();
+        socks.recv(sock, 77, Arm::Continuing);
+        assert!(!socks.finish_recv(sock, 77));
+        socks.read_round();
+        assert!(!socks.finish_recv(sock, 77));
+        let Completion::Recv(Ok(Some(buf)), true) = socks.pop().unwrap().completion else {
+            panic!("missing packet")
+        };
+        assert_eq!(buf.len(), 1);
+        if cfg!(windows) {
+            assert!(!socks.finish_recv(sock, 77));
+            socks.read_round();
+        }
+        assert!(!socks.finish_recv(sock, 78));
+        socks.push(9, Completion::Done(Ok(())));
+        assert!(!socks.finish_recv(sock, 77));
+        assert_eq!(socks.pop().unwrap().token, 9);
+        assert!(socks.finish_recv(sock, 77));
+        assert!(!socks.finish_recv(sock, 77));
+        assert!(socks.pop().is_none());
+        assert_eq!(pool.free(), sizes.count - 1);
+        pool.give(buf.bid);
+        socks.recv(sock, 78, Arm::Buffer);
+        assert!(!socks.finish_recv(sock, 78));
+        assert!(socks.disarm_recv(sock).is_ok());
+        socks.recv(sock, 79, Arm::Continuing);
+        socks.table.get_mut(sock.key()).unwrap().read_closed = true;
+        assert!(!socks.finish_recv(sock, 79));
+        socks.cancel_recv(sock, 99);
+        let end = socks.pop().unwrap();
+        assert_eq!(end.token, 79);
+        assert!(matches!(end.completion, Completion::Recv(Err(_), false)));
+        let cancel = socks.pop().unwrap();
+        assert_eq!(cancel.token, 99);
+        assert!(matches!(cancel.completion, Completion::Done(Ok(()))));
+        assert!(socks.pop().is_none());
+    }
+
+    #[test]
+    fn finish_recv_preserves_the_remaining_buffer_and_rejects_a_recycled_slot() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let poll = mio::Poll::new().unwrap();
+        let sizes = Sizes::new(16 << 10, 64 << 10, 1 << 20).unwrap();
+        let pool = Rc::new(Pool::new(sizes).unwrap());
+        let mut socks = Socks::new(
+            poll.registry().try_clone().unwrap(),
+            Rc::clone(&pool),
+            crate::ReadPolicy::default(),
+        );
+        let (_peer, stream) = socket_with(&listener, sizes.buffer + 1);
+        let sock = socks.insert(stream, true, true, None).unwrap();
+        socks.table.get_mut(sock.key()).unwrap().full = true;
+        socks.recv(sock, 7, Arm::Continuing);
+        socks.read_round();
+        if cfg!(windows) {
+            socks.read_round();
+        }
+        for len in [sizes.buffer, 1] {
+            assert!(!socks.finish_recv(sock, 7));
+            let done = socks.pop().unwrap();
+            assert_eq!(done.token, 7);
+            let Completion::Recv(Ok(Some(buf)), true) = done.completion else {
+                panic!("expected both buffers of the read");
+            };
+            assert_eq!(buf.len(), len);
+            pool.give(buf.bid);
+        }
+        assert!(socks.finish_recv(sock, 7));
+        assert!(socks.close(sock, 8));
+        assert_eq!(socks.pop().unwrap().token, 8);
+        assert!(socks.pop().is_none());
+
+        let (_other, stream) = socket_with(&listener, 1);
+        let next = socks.insert(stream, false, true, None).unwrap();
+        socks.recv(next, 7, Arm::Continuing);
+        assert!(!socks.finish_recv(sock, 7));
+        assert!(socks.finish_recv(next, 7));
+        socks.recv(next, 7, Arm::Continuing);
+        assert!(socks.finish_recv(next, 7));
+        assert!(socks.pop().is_none());
     }
 
     // The queue read from the front by `next` and from the back by `prev`; both must give the same order.

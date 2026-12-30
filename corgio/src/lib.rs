@@ -77,9 +77,8 @@
 //! - Every request ends with exactly one last completion: [`Completion::Recv`] with `more` false, or
 //!   [`Completion::Sent`], [`Completion::Opened`], [`Completion::Written`], [`Completion::Read`],
 //!   [`Completion::Synced`], [`Completion::Stat`], or [`Completion::Done`]. A file request refused with
-//!   [`FileBusy`] was not made and gets none. A receive taken back with [`Context::disarm_recv`] gets none
-//!   either, and neither does a request still open when the runtime stops: a thread delivers nothing once it
-//!   has seen the stop.
+//!   [`FileBusy`] was not made and gets none. A successful [`Context::disarm_recv`] or [`Context::finish_recv`]
+//!   ends a receive without a final completion. A thread delivers nothing once it has seen the runtime stop.
 //! - Completions are delivered after the request method returns. The handler is never called again from inside
 //!   a request method.
 //! - A round of the loop delivers at most 256 completions, and the rest are delivered in order from the next
