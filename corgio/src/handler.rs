@@ -76,6 +76,19 @@ pub trait Handler {
     /// The type of message sent to this thread with [`Handle::send`](crate::Handle::send).
     type Message: Send + 'static;
 
+    /// Return `true` to deliver queued completions after each socket read, even a short one.
+    /// By default the loop delivers after full reads and at the end of reading.
+    ///
+    /// A relay can then forward a small message before the loop reads the next ready socket.
+    /// This also lets a callback disarm that socket's receive before it reads anything.
+    /// The loop checks this once per thread. FIFO order and the 256-completion limit still apply.
+    fn deliver_after_read() -> bool
+    where
+        Self: Sized,
+    {
+        false
+    }
+
     /// This thread took connection `sock`, accepted on listening socket number `listener` (its place among the
     /// [`Builder::listen`](crate::Builder::listen) and [`Builder::listen_with`](crate::Builder::listen_with)
     /// calls, from 0, or the number [`Handle::listen`](crate::Handle::listen) returned). `TCP_NODELAY` is on.

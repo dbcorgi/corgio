@@ -7,7 +7,7 @@
 //! listening sockets while there is room for their completions, take messages up to the limit, turn file results
 //! into completions while there is room for them (and a few after a round that turned none), read the receives
 //! waiting for buffers first and then each socket with a receive armed at most once, delivering the
-//! completions that wait after each read that filled its buffers and at the end, up to the limit, and then call
+//! queued completions after full reads (optionally every read) and at the end, up to the limit, and then call
 //! `after_completions` if anything was delivered to the handler in that round.
 //!
 //! Waiting and the message limit come from `wait` (`wait::wait`, `wait::poll_timeout`, `INBOX_BATCH`). The run
@@ -300,6 +300,7 @@ impl<M> Prepared<M> {
         // The listening socket that accepts first in the next round: the one after the socket whose accepting
         // used up a round's room, so that the sockets left out in one round go first in the next.
         let mut accept_from = 0;
+        let deliver_after_read = H::deliver_after_read();
         loop {
             let busy = socks.busy()
                 || mail_pending
@@ -432,15 +433,15 @@ impl<M> Prepared<M> {
             }
 
             // Reads the sockets one by one. After a read that filled its buffers (bulk data), delivers what waits
-            // right away, so that a handler sends what it received while the bytes are in the cache; otherwise
-            // reads on and delivers at the end. Completions are delivered oldest first whatever made them, up to
+            // right away. Handlers can opt into the same timing for short reads.
+            // Completions are delivered oldest first whatever made them, up to
             // the round's limit; reading goes on after that only until a round's worth waits (`Socks::read_next`).
             let mut reads = cx.socks.begin_reads();
             let mut left = COMPLETION_BATCH;
             let mut more = true;
             while more {
                 more = profile!(cx.socks, reads, cx.socks.read_next(&mut reads));
-                if more && !reads.full {
+                if more && !deliver_after_read && !reads.full {
                     continue;
                 }
                 #[cfg(feature = "loop-profile")]
