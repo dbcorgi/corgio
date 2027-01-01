@@ -2,7 +2,7 @@
 //! makes, and the buffer store those requests use. `Context` and `Buffers` call only what is declared here, with
 //! one exception: `Context::adopt`, which only the loop calls, puts an accepted connection in the socket table.
 
-use crate::buf::{Buf, BufferStats, Sizes};
+use crate::buf::{Buf, BufferStats, SendData, Sizes};
 use crate::sock::{AttachError, Sock, SocketRef};
 use std::cell::{Ref, RefMut};
 use std::io;
@@ -66,10 +66,8 @@ pub(crate) trait Engine {
     /// and the socket is idle. A refusal changes nothing.
     fn finish_recv(&mut self, sock: Sock, token: u64) -> bool;
 
-    /// Sends the used range of `buf`. The result arrives as `Sent`, and until then the buffer is sending. For a
-    /// dead number it is `Sent(Err(NotFound), None)` and the buffer does not become sending. Panics if a send is already
-    /// pending on the socket.
-    fn send(&mut self, sock: Sock, buf: &Buf, token: u64);
+    /// Sends one buffer or static slice. Only a buffer is marked sending until `Sent`.
+    fn send(&mut self, sock: Sock, data: SendData<'_>, token: u64);
 
     /// Sends the used ranges of `bufs`, in order, as one send: `send` with several buffers. The result arrives as
     /// one `Sent` with the bytes written counted across the buffers in order, and until then every buffer is
@@ -82,11 +80,6 @@ pub(crate) trait Engine {
         owned: Option<(Vec<u8>, usize)>,
         token: u64,
     );
-
-    /// Sends `bytes`, which need no buffer: `send` of a static slice. The result arrives as `Sent`. For a dead
-    /// number it is `Sent(Err(NotFound), None)`. Panics if a send is already pending on the socket, or if `bytes` is
-    /// longer than `u32::MAX`.
-    fn send_static(&mut self, sock: Sock, bytes: &'static [u8], token: u64);
 
     /// Shuts down the sending side of the socket. The result arrives as `Done`; for a dead number it is
     /// `Done(Err(NotFound))`. Panics if a send is pending on the socket.

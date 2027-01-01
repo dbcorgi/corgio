@@ -1240,7 +1240,7 @@ mod tests {
             assert_ne!(old, new);
             assert!(cx.peer_addr(old).is_err());
             cx.recv(new, 2);
-            cx.send_static(new, b"c", 3);
+            cx.send(new, b"c", 3);
             new
         });
         assert_eq!(counts(&runtime), [1, 0]);

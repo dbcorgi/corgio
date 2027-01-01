@@ -203,7 +203,7 @@ mod timers;
 pub mod tls;
 mod topology;
 
-pub use buf::{Buf, BufferStats, Buffers, ReleaseStatus};
+pub use buf::{Buf, BufferStats, Buffers, ReleaseStatus, SendData};
 pub use builder::{Balance, Builder, Numa, Placement, ReadPolicy};
 pub use fds::preallocate_fds;
 pub use file::{FileBusy, FileId, FileOptions};

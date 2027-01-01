@@ -330,10 +330,10 @@ Implement `Handler` and start it with `Builder`. There is one handler per thread
 
 - Every request carries a user token (`0..=MAX_TOKEN`), which comes back unchanged with its completion.
 - Every request ends with exactly one last completion: `Recv` with `more` false, `Sent`, `Opened`, `Written`, `Read`, `Synced`, `Stat`, or `Done`. A file request refused with `FileBusy` was not made and gets none. A successful `disarm_recv` or `finish_recv` ends a receive without a final completion. A thread delivers nothing once it has seen the runtime stop. Completions are delivered after the request method returns, never inside it.
-- Receives use runtime buffers (`Buf`, by default 8192 of 16 KiB per thread; set with `Builder::buffer_size` and `Builder::buffer_memory`). Give a received buffer back with `release` when done with it; a buffer being sent can be released after its `Sent` arrives.
+- Receives use runtime buffers (`Buf`, by default 8192 of 16 KiB per thread; set with `Builder::buffer_size` and `Builder::buffer_memory`). `Buf::truncate` keeps only the front of a buffer's used range without copying it. Give a received buffer back with `release` when done with it; a buffer being sent can be released after its `Sent` arrives.
 - `Context::send_vectored` sends pool buffers in order, optionally followed by bytes from a `Vec<u8>`. The runtime returns the vector in `Completion::Sent` so you can reuse it. A socket can have only one send in flight.
 - A handler can keep a `SendQueue` per destination. Call `push` and `send_next` on arrival, then `on_sent` and, on success, `send_next` on each `Sent`. The first buffer goes out immediately. Buffers that arrive during a send can go out together, behind any unsent bytes. The handler sets the batch limit and decides when to pause reads. See the plain TCP path in [redis_relay](examples/redis_relay.rs).
-- `Context::send_static` sends a `&'static [u8]` without a buffer, as the socket's one send, so a fixed message (a goodbye, an error packet) goes out even when no buffer is free. `Buf::truncate` keeps only the front of a buffer's used range, to send part of a received buffer without copying it.
+- **Moving from 0.8 to 0.9:** replace `cx.send_static(sock, bytes, token)` with `cx.send(sock, bytes, token)`. `send` takes either `&Buf` or static bytes such as `b"goodbye"`. Static bytes need no pool buffer, so a fixed error packet can go out even when the pool is empty. Both forms report the byte count in `Sent`; after a short write, advance the buffer or send the remaining slice.
 - `Option<Sock>`, `Option<TimerId>` and `Option<Buf>` take no more space than the type itself.
 - A request on a closed or detached `Sock` does not panic; it ends with `NotFound`.
 - `Context::detach` takes a socket with no request armed out of the thread's table as a non-blocking `std::net::TcpStream`; send it to another thread in a message and put it in that thread's table with `Context::attach_nonblocking`. `Context::attach` does the same for any `TcpStream` and first switches it to non-blocking; `attach_nonblocking` skips that system call, so a blocking stream given to it would stop the thread's loop while the runtime reads or writes it.
@@ -433,7 +433,7 @@ If a response is already in a `Vec<u8>`, pass it directly to the runtime instead
 
 The handler keeps the offset and moves the vector into the request. `Sent` returns the entire vector unchanged, even on a partial write, error or cancellation by `close`. If the runtime stops before delivery, it drops the outstanding request without calling the handler.
 
-For pool buffers alone, use `cx.send_vectored(sock, bufs, None, token)`. This returns `Completion::Sent(result, None)`, as do `send`, `send_static`, `SendQueue` and the sends made by `TlsStream`.
+For pool buffers alone, use `cx.send_vectored(sock, bufs, None, token)`. This returns `Completion::Sent(result, None)`, as do `send`, `SendQueue` and the sends made by `TlsStream`.
 
 ```rust
 use corgio::{Completion, Context, Sock};

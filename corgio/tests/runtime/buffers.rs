@@ -283,7 +283,7 @@ fn a_borrowed_prefix_rejects_the_whole_send_and_returns_the_vector() {
         );
         drop(out);
         cx.release(buf);
-        cx.send_static(sock, b"ok", 2);
+        cx.send(sock, b"ok", 2);
     });
     let Seen::Returned(1, Err(error), bytes) = server.next() else {
         panic!("expected a rejected send");
@@ -513,13 +513,13 @@ fn in_use_counts_every_buffer_that_is_not_free() {
 // Defect caught: a fixed message that cannot go out while every buffer is taken (a goodbye or an error packet
 // to a connection the thread is dropping because it is out of buffers), or that goes out wrong.
 #[test]
-fn send_static_needs_no_free_buffer() {
+fn sending_a_literal_needs_no_free_buffer() {
     let server = Server::start(1);
     let (mut client, sock) = server.accept();
     server.post(0, move |t, cx| {
         hold_all(t, cx);
         assert_eq!(cx.free_buffers(), 0);
-        cx.send_static(sock, b"goodbye", 7);
+        cx.send(sock, b"goodbye", 7);
     });
     match server.next() {
         Seen::Sent(7, Ok(7)) => {}
@@ -534,12 +534,12 @@ fn send_static_needs_no_free_buffer() {
 
 // Defect caught: a static send on a dead number that panics or never ends, instead of ending with `NotFound`.
 #[test]
-fn send_static_on_a_dead_number_ends_with_not_found() {
+fn sending_a_literal_on_a_dead_number_ends_with_not_found() {
     let server = Server::start(1);
     let (_client, sock) = server.accept();
     server.post(0, move |_t, cx| {
         cx.close(sock, 1);
-        cx.send_static(sock, b"late", 2);
+        cx.send(sock, b"late", 2);
     });
     // Completions arrive in the order the requests were made.
     expect_done(server.next(), 1).unwrap();

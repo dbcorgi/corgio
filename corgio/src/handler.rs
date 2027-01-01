@@ -1,6 +1,6 @@
 //! [`Handler`], the [`Context`] through which the handler makes requests, and a request's result, [`Completion`].
 
-use crate::buf::{Buf, BufferStats, Buffers};
+use crate::buf::{Buf, BufferStats, Buffers, SendData};
 use crate::engine::{Arm, Detach, Engine};
 use crate::file::{FileBusy, FileId, FileOptions, Files};
 use crate::handle::Handle;
@@ -25,7 +25,7 @@ pub enum Completion {
     /// the received bytes; return it with [`Context::release`] when done with it. `Ok(None)` means the peer
     /// finished sending (EOF). If the second value (`more`) is false, that receive request has ended.
     Recv(io::Result<Option<Buf>>, bool),
-    /// The result of a send ([`Context::send`], [`Context::send_vectored`], [`Context::send_static`]). It is the
+    /// The result of a send ([`Context::send`], [`Context::send_vectored`]). It is the
     /// number of bytes sent, counted across the send's buffers in order, which can be less than their used ranges
     /// together; the handler sends the rest ([`Context::send_vectored`] shows how to find it). Once this
     /// completion arrives, the send's buffers can be returned or sent again.
@@ -201,7 +201,7 @@ pub trait Handler {
 
 /// Where the handler makes requests to the runtime. Each handler method receives its thread's context.
 ///
-/// The request methods (`connect`, `recv`, `recv_vectored`, `cancel_recv`, `send`, `send_vectored`, `send_static`,
+/// The request methods (`connect`, `recv`, `recv_vectored`, `cancel_recv`, `send`, `send_vectored`,
 /// `shutdown_write`, `close`, `open_file`, `write_file`, `read_file`, `sync_file`, `sync_dir`, `stat_file`,
 /// `stat_path`, `close_file`) all take a user token and hand it back to [`Handler::completed`] with that
 /// request's completion.
@@ -407,8 +407,11 @@ impl<M> Context<'_, M> {
         self.socks.finish_recv(sock, token)
     }
 
-    /// Sends the used range of `buf`. The number sent arrives as [`Completion::Sent`] (it can send less; the rest
-    /// starts `n` bytes into the buffer, [`Buf::advance`]). Until that completion arrives the buffer is "sending"
+    /// Sends the used range of a [`Buf`] or a `&'static [u8]` without copying it. A byte literal such as
+    /// `b"goodbye"` needs no pool buffer, so it can go out even when the pool is empty.
+    ///
+    /// The number sent arrives as [`Completion::Sent`] with no vector. For a partial send of `n` bytes,
+    /// use [`Buf::advance`] or send `&bytes[n..]` next. Until the completion arrives a buffer is "sending"
     /// and cannot be returned. If the socket has room to write, it writes on the spot; otherwise it writes when
     /// room opens up. One request writes at most `max(read_size, 2 × buffer_size)` bytes in a round of the
     /// loop, so a large send can end with fewer bytes even while the socket has room to write; the handler sends
@@ -423,13 +426,21 @@ impl<M> Context<'_, M> {
     /// stream is then unknown, and the handler closes the socket.
     /// [`send_vectored`](Context::send_vectored) is the same request with several buffers.
     ///
+    /// A borrowed slice that could expire before `Sent` cannot be sent directly:
+    ///
+    /// ```compile_fail
+    /// fn send_temporary(cx: &mut corgio::Context<'_, ()>, sock: corgio::Sock, bytes: &[u8]) {
+    ///     cx.send(sock, bytes, 1);
+    /// }
+    /// ```
+    ///
     /// # Panics
     ///
-    /// Panics if a send is already armed on the socket (before the previous send's `Sent` has arrived). Each
-    /// socket has one send in progress. It also panics if the same buffer is already sending.
-    pub fn send(&mut self, sock: Sock, buf: &Buf, token: u64) {
+    /// Panics if a send is already armed on the socket (before the previous send's `Sent` has arrived),
+    /// the same buffer is already sending, or the static slice is longer than `u32::MAX` bytes.
+    pub fn send<'a>(&mut self, sock: Sock, data: impl Into<SendData<'a>>, token: u64) {
         check_token(token);
-        self.socks.send(sock, buf, token);
+        self.socks.send(sock, data.into(), token);
     }
 
     /// Sends `bufs` in order, followed by `bytes[offset..]` if `owned` is `Some((bytes, offset))`.
@@ -489,21 +500,6 @@ impl<M> Context<'_, M> {
     ) {
         check_token(token);
         self.socks.send_vectored(sock, bufs, owned, token);
-    }
-
-    /// Sends `bytes`, which live for the whole program, without a buffer: a fixed message such as a goodbye or
-    /// an error packet goes out even when no buffer is free.
-    ///
-    /// Otherwise it is [`send`](Context::send): the socket has one send in progress, the number sent arrives as
-    /// [`Completion::Sent`] (it can send less; send `&bytes[n..]` for the rest), it writes on the spot if the
-    /// socket has room and otherwise when room opens up, and for a dead number it is `Sent(Err(NotFound), None)`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if a send is already armed on the socket, or if `bytes` is longer than `u32::MAX` bytes.
-    pub fn send_static(&mut self, sock: Sock, bytes: &'static [u8], token: u64) {
-        check_token(token);
-        self.socks.send_static(sock, bytes, token);
     }
 
     /// Ends sending (`shutdown(Write)`, FIN). The result arrives as [`Completion::Done`].

@@ -57,7 +57,7 @@ fn a_send_ends_after_a_rounds_bytes_while_the_socket_stays_writable() {
     let mut at_budget = 0;
     while sent < DATA.len() {
         let offset = sent;
-        server.post(0, move |_t, cx| cx.send_static(sock, &DATA[offset..], 1));
+        server.post(0, move |_t, cx| cx.send(sock, &DATA[offset..], 1));
         match server.next() {
             Seen::Sent(1, Ok(n)) => {
                 assert!(n > 0, "a send wrote nothing while the socket was writable");
