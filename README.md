@@ -201,7 +201,9 @@ flowchart TB
 
 ### Event loop cycle
 
-A thread repeats the order below forever. Each round reads each socket at most once and delivers at most 256 completions, so timers, messages, and the run state are not delayed even when some connections have a lot to receive. After a read that filled its buffers (bulk data), the runtime delivers waiting completions while it has room, so a handler can forward what it received right away. It delivers the rest in order at the end of reading or in later rounds.
+A thread repeats the order below forever. Each round reads each socket at most once and delivers at most 256 completions, so timers, messages, and the run state are not delayed even when some connections have a lot to receive. By default the runtime delivers queued completions after full reads and at the end of reading. The rest wait in order for the next round.
+
+For a relay that forwards small messages, implement `fn deliver_after_read() -> bool { true }` on `Handler`. The loop then delivers queued completions after short reads too, subject to the same limit. A callback can run before the next ready socket is read, so it may still be possible to disarm that socket's receive. This option does not change the read size.
 
 ```mermaid
 flowchart LR
@@ -210,7 +212,7 @@ flowchart LR
   E --> A["Accept"]
   A --> M["Received<br/>messages"]
   M --> FR["File<br/>results"]
-  FR --> R["Read each socket at most once;<br/>deliver completions<br/>(after a full read,<br/>and at the end)"]
+  FR --> R["Read each socket at most once;<br/>deliver after full reads or every read<br/>and at the end"]
   R --> F["after_completions"]
   F --> P
 ```

@@ -5,13 +5,13 @@
 //! "Already read but not delivered" is made exact with two sockets whose one-shot receives are armed in one
 //! callback while both sockets hold bytes: the round reads them in that order, so the first socket's completion
 //! is delivered while the second's waits in the queue behind it, and the test calls `disarm_recv` there.
-//! That holds while the first read does not fill its buffer. One that does (bulk data) is delivered before the
+//! By default that holds while the first read does not fill its buffer. A full read is delivered before the
 //! next socket is read, so the second receive is still armed there; a test of its own checks that order.
 
 use crate::common::*;
-use corgio::Sock;
+use corgio::{Builder, Completion, Context, Handler, Sock};
 use std::io::{self, ErrorKind, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::mpsc;
 
 fn kind(result: io::Result<()>) -> Result<(), ErrorKind> {
@@ -110,6 +110,61 @@ fn a_receive_whose_data_was_already_read_is_not_disarmed() {
         Seen::Recv(2, Ok(Some(bytes)), false) => assert_eq!(bytes, b"y"),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn early_delivery_leaves_the_next_short_read_armed() {
+    struct Relay(Sock, mpsc::Sender<(u64, u8)>);
+    impl Handler for Relay {
+        type Message = ();
+
+        fn deliver_after_read() -> bool {
+            true
+        }
+
+        fn accepted(&mut self, _: &mut Context<'_, ()>, _: usize, _: Sock) {
+            unreachable!()
+        }
+
+        fn completed(&mut self, cx: &mut Context<'_, ()>, token: u64, event: Completion) {
+            let Completion::Recv(Ok(Some(buf)), false) = event else {
+                panic!("expected a one-shot read");
+            };
+            self.1.send((token, cx.bytes(&buf)[0])).unwrap();
+            cx.release(buf);
+            if token == 1 {
+                cx.disarm_recv(self.0).unwrap();
+                cx.recv(self.0, 3);
+            }
+        }
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ready = |byte| {
+        let mut peer = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+        peer.write_all(&[byte]).unwrap();
+        assert_eq!(stream.peek(&mut [0]).unwrap(), 1);
+        (peer, stream)
+    };
+    let (_a, a) = ready(b'a');
+    let (_b, b) = ready(b'b');
+    let (tx, rx) = mpsc::channel();
+    let runtime = Builder::new()
+        .threads(1)
+        .start(move |cx| {
+            let first = cx.attach(a.try_clone().unwrap()).unwrap();
+            let second = cx.attach(b.try_clone().unwrap()).unwrap();
+            cx.recv(first, 1);
+            cx.recv(second, 2);
+            Relay(second, tx.clone())
+        })
+        .unwrap();
+    assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), (1, b'a'));
+    assert_eq!(rx.recv_timeout(TIMEOUT).unwrap(), (3, b'b'));
+    runtime.stop();
+    runtime.join().unwrap();
 }
 
 /// Defect caught: a round that reads the next socket before it delivers a read that filled its buffer. A full

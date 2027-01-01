@@ -32,7 +32,7 @@
 //! At the start of each round's reading, the sockets at the front of the wait queue are read, in order, while
 //! more than `RESERVED_BUFS` buffers are free. So buffers returned before the reading step (timers, messages,
 //! accepts) are read into in the same round. So are those returned in the completions the round delivers between
-//! reads (after a read that filled its buffers), by the sockets read after that. Those returned after the reading
+//! reads (after full reads or every read), by the sockets read after that. Those returned after the reading
 //! (the completions delivered at its end, `after_completions`) are read into in the next round, which runs without
 //! waiting ([`Socks::busy`]). A thread whose receives all wait sleeps in Poll.
 //!
