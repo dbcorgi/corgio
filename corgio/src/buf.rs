@@ -122,6 +122,40 @@ pub struct Buf {
     _thread: PhantomData<*const ()>,
 }
 
+/// The input to [`Context::send`](crate::Context::send). Pass a buffer reference or a byte literal
+/// directly. The runtime keeps the buffer number or static slice, not a copy of the bytes.
+#[derive(Debug)]
+pub enum SendData<'a> {
+    /// The used range of a runtime buffer.
+    Buffer(&'a Buf),
+    /// Bytes that live for the whole program, even if the send has to wait.
+    Static(&'static [u8]),
+}
+
+impl<'a> From<&'a Buf> for SendData<'a> {
+    fn from(buf: &'a Buf) -> Self {
+        Self::Buffer(buf)
+    }
+}
+
+impl<'a> From<&'a mut Buf> for SendData<'a> {
+    fn from(buf: &'a mut Buf) -> Self {
+        Self::Buffer(buf)
+    }
+}
+
+impl From<&'static [u8]> for SendData<'_> {
+    fn from(bytes: &'static [u8]) -> Self {
+        Self::Static(bytes)
+    }
+}
+
+impl<const N: usize> From<&'static [u8; N]> for SendData<'_> {
+    fn from(bytes: &'static [u8; N]) -> Self {
+        Self::Static(bytes)
+    }
+}
+
 impl Buf {
     /// `[0, end)` of buffer `bid`. `cap` is the end up to which [`fill`](Buf::fill) can fill. It is a buffer size
     /// ([`Sizes::buffer`]), so it is not 0 and fits in `u32`.

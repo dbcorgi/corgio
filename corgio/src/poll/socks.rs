@@ -49,7 +49,9 @@
 //! as one receive may read, so a big send does not hold the thread while the peer keeps reading; the request then
 //! ends with a partial `Sent`, as a blocked write does, and the handler sends the rest.
 
-use crate::buf::{Buf, BufferStats, Sizes, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE, RESERVED_BUFS};
+use crate::buf::{
+    Buf, BufferStats, SendData, Sizes, MAX_BUFFER_SIZE, MIN_BUFFER_SIZE, RESERVED_BUFS,
+};
 use crate::engine::{Arm, BufferStore, Detach, Engine};
 use crate::file::FileId;
 use crate::handler::Completion;
@@ -386,7 +388,7 @@ fn push(finished: &mut VecDeque<Finished>, token: u64, completion: Completion) {
 // The bytes one send request writes in one round: as many as one receive reads in one round (`read_one` fills
 // `read_bufs` buffers), and at least two buffers, so that a TLS record of a full buffer and its header and tag goes
 // out in one write. Without the limit, a `send_vectored` of up to `MAX_SEND_BUFS` buffers (16 MiB) or a
-// `send_static` of up to `u32::MAX` bytes would keep writing while the peer reads, delaying timers, messages, and
+// static slice of up to `u32::MAX` bytes would keep writing while the peer reads, delaying timers, messages, and
 // the other sockets. A send that uses up the budget ends with a partial `Sent`, as after a blocked write.
 //
 // The budget is per request, not per socket: a handler that sends the rest again from each `Sent` writes again in
@@ -1267,8 +1269,20 @@ impl Engine for Socks {
             .is_some()
     }
 
-    fn send(&mut self, sock: Sock, buf: &Buf, token: u64) {
-        self.start_send(sock, std::slice::from_ref(buf), None, token);
+    fn send(&mut self, sock: Sock, data: SendData<'_>, token: u64) {
+        match data {
+            SendData::Buffer(buf) => self.start_send(sock, std::slice::from_ref(buf), None, token),
+            SendData::Static(bytes) => {
+                assert!(
+                    bytes.len() <= u32::MAX as usize,
+                    "send takes at most u32::MAX static bytes"
+                );
+                self.start_parts(sock, token, None, |parts, _pool| {
+                    parts.push(Part::Static(bytes));
+                    Ok(())
+                });
+            }
+        }
     }
 
     fn send_vectored(
@@ -1292,17 +1306,6 @@ impl Engine for Socks {
             );
         }
         self.start_send(sock, bufs, owned, token);
-    }
-
-    fn send_static(&mut self, sock: Sock, bytes: &'static [u8], token: u64) {
-        assert!(
-            bytes.len() <= u32::MAX as usize,
-            "send_static takes at most u32::MAX bytes"
-        );
-        self.start_parts(sock, token, None, |parts, _pool| {
-            parts.push(Part::Static(bytes));
-            Ok(())
-        });
     }
 
     fn shutdown_write(&mut self, sock: Sock, token: u64) {
@@ -2100,7 +2103,7 @@ mod tests {
         // A write hit `WouldBlock`: the socket is not writable until an event comes.
         socks.table.get_mut(sock.key()).unwrap().writable = false;
 
-        socks.send_static(sock, b"", 1);
+        socks.send(sock, b"".into(), 1);
         match socks.finished.front() {
             Some(finished) => {
                 assert_eq!(finished.token, 1);
@@ -2115,7 +2118,7 @@ mod tests {
 
         let bid = socks.pool.take().expect("a free buffer");
         let empty = Buf::new(bid, 0, sizes.buffer);
-        socks.send(sock, &empty, 2);
+        socks.send(sock, (&empty).into(), 2);
         match socks.finished.front() {
             Some(finished) => {
                 assert_eq!(finished.token, 2);

@@ -288,7 +288,7 @@ fn a_profile_covers_finished_rounds_even_without_a_timer() {
         let snapshot = cx.loop_profile();
         t.react = Some(Box::new(move |cx, token, data| {
             assert_eq!((token, data), (1, true));
-            cx.send_static(sock, b"y", 2);
+            cx.send(sock, b"y", 2);
         }));
         assert_eq!(snapshot, cx.loop_profile());
         snapshot
